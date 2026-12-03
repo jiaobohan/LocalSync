@@ -34,7 +34,7 @@ cargo test --workspace --offline
 cargo build --workspace --all-targets --offline
 ```
 
-`--offline` 的原因见第七节；在能联网的机器上去掉即可，命令语义不变。
+`--offline` 只是避免解析时回源，依赖已在缓存时更快；去掉同样可行（代理问题见第七节）。
 
 ## 四、依赖与理由
 
@@ -55,6 +55,16 @@ cargo build --workspace --all-targets --offline
 | `rusqlite`（bundled） | M2 / M3 | `store` |
 | `blake3` | M4 | `fs` |
 | `slint` | M7 | `ui` |
+
+截至 2026-12-03 已在本机临时工程实测可离线编译（未引入本仓库）：`quinn 0.11`、`mdns-sd 0.13`、`rcgen 0.13`、`blake3 1`、`rusqlite 0.32`（bundled SQLite）。
+
+**坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
+
+```toml
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+```
+
+不要打开 `quinn` 的默认特性（它会拉进 `aws-lc-rs`）。
 
 `blake3` 未在 M0 引入是刻意的：`proto::Digest` 只是 32 字节不透明值，哈希的唯一生产实现属于 `fs`（`AGENTS.md` 第 5 节）。
 
@@ -81,7 +91,7 @@ cargo build --workspace --all-targets --offline
 
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
-| 无外网访问（代理不可达） | 依赖只能取自本地 cargo 缓存；`postcard` 等不在缓存中的库不可用 | 门禁命令带 `--offline`；引入新依赖前先确认缓存可用 |
+| 代理误配：`~/.gitconfig` 的 `http.proxy=127.0.0.1:7897` 指向未运行的本地代理，cargo 也会读它 | 访问 crates.io 报 `Failed to connect ... over proxy 127.0.0.1` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器删该文件或改回代理地址 |
 | Android 工具链缺失 | T1（Android 前置验证）无法开工 | 见 `doc/Roadmap.md` 第三节 T1 与第六节决策节点的顺延说明 |
 | 仅 `x86_64-pc-windows-msvc` target | 无法在本机交叉验证 Debian / Android 构建 | M7 / M8 前补 target 与交叉构建环境 |
 
@@ -97,3 +107,5 @@ cargo build --workspace --all-targets --offline                   通过
 ```
 
 测试分布：`crates/proto` 单元测试 39 个 + `tests/m0_stub_handshake_manifest.rs` 3 个（M0 退出标准）。
+
+同日补充：定位并修复 cargo 的代理误配（见第七节），M1 依赖在本机临时工程完成 fetch + 离线编译验证。
