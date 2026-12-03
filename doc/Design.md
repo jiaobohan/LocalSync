@@ -125,7 +125,7 @@ mtime 容差按目标文件系统取（FAT 2 秒，其余 1 秒），否则跨�
 
 ## 四、平台要点
 
-**Android**：先定存储模型（全文件权限 / SAF，功能差异大）；同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限；删除后触发媒体库刷新；构建链满足 16 KB 对齐（NDK r27+）；Slint 的中文 IME 与 SAF 需第 1 周验证。
+**Android**：存储模型定为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），**不分发 Google Play**（自签名 APK / F-Droid）。理由：SAF 做不到同目录原子替换与 mtime 保留，也会丢掉文件监听，直接违背 `fs` 契约与一致性校验；而 M9 的发布门槛只要求 APK，不要求上架。同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；构建链满足 16 KB 对齐（NDK r27+）；Slint 的中文 IME 需第 1 周验证。若将来需要 Play 渠道，SAF 作为**降级后端**单独立项，不改变核心架构。
 
 **Windows**：安装器预置防火墙规则；保留名、ADS、大小写不敏感、长路径；原子替换用 `ReplaceFileW` / `MoveFileExW(REPLACE_EXISTING)`（`fs::rename` 在目标存在时失败）；二期接 USN。
 

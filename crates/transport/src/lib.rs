@@ -1,0 +1,434 @@
+//! 传输层：QUIC 建连、双向握手、连接仲裁。
+//!
+//! 规格：`doc/Design.md`「发现与连接」「身份」「传输与执行」，协议：`doc/Protocol.md` 第二、三节。
+//!
+//! 本 crate 负责：
+//! - 双栈端点（同一 UDP 端口既能发起也能接收入站连接）；
+//! - TLS 双向认证 + SPKI 固定（见 [`tls`]）；
+//! - 控制流上的对称握手（`Hello` / `HelloAck`，设备 ID 必须与证书一致）；
+//! - 连接仲裁的纯判定（[`keep_connection`]）。
+//!
+//! 不负责：发现（`discovery`）、信任库（`store`，M2）、会话编排（`engine`）。
+//! 自动重连与 0-RTT 在 M1 后续切片接入。
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod tls;
+
+use std::{net::SocketAddr, sync::Arc};
+
+use localsync_identity::Identity;
+use localsync_proto::{
+    Capabilities, DeviceId, FRAME_HEADER_BYTES, Hello, HelloAck, MAX_CONTROL_FRAME_BYTES, Msg,
+    PROTO_VERSION, PeerName, decode_body, encode_frame, negotiate, verify_agreement,
+};
+use quinn::{Connection, Endpoint, RecvStream, Side, TokioRuntime};
+use rustls_pki_types::CertificateDer;
+
+/// UDP 收发缓冲（Windows 默认约 64 KB，会卡吞吐）。
+const SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// 传输层错误。
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("UDP 绑定失败：{0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("QUIC/TLS 配置失败：{0}")]
+    Config(String),
+
+    #[error("TLS 错误：{0}")]
+    Tls(#[from] rustls::Error),
+
+    #[error("发起连接失败：{0}")]
+    Connect(#[from] quinn::ConnectError),
+
+    #[error("连接异常关闭：{0}")]
+    ConnectionLost(#[from] quinn::ConnectionError),
+
+    #[error("流写入失败：{0}")]
+    Write(#[from] quinn::WriteError),
+
+    #[error("流读取失败：{0}")]
+    Read(#[from] quinn::ReadExactError),
+
+    #[error("协议编解码失败：{0}")]
+    Proto(#[from] localsync_proto::ProtoError),
+
+    #[error("身份错误：{0}")]
+    Identity(#[from] localsync_identity::IdentityError),
+
+    #[error("对端未提供证书")]
+    MissingPeerIdentity,
+
+    #[error("对端设备 ID 与证书不一致：声称 {claimed}，证书 {actual}")]
+    DeviceIdMismatch { claimed: String, actual: String },
+
+    #[error("握手消息不符：期望 {expected}，实际 {actual}")]
+    UnexpectedMessage {
+        expected: &'static str,
+        actual: &'static str,
+    },
+
+    #[error("对端能力位与本端复算值不一致")]
+    CapabilityMismatch,
+
+    #[error("端点已关闭")]
+    EndpointClosed,
+
+    #[error("帧过大：{size} 字节 > 上限 {max} 字节")]
+    FrameTooLarge { size: usize, max: usize },
+}
+
+pub type Result<T, E = TransportError> = std::result::Result<T, E>;
+
+/// 对端身份与协商结果（握手完成后可见）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// 对端设备 ID（由证书 SPKI 得出，非对端自称）。
+    pub peer_device_id: DeviceId,
+    /// 对端展示名。
+    pub peer_name: PeerName,
+    /// 双方能力位交集。
+    pub capabilities: Capabilities,
+    /// 本条连接上本端的 QUIC 角色。
+    pub local_side: Side,
+}
+
+/// 双栈端点：既监听入站连接，也能主动拨号。
+#[derive(Debug)]
+pub struct PeerEndpoint {
+    endpoint: Endpoint,
+    identity: Identity,
+    display_name: PeerName,
+    capabilities: Capabilities,
+}
+
+impl PeerEndpoint {
+    /// 绑定 UDP 端口并同时具备服务端 / 客户端能力。
+    ///
+    /// `bind_addr` 用 `0.0.0.0:0` 表示任意地址、任意端口（测试与 CLI 均可）。
+    pub fn bind(
+        identity: Identity,
+        display_name: PeerName,
+        capabilities: Capabilities,
+        bind_addr: SocketAddr,
+    ) -> Result<Self> {
+        let socket = bind_udp(bind_addr)?;
+
+        let server_config = tls::server_config(&identity)?;
+        let endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
+
+        Ok(Self {
+            endpoint,
+            identity,
+            display_name,
+            capabilities,
+        })
+    }
+
+    /// 本端设备 ID。
+    #[must_use]
+    pub fn device_id(&self) -> DeviceId {
+        self.identity.device_id()
+    }
+
+    /// 本端监听地址。
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.endpoint.local_addr()?)
+    }
+
+    /// 主动拨号。`expected_peer` 非空时在 TLS 阶段就固定对端 SPKI。
+    ///
+    /// 入站连接没有 `expected_peer`（M1 不做信任库），
+    /// 调用方应在 [`Session::establish`] 后按信任库复核。
+    pub async fn dial(&self, addr: SocketAddr, expected_peer: Option<DeviceId>) -> Result<Session> {
+        let client_config = tls::client_config(&self.identity, expected_peer)?;
+        let connection = self
+            .endpoint
+            .connect_with(client_config, addr, tls::SERVER_NAME)?
+            .await?;
+        Session::from_connection(
+            connection,
+            self.identity.device_id(),
+            self.display_name.clone(),
+            self.capabilities,
+        )
+    }
+
+    /// 等待一条入站连接。
+    pub async fn accept(&self) -> Result<Session> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(TransportError::EndpointClosed)?;
+        let connection = incoming.await?;
+        Session::from_connection(
+            connection,
+            self.identity.device_id(),
+            self.display_name.clone(),
+            self.capabilities,
+        )
+    }
+
+    /// 关闭端点并终止所有连接（立即终止，不等对端）。
+    pub fn close(&self) {
+        self.endpoint.close(quinn::VarInt::from_u32(0), b"bye");
+    }
+}
+
+/// 一条已建立的 QUIC 连接。
+#[derive(Debug)]
+pub struct Session {
+    connection: Connection,
+    local_device_id: DeviceId,
+    local_name: PeerName,
+    capabilities: Capabilities,
+    peer_device_id: DeviceId,
+}
+
+impl Session {
+    fn from_connection(
+        connection: Connection,
+        local_device_id: DeviceId,
+        local_name: PeerName,
+        capabilities: Capabilities,
+    ) -> Result<Self> {
+        let peer_device_id = peer_device_id(&connection)?;
+        Ok(Self {
+            connection,
+            local_device_id,
+            local_name,
+            capabilities,
+            peer_device_id,
+        })
+    }
+
+    /// 对端设备 ID（来自证书 SPKI）。
+    #[must_use]
+    pub fn peer_device_id(&self) -> DeviceId {
+        self.peer_device_id
+    }
+
+    /// 本端设备 ID。
+    #[must_use]
+    pub fn local_device_id(&self) -> DeviceId {
+        self.local_device_id
+    }
+
+    /// 本端在这条连接上的 QUIC 角色。
+    #[must_use]
+    pub fn local_side(&self) -> Side {
+        self.connection.side()
+    }
+
+    /// 对端网络地址。
+    #[must_use]
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    /// 底层连接（数据流由 `engine` 在 M5 使用）。
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// 这条连接是否属于"两端同时发起"时应被丢弃的冗余连接。
+    ///
+    /// 规则见 [`keep_connection`]。
+    #[must_use]
+    pub fn is_redundant(&self) -> bool {
+        !keep_connection(self.local_device_id, self.peer_device_id, self.local_side())
+    }
+
+    /// 在控制流上执行对称握手，返回对端身份与协商结果。
+    ///
+    /// 双方顺序完全一致：各自先写 `Hello`，再读对端 `Hello`，再写 `HelloAck`，
+    /// 最后读对端 `HelloAck`。小帧写入不会填满流控窗口，因此不会互相阻塞。
+    pub async fn establish(&self, expected_peer: Option<DeviceId>) -> Result<SessionInfo> {
+        if let Some(expected) = expected_peer
+            && expected != self.peer_device_id
+        {
+            return Err(TransportError::DeviceIdMismatch {
+                claimed: expected.to_hex(),
+                actual: self.peer_device_id.to_hex(),
+            });
+        }
+
+        let (mut send, mut recv) = match self.local_side() {
+            Side::Client => self.connection.open_bi().await?,
+            Side::Server => self.connection.accept_bi().await?,
+        };
+
+        let hello = Msg::Hello(Hello {
+            protocol_version: PROTO_VERSION,
+            capabilities: self.capabilities,
+            device_id: self.local_device_id,
+            device_name: self.local_name.clone(),
+        });
+        send.write_all(&encode_frame(&hello)?).await?;
+
+        let peer_hello = read_message(&mut recv).await?;
+        let peer_hello = match peer_hello {
+            Msg::Hello(hello) => hello,
+            other => {
+                return Err(TransportError::UnexpectedMessage {
+                    expected: "Hello",
+                    actual: other.kind(),
+                });
+            }
+        };
+
+        if peer_hello.device_id != self.peer_device_id {
+            return Err(TransportError::DeviceIdMismatch {
+                claimed: peer_hello.device_id.to_hex(),
+                actual: self.peer_device_id.to_hex(),
+            });
+        }
+
+        let agreed = negotiate(
+            PROTO_VERSION,
+            self.capabilities,
+            peer_hello.protocol_version,
+            peer_hello.capabilities,
+        )?;
+
+        let ack = Msg::HelloAck(HelloAck {
+            protocol_version: PROTO_VERSION,
+            capabilities: agreed,
+            device_id: self.local_device_id,
+            device_name: self.local_name.clone(),
+        });
+        send.write_all(&encode_frame(&ack)?).await?;
+        let _ = send.finish();
+
+        let peer_ack = match read_message(&mut recv).await? {
+            Msg::HelloAck(ack) => ack,
+            other => {
+                return Err(TransportError::UnexpectedMessage {
+                    expected: "HelloAck",
+                    actual: other.kind(),
+                });
+            }
+        };
+
+        verify_agreement(agreed, peer_ack.capabilities)
+            .map_err(|_| TransportError::CapabilityMismatch)?;
+        if peer_ack.device_id != self.peer_device_id {
+            return Err(TransportError::DeviceIdMismatch {
+                claimed: peer_ack.device_id.to_hex(),
+                actual: self.peer_device_id.to_hex(),
+            });
+        }
+
+        Ok(SessionInfo {
+            peer_device_id: self.peer_device_id,
+            peer_name: peer_hello.device_name,
+            capabilities: agreed,
+            local_side: self.local_side(),
+        })
+    }
+
+    /// 主动关闭连接。
+    pub fn close(&self) {
+        self.connection.close(quinn::VarInt::from_u32(0), b"bye");
+    }
+}
+
+/// 两端同时发起时保留哪一条：设备 ID 较小的一方作为 QUIC client 的那条。
+///
+/// 对称判定，两端独立计算也必然一致（`doc/Design.md`「发现与连接」）。
+#[must_use]
+pub fn keep_connection(local: DeviceId, peer: DeviceId, local_side: Side) -> bool {
+    let local_should_be_client = local < peer;
+    local_should_be_client == (local_side == Side::Client)
+}
+
+/// 建 UDP socket 并显式设置收发缓冲（Windows 默认约 64 KB，会卡吞吐）。
+fn bind_udp(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(bind_addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_nonblocking(true)?;
+    // 缓冲设置失败不致命（部分平台有上限），继续用默认值。
+    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(SOCKET_BUFFER_BYTES);
+    socket.bind(&bind_addr.into())?;
+    Ok(socket.into())
+}
+
+fn peer_device_id(connection: &Connection) -> Result<DeviceId> {
+    let identity = connection
+        .peer_identity()
+        .ok_or(TransportError::MissingPeerIdentity)?;
+    let certificates = identity
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .map_err(|_| TransportError::MissingPeerIdentity)?;
+    let end_entity = certificates
+        .first()
+        .ok_or(TransportError::MissingPeerIdentity)?;
+    let spki = localsync_identity::spki_from_certificate(end_entity.as_ref())?;
+    Ok(localsync_identity::device_id_from_spki(&spki))
+}
+
+async fn read_message(recv: &mut RecvStream) -> Result<Msg> {
+    let mut header = [0_u8; FRAME_HEADER_BYTES];
+    recv.read_exact(&mut header).await?;
+    let declared = u32::from_be_bytes(header) as usize;
+    if declared > MAX_CONTROL_FRAME_BYTES {
+        return Err(TransportError::FrameTooLarge {
+            size: declared,
+            max: MAX_CONTROL_FRAME_BYTES,
+        });
+    }
+
+    let mut body = vec![0_u8; declared];
+    recv.read_exact(&mut body).await?;
+    Ok(decode_body(&body)?)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn id(seed: u8) -> DeviceId {
+        DeviceId::from_bytes([seed; 32])
+    }
+
+    #[test]
+    fn smaller_device_id_becomes_client() {
+        let small = id(1);
+        let large = id(2);
+
+        assert!(keep_connection(small, large, Side::Client));
+        assert!(!keep_connection(small, large, Side::Server));
+        assert!(!keep_connection(large, small, Side::Client));
+        assert!(keep_connection(large, small, Side::Server));
+    }
+
+    #[test]
+    fn exactly_one_side_of_a_simultaneous_dial_survives() {
+        let small = id(1);
+        let large = id(2);
+
+        // 情形一：A(小) 发起的那条，A 端是 Client，B 端是 Server。
+        let a_keeps = keep_connection(small, large, Side::Client);
+        let b_keeps = keep_connection(large, small, Side::Server);
+        assert!(a_keeps && b_keeps, "两端必须保留同一条连接");
+
+        // 情形二：B(大) 发起的那条，两端都丢弃。
+        assert!(!keep_connection(small, large, Side::Server));
+        assert!(!keep_connection(large, small, Side::Client));
+    }
+}

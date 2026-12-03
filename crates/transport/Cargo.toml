@@ -1,0 +1,23 @@
+[package]
+name = "localsync-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "LocalSync 传输层：QUIC 建连、SPKI 固定、双向握手、连接仲裁"
+publish = false
+
+[dependencies]
+localsync-identity = { path = "../identity" }
+localsync-proto = { path = "../proto" }
+quinn = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+
+[lints]
+workspace = true

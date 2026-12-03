@@ -7,10 +7,12 @@
 ```text
 Cargo.toml              workspace（edition 2024，resolver 3）
 crates/
-└── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
+├── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
+├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID（M1）
+└── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁（M1）
 ```
 
-尚未开始的 crate（`identity` / `discovery` / `transport` / `fs` / `diff` / `store` / `engine` / `platform` / `cli` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+尚未开始的 crate（`discovery` / `fs` / `diff` / `store` / `engine` / `platform` / `cli` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -45,6 +47,13 @@ cargo build --workspace --all-targets --offline
 | `serde` | 1.0.229 | `proto` | 消息与路径的结构化序列化；字段顺序即线上顺序 |
 | `bincode` | 2.0.1 | `proto` | 紧凑、稳定的 varint 编码；用 `bincode::serde` API，**关闭 `derive` 特性**（本地缓存无 `bincode_derive`） |
 | `thiserror` | 2.0.21 | 全部领域层 | 类型化错误，符合 `AGENTS.md` 第 6 节 |
+| `blake3` | 1.8.9 | `identity`（设备 ID 指纹） | 设备 ID = BLAKE3(SPKI)；文件内容哈希仍归 `fs`（M4） |
+| `rcgen` | 0.13.2 | `identity` | 生成 Ed25519 密钥对与自签证书 |
+| `quinn` | 0.11.12 | `transport` | QUIC 传输；**必须关默认特性改用 `rustls-ring`**（见下） |
+| `rustls` | 0.23.47 | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
+| `rustls-pki-types` | 1.16.0 | `transport` | 证书 / 私钥 DER 类型（rustls 的公开类型层） |
+| `socket2` | 0.6.5 | `transport` | 显式设置 UDP 收发缓冲（std 无此 API；Windows 默认 64 KB 会卡吞吐） |
+| `tokio` | 1.54.1 | `transport` 及后续 | 异步运行时；`macros` 仅测试用 |
 
 已确定、尚未引入：
 
@@ -56,7 +65,7 @@ cargo build --workspace --all-targets --offline
 | `blake3` | M4 | `fs` |
 | `slint` | M7 | `ui` |
 
-截至 2026-12-03 已在本机临时工程实测可离线编译（未引入本仓库）：`quinn 0.11`、`mdns-sd 0.13`、`rcgen 0.13`、`blake3 1`、`rusqlite 0.32`（bundled SQLite）。
+`quinn` / `rcgen` / `blake3` 已引入并跑通（M1 传输层切片）；`mdns-sd 0.13`、`rusqlite 0.32`（bundled SQLite）已在本机临时工程实测可离线编译，待对应里程碑引入。
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
 
@@ -109,3 +118,13 @@ cargo build --workspace --all-targets --offline                   通过
 测试分布：`crates/proto` 单元测试 39 个 + `tests/m0_stub_handshake_manifest.rs` 3 个（M0 退出标准）。
 
 同日补充：定位并修复 cargo 的代理误配（见第七节），M1 依赖在本机临时工程完成 fetch + 离线编译验证。
+
+### M1 传输层切片（2026-12-03）
+
+```text
+cargo test --workspace --offline       59 passed / 0 failed
+```
+
+- `localsync-identity`：15 单测（DER 解析、SPKI 与证书一致性、设备 ID 稳定性）；
+- `localsync-transport`：2 单测 + 5 回环集成测试（双向握手、SPKI 固定拒绝、同时发起只保留一条连接、能力位不兼容透出）；
+- 集成测试全部走 127.0.0.1 的真实 QUIC，用时 0.32s，不依赖外网与 mDNS。

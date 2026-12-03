@@ -18,7 +18,10 @@ pub mod message;
 pub mod path;
 pub mod version;
 
-pub use codec::{FrameBuffer, MAX_CONTROL_FRAME_BYTES, decode_frame, encode_frame};
+pub use codec::{
+    FRAME_HEADER_BYTES, FrameBuffer, MAX_CONTROL_FRAME_BYTES, decode_body, decode_frame,
+    encode_body, encode_frame,
+};
 pub use error::{PathError, ProtoError, Result};
 pub use id::{DeviceId, Digest, MappingId, SessionId};
 pub use manifest::{

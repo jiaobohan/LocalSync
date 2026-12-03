@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto"]
+members = ["crates/identity", "crates/proto", "crates/transport"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,13 @@ rust-version = "1.85"
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 thiserror = "2.0.21"
+rcgen = "0.13.2"
+blake3 = "1.8.9"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1.16.0"
+socket2 = "0.6.5"
+tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
