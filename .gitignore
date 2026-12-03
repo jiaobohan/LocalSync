@@ -1,21 +1,73 @@
-# Rust
+# ---------- Rust ----------
 /target/
 **/*.rs.bk
 *.pdb
+*.profraw
+*.profdata
 
-# 引擎联调与测试产物
-/.localsync-test/
-
-# 构建与打包
+# ---------- 构建与打包产物 ----------
 /dist/
 *.apk
 *.aab
 *.msi
 *.deb
+*.rpm
+*.AppImage
 
-# 编辑器与系统
+# ---------- Android / Gradle ----------
+.gradle/
+**/local.properties
+**/build/
+**/.cxx/
+*.iml
+*.hprof
+captures/
+
+# ---------- 签名、密钥与本地配置（绝不入库） ----------
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+keystore.properties
+.env
+.env.*
+!.env.example
+
+# ---------- 运行时数据 ----------
+/.localsync/
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+!**/fixtures/**/*.db
+
+# ---------- 日志与覆盖率 ----------
+*.log
+/logs/
+/coverage/
+lcov.info
+tarpaulin-report.*
+
+# ---------- 测试快照 ----------
+*.snap.new
+
+# ---------- 临时文件 ----------
+*.tmp
+*.part
+*.orig
+*.rej
+*~
+*.swp
+*.swo
+
+# ---------- 编辑器与系统 ----------
 .idea/
 .vscode/
-*.swp
 .DS_Store
+._*
 Thumbs.db
+desktop.ini

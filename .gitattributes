@@ -1,16 +1,58 @@
-# 统一换行符，避免 Windows / Debian / Android 三端的 diff 噪音
+# 默认：按内容识别文本，统一 LF，避免三端 diff 噪音
 * text=auto eol=lf
 
-# Windows 脚本保留 CRLF
-*.bat text eol=crlf
-*.cmd text eol=crlf
+# ---------- 必须固定换行符的脚本 ----------
+*.sh        text eol=lf
+gradlew     text eol=lf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+*.ps1       text eol=crlf
 
-# 二进制
-*.png binary
-*.jpg binary
-*.ico binary
+# ---------- 图片 ----------
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.ico  binary
+*.icns binary
+
+# ---------- 字体 ----------
+*.ttf   binary
+*.otf   binary
+*.woff  binary
 *.woff2 binary
-*.apk binary
-*.aab binary
-*.msi binary
-*.deb binary
+
+# ---------- 音视频 ----------
+*.mp4 binary
+*.webm binary
+*.wav binary
+*.mp3 binary
+
+# ---------- 归档 ----------
+*.zip binary
+*.gz  binary
+*.tar binary
+*.7z  binary
+
+# ---------- 原生库与可执行 ----------
+*.exe   binary
+*.dll   binary
+*.so    binary
+*.dylib binary
+*.a     binary
+*.lib   binary
+*.jar   binary
+*.wasm  binary
+
+# ---------- 密钥与证书 ----------
+*.jks      binary
+*.keystore binary
+*.p12      binary
+*.pem      binary
+*.der      binary
+
+# ---------- 数据库（作为测试夹具提交时） ----------
+*.db       binary
+*.sqlite   binary
+*.sqlite3  binary
