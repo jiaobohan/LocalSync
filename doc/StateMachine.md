@@ -1,0 +1,199 @@
+# 差异状态机
+
+本文件是 `diff` 与 `engine` 的可执行规格：差异分类、动作决策、冲突终局、严格模式护栏与会话状态迁移。语义来源是 `doc/Design.md` 第二节；协议字段见 `doc/Protocol.md`，基线表见 `doc/Database.md`。
+
+归属：**分类与动作决策的唯一实现是 `diff`**；**终局与执行编排的唯一实现是 `engine`**。UI 与 CLI 不得自行判定四类差异。
+
+## 一、输入
+
+| 输入 | 来源 | 说明 |
+| --- | --- | --- |
+| `local` | `fs` 全扫本机映射根 | `Option<Entry>`：`None` 表示本机不存在 |
+| `remote` | 对端清单（`doc/Protocol.md` 第四节） | `Option<Entry>`：`None` 表示源端不存在 |
+| `baseline` | `sync_state`（`doc/Database.md` 第 5 表） | `Option<Baseline>`：`None` 表示无基线 |
+| `mode` | 映射默认值 / 单次覆盖 | `Loose`（默认）/ `Strict` |
+| `choice` | 用户选择 | 仅冲突时存在：`KeepRemote` / `KeepBoth` / `KeepLocal` |
+
+`Entry` 的比较字段：`kind`、`size`、`hash`、`mtime_ns`。
+
+比较纪律：
+
+- **内容是否相同只由 `hash` 裁决**；`size` 与 `mtime` 只用于跳过重哈希（详见 `doc/Design.md`「变更检测」）。
+- `mtime_ns` 带容差（FAT 2 秒、其余 1 秒），但容差 **不参与** 一致性裁决，只参与"是否需要重算哈希"。
+- 目录（`kind = Dir`）没有 `hash`：目录的一致性由子项收敛保证，目录本身不产生内容差异。
+
+## 二、差异分类（`diff::classify`）
+
+四类差异固定为：`Same`（一致）、`RemoteOnly`（仅对方）、`LocalOnly`（仅本地）、`Different`（双方均有但不同）。
+
+```text
+classify(local, remote, baseline) -> DiffClass
+
+match (local, remote):
+    (None, None)          -> Same                  // 两侧都无：无条目，不参与后续
+    (None, Some(_))       -> RemoteOnly
+    (Some(_), None)       -> LocalOnly
+    (Some(l), Some(r))    -> if l.kind == r.kind
+                               && l.size == r.size
+                               && l.hash == r.hash
+                               && l.hash.is_some() == r.hash.is_some()
+                             then Same
+                             else Different(attribute(l, r, baseline))
+```
+
+`attribute` 只在 `Different` 时给出归属：
+
+| 条件 | 归属 | 说明 |
+| --- | --- | --- |
+| `baseline = None` | `Both` | 无基线：双方均有且不同，一律按冲突处理 |
+| `l.kind != r.kind` | `Both` | 类型不同（文件 ↔ 目录）不可静默替换 |
+| `l.hash == baseline.hash && r.hash != baseline.hash` | `RemoteChanged` | 单方（对端）修改 |
+| `l.hash != baseline.hash && r.hash == baseline.hash` | `LocalChanged` | 单方（本机）修改 |
+| 其余 | `Both` | 双方修改，或基线自相矛盾（按更保守的一侧处理） |
+
+`hash = None`（目录）参与 `Different` 判定时沿用 `kind` 规则：目录 ↔ 目录的差异不产生冲突，只由子项差异驱动动作。
+
+折叠碰撞：扫描结果按 `path_key` 聚合时出现两条不同 `path` 映射到同一 `key`（`A.txt` / `a.txt`），该 `key` 下的条目一律标记 `PathCollision`、跳过本轮回合，并写 `Fault { code: PathRejected }` 事件。绝不静默覆盖。
+
+## 三、动作矩阵（`diff::plan`）
+
+| 差异 | 严格模式 | 宽松模式（默认） | 回收站 |
+| --- | --- | --- | --- |
+| `Same` | `Skip` | `Skip` | — |
+| `RemoteOnly` | `Pull` | `Pull` | — |
+| `LocalOnly` | `TrashLocal` | `KeepLocal` | 入 `.localsync/trash/<时间戳>/` |
+| `Different` / `RemoteChanged` | `PullOverwrite` | `PullOverwrite` | 本机旧版先入回收站 |
+| `Different` / `LocalChanged` | `PullOverwrite` | `PullOverwrite` | 同上 |
+| `Different` / `Both` | `Conflict(choice)` | `Conflict(choice)` | 见第四节 |
+| `PathCollision` | `SkipCollision` | `SkipCollision` | — |
+
+要点：
+
+- 严格与宽松的差异 **只在"本机有、源端无"**：严格删除，宽松保留。其余动作完全相同。
+- `PullOverwrite` 覆盖前把本机旧版移入回收站（与冲突 `KeepRemote` 一致）。这是 `doc/Design.md`「保留对方（覆盖本机，旧版入回收站）」的统一化，避免"静默覆盖"出现不可撤销的数据丢失。
+- 目录动作先于文件动作排序：创建目录 → 拉取文件 → 删除本地项（严格）→ 清理空目录。条目排序以 `path_key` 为稳定序，保证两端与多次运行为同一顺序（可复现）。
+- 单次同步的模式覆盖 **不写回** `mappings.default_mode`。
+
+## 四、冲突三选项
+
+冲突是唯一需要用户决策的分支。三项选择及其终局：
+
+| 选项 | 动作 | 终局 |
+| --- | --- | --- |
+| `KeepRemote`（保留对方） | 本机旧版 → 回收站；拉取源端版本 | 该条目一致 |
+| `KeepBoth`（两边都留） | 本机版本移入 `.localsync/conflicts/<时间戳>/<相对路径>`；再拉取源端版本 | 该条目一致 |
+| `KeepLocal`（保留本地） | 跳过拉取；不写 `sync_state.hash` | 待定：`sync_state.status = 1` |
+
+- 未作选择的冲突 → 按"待定"处理并保持冲突状态，不默认覆盖。
+- `KeepBoth` 的目标目录 `.localsync/conflicts/` 与 `.localsync/trash/` 都在映射内的排除区，不计入清单、不参与差异。
+- `KeepLocal` 是唯一允许"结论不为一致"的路径；会话结论必须显式带待定计数。
+
+## 五、严格模式护栏
+
+严格模式会删除本机独有文件，四道护栏缺一不可：
+
+| 护栏 | 条件 | 违反时 |
+| --- | --- | --- |
+| G1 全扫前提 | 本机全扫成功且完整（`scan_complete = true`） | 拒绝执行删除；会话 `Failed`，不做任何写操作 |
+| G2 方向互斥 | 同一映射同时只有一个方向的活动会话 | 后发起方收到 `Fault { code: Busy }` 并等待/退出 |
+| G3 阈值确认 | 首次严格同步，或待删条目 > 100，或待删条目 > 条目总量 10% | 展示方向与待删清单，用户确认后才执行；取消 → `Failed` |
+| G4 回收站 | 删除一律先移动进回收站并写 `trash_index` | 移动失败即中止该条目，不直接删 |
+
+G2 仲裁规则与连接仲裁一致：双方同时发起时，设备 ID 较小的一方保留，另一方退让（`Busy`）。宽松模式无删除，两个方向可同时进行，结果收敛为并集，不仲裁。
+
+G3 的阈值只在严格模式生效；宽松模式没有待删清单，不需要确认。
+
+## 六、会话状态机（`engine`）
+
+```text
+Idle
+ └─(Start)────────────► Prepare
+                          │  G2：严格模式抢占方向（失败 → Failed(Busy)）
+                          ▼
+                       ScanLocal          // 全扫本机；G1 置位 scan_complete
+                          ▼
+                     FetchManifest        // MappingsGet → ManifestOpen；代数+摘要相同则跳过
+                          ▼
+                       Classify           // diff::classify + 折叠碰撞检测
+                          ▼
+                        Plan              // diff::plan（严格 / 宽松）
+                          ▼
+                  ┌───────┴────────┐
+                  │ 有删除且触发 G3 │
+                  └───────┬────────┘
+                    是 ──► ConfirmDeletes ──(取消)──► Failed(Cancelled)
+                    否 ──┐
+                          ▼
+                       Execute            // 目录 → 拉取 → 删除 → 冲突处理
+                          ▼
+                        Verify            // 重扫 + 与源端清单逐项比对
+                          ▼
+                       Settled
+```
+
+`Settled` 三态（与 `sync_log.status` 对应）：
+
+| 终局 | 判定 | `sync_log.status` |
+| --- | --- | --- |
+| `Consistent` | 严格：差异为零；宽松：源端有的本机都有且一致（仅本地项不计） | 1 |
+| `InconsistentPending(n)` | 存在 `n` 个 `KeepLocal` 待定项 | 2 |
+| `Failed(reason)` | 扫描失败、方向被占、用户取消、执行中断、校验不过 | 3 |
+
+失败与中断：
+
+- 执行中断（进程被杀、连接断）→ 重启后 `sync_log.status = 0` 的行补记为 `3 / interrupted`；
+- 已落盘的条目回滚依靠 `sync_state` 仍是上一代基线，下一轮重新判定；半成品文件由启动清理删除；
+- **扫描失败在严格模式下直接 `Failed`**，不进入 `Execute`；宽松模式可继续执行拉取（无删除风险），但会话结论不得标为 `Consistent`。
+
+## 七、不变量
+
+| # | 不变量 |
+| --- | --- |
+| I1 | 写入与删除只发生在本机；协议中不存在远程写消息 |
+| I2 | 宽松模式绝不删除本地文件；`LocalOnly` 一律保留 |
+| I3 | 严格模式只删除"源端不存在的路径"；源端存在的路径一律不删 |
+| I4 | 任何删除 / 覆盖前，旧内容必须已在回收站内且 `trash_index` 有行 |
+| I5 | 严格模式的删除决策必须基于完整全扫（G1） |
+| I6 | 冲突未决策时不覆盖；`KeepLocal` 必须落为待定而非静默一致 |
+| I7 | 一致性只由哈希裁决；`mtime` 不参与裁决 |
+| I8 | 同一映射下严格模式同时只有一个方向（G2） |
+| I9 | 重复同步零变更；有限轮同步后收敛（收敛性测试见 M4） |
+
+## 八、判定用例矩阵（`diff` 单元测试清单）
+
+列：`L` 本机存在、`R` 源端存在、`B` 基线存在；动作按 `严格 / 宽松`。
+
+| # | L | R | B | 哈希关系 | 分类 | 动作 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | — | — | — | — | `Same` | `Skip / Skip` |
+| 2 | 无 | 有 | — | — | `RemoteOnly` | `Pull / Pull` |
+| 3 | 有 | 无 | 无 | — | `LocalOnly` | `Trash / Keep` |
+| 4 | 有 | 无 | 有（一致过） | 源端删除 | `LocalOnly` | `Trash / Keep` |
+| 5 | 有 | 有 | — | `l == r` | `Same` | `Skip / Skip` |
+| 6 | 有 | 有 | — | `l != r` | `Different / Both` | `Conflict` |
+| 7 | 有 | 有 | 有 | `l == b`, `r != b` | `Different / RemoteChanged` | `PullOverwrite` |
+| 8 | 有 | 有 | 有 | `l != b`, `r == b` | `Different / LocalChanged` | `PullOverwrite` |
+| 9 | 有 | 有 | 有 | `l != b`, `r != b` | `Different / Both` | `Conflict` |
+| 10 | 有 | 有 | 有 | `l == r == b` | `Same` | `Skip` |
+| 11 | 有 | 有 | 无 | `l == r` | `Same` | `Skip` |
+| 12 | 文件 | 目录 | 任意 | — | `Different / Both` | `Conflict` |
+| 13 | 有 | 有 | 有 | 基线矛盾 | `Different / Both` | `Conflict` |
+| 14 | 折叠碰撞 | — | — | — | `PathCollision` | `Skip + Fault` |
+
+覆盖率要求（M4 退出标准的一部分）：
+
+- 与参考模型做随机操作序列对照，逐项一致；
+- 幂等：连续两次同步，第二轮动作数为 0；
+- 收敛：宽松模式下 A→B 与 B→A 交替执行，有限轮后两侧并集一致。
+
+## 九、实现映射
+
+| 规格条目 | 实现位置 | 里程碑 |
+| --- | --- | --- |
+| `classify` / `attribute` | `crates/diff` | M4 |
+| `plan` / 动作排序 | `crates/diff` | M4 |
+| 折叠碰撞检测 | `crates/diff`（键来自 `proto::path`） | M4 |
+| 会话状态机 / 终局 | `crates/engine` | M6 |
+| G3 确认交互 | `engine` → CLI / UI 事件通道 | M6 / M7 |
+| G1 / G4 执行与回收站 | `engine` + `fs` | M6 |
+| 判定用例矩阵 | `crates/diff/tests` | M4 |

@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
+thiserror = "2.0.21"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# 生产代码避免无条件 unwrap / expect（AGENTS.md 第 6 节）
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "warn"
+dbg_macro = "warn"

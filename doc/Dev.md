@@ -1,0 +1,99 @@
+# 开发与门禁
+
+本文件承载构建方式、门禁命令、依赖理由与提交约定。语义、路标、仓库结构分别以 `doc/Design.md`、`doc/Roadmap.md`、`AGENTS.md` 为准。
+
+## 一、当前骨架
+
+```text
+Cargo.toml              workspace（edition 2024，resolver 3）
+crates/
+└── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
+```
+
+尚未开始的 crate（`identity` / `discovery` / `transport` / `fs` / `diff` / `store` / `engine` / `platform` / `cli` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+
+分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
+
+## 二、工具链
+
+| 项 | 现状 |
+| --- | --- |
+| rustc / cargo | 1.99.1 |
+| edition | 2024（`rust-version = 1.85`） |
+| 已装 target | `x86_64-pc-windows-msvc` |
+| Android 工具链 | **缺失**：NDK r27+、`cargo-ndk`、`adb` 均未安装，T1 阻塞 |
+
+## 三、门禁命令
+
+四条全绿才算完成一次修改：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo test --workspace --offline
+cargo build --workspace --all-targets --offline
+```
+
+`--offline` 的原因见第七节；在能联网的机器上去掉即可，命令语义不变。
+
+## 四、依赖与理由
+
+生产依赖只允许出现在其归属 crate，新增必须写明理由。
+
+| 依赖 | 版本 | 归属 | 理由 |
+| --- | --- | --- | --- |
+| `serde` | 1.0.229 | `proto` | 消息与路径的结构化序列化；字段顺序即线上顺序 |
+| `bincode` | 2.0.1 | `proto` | 紧凑、稳定的 varint 编码；用 `bincode::serde` API，**关闭 `derive` 特性**（本地缓存无 `bincode_derive`） |
+| `thiserror` | 2.0.21 | 全部领域层 | 类型化错误，符合 `AGENTS.md` 第 6 节 |
+
+已确定、尚未引入：
+
+| 依赖 | 引入里程碑 | 归属 |
+| --- | --- | --- |
+| `tokio`、`quinn`、`rustls`、`rcgen` | M1 | `transport` / `identity` |
+| `mdns-sd` | M1 | `discovery` |
+| `rusqlite`（bundled） | M2 / M3 | `store` |
+| `blake3` | M4 | `fs` |
+| `slint` | M7 | `ui` |
+
+`blake3` 未在 M0 引入是刻意的：`proto::Digest` 只是 32 字节不透明值，哈希的唯一生产实现属于 `fs`（`AGENTS.md` 第 5 节）。
+
+## 五、契约冻结
+
+`proto_version = 1` 自 M0 冻结：
+
+- 枚举变体只追加到末尾，结构体字段只追加到末尾；
+- 语义变更 → 提升 `proto_version` 并单独立项，不就地改；
+- 修改 `crates/proto` 必须同步 `doc/Protocol.md` 与 `crates/proto/tests/m0_stub_handshake_manifest.rs`；
+- `proto` 里禁止出现业务判定（差异分类、会话终局）与平台 `cfg`。
+
+## 六、提交清单
+
+1. 只改当前里程碑相关文件，不提前实现后续里程碑；
+2. 先写失败测试再实现，测试用临时目录、不依赖网络与真实用户目录；
+3. `unwrap` / `expect` 只允许出现在测试与夹具，生产路径用类型化错误；
+4. 四条门禁全绿；
+5. 更新 `doc/Roadmap.md` 的状态与**证据**（没有证据不得标记完成）；
+6. 用户可见行为变化同步 `doc/Design.md`；
+7. 不提交 `target/`、数据库、密钥、Android 本地产物（`.gitignore` 已覆盖）。
+
+## 七、已知环境限制
+
+| 限制 | 影响 | 处置 |
+| --- | --- | --- |
+| 无外网访问（代理不可达） | 依赖只能取自本地 cargo 缓存；`postcard` 等不在缓存中的库不可用 | 门禁命令带 `--offline`；引入新依赖前先确认缓存可用 |
+| Android 工具链缺失 | T1（Android 前置验证）无法开工 | 见 `doc/Roadmap.md` 第三节 T1 与第六节决策节点的顺延说明 |
+| 仅 `x86_64-pc-windows-msvc` target | 无法在本机交叉验证 Debian / Android 构建 | M7 / M8 前补 target 与交叉构建环境 |
+
+## 八、M0 门禁记录
+
+2026-12-03：
+
+```text
+cargo fmt --all -- --check                通过
+cargo clippy --workspace --all-targets --offline -- -D warnings   通过
+cargo test --workspace --offline          42 passed / 0 failed
+cargo build --workspace --all-targets --offline                   通过
+```
+
+测试分布：`crates/proto` 单元测试 39 个 + `tests/m0_stub_handshake_manifest.rs` 3 个（M0 退出标准）。

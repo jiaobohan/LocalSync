@@ -7,6 +7,10 @@
 | 内容 | 唯一来源 |
 | --- | --- |
 | 功能语义、同步模式、协议与校验规则 | `doc/Design.md` |
+| 协议消息表、编解码、路径编码、版本与能力位 | `doc/Protocol.md` + `crates/proto` |
+| 差异分类、动作矩阵、冲突终局、会话状态机 | `doc/StateMachine.md` |
+| SQLite schema、事务边界、迁移规则 | `doc/Database.md` |
+| 构建方式与门禁命令 | `doc/Dev.md` |
 | 里程碑、顺序、退出标准、决策节点 | `doc/Roadmap.md` |
 | 仓库结构与分层 | 本文件 |
 | 依赖与版本 | `Cargo.toml`、`Cargo.lock` |

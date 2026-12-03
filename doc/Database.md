@@ -1,0 +1,242 @@
+# 数据库规格
+
+本文件是 `store` crate 的可执行规格：七张表的 schema、列语义、事务边界与迁移规则。语义来源是 `doc/Design.md`。
+
+## 一、通用约定
+
+| 项 | 规定 |
+| --- | --- |
+| 引擎 | SQLite 3（`rusqlite` bundled） |
+| PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
+| schema 版本 | `PRAGMA user_version`（当前 `1`），不额外建 meta 表 |
+| 表选项 | `STRICT`（列类型受检）+ 主键单列的普通表；`WITHOUT ROWID` 用于纯键值缓存表 |
+| 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
+| 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
+| 归一化键 | `BLOB`，由 `proto::path::PathBytes::key(PathStyle)` 产生，是去重与比对的唯一依据 |
+| 哈希 | `BLOB(32)`，BLAKE3 |
+| 布尔 | `INTEGER`，`CHECK (col IN (0,1))` |
+| 外键 | 开启 `foreign_keys=ON`；映射删除级联清理缓存与基线 |
+
+命名：
+
+- `path_key` 列永远是由 `path` 派生的归一化键，不手工填写；
+- 时间列以 `_at` 结尾；
+- 区分"源端 / 本机"的镜像字段以 `peer_` 前缀标记。
+
+## 二、表结构
+
+### 1. `devices` — 信任库
+
+```sql
+CREATE TABLE devices (
+    device_id      BLOB    NOT NULL PRIMARY KEY CHECK (length(device_id) = 32),
+    public_key     BLOB    NOT NULL CHECK (length(public_key) BETWEEN 32 AND 128),
+    display_name   TEXT    NOT NULL DEFAULT '' CHECK (length(display_name) <= 64),
+    trust_state    INTEGER NOT NULL DEFAULT 0 CHECK (trust_state IN (0,1,2)),
+    paired_at      INTEGER,
+    last_seen_at   INTEGER,
+    last_addr      TEXT,
+    created_at     INTEGER NOT NULL
+) STRICT;
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `device_id` | Ed25519 公钥指纹前 32 字节（见 `doc/Protocol.md` 第二节） |
+| `public_key` | SubjectPublicKeyInfo 公钥字节，用于 SPKI 固定与短码派生 |
+| `trust_state` | `0 = 待配对`、`1 = 已信任`、`2 = 已撤销` |
+| `paired_at` | 配对完成时间；未配对为 `NULL` |
+| `last_seen_at` / `last_addr` | 最近成功连接的时间与地址，仅用于展示与手动 IP 兜底 |
+
+**私钥绝不入本表**：私钥只存系统安全存储；短码不落库。
+
+### 2. `grants` — 读授权（不镜像）
+
+```sql
+CREATE TABLE grants (
+    grant_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    peer_device_id  BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+    root_path       BLOB    NOT NULL,
+    revoked_at      INTEGER,
+    created_at      INTEGER NOT NULL,
+    UNIQUE (peer_device_id, root_path)
+) STRICT;
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `root_path` | 本机暴露给对端的目录绝对路径（也可指向文件，单文件共享） |
+| `revoked_at` | 撤销时间；非 `NULL` 表示已撤销，行保留用于历史审计 |
+
+授权是本地安全边界：**只在本机存在，不镜像到对端**。撤销后对端看到的映射降级为 `GrantRevoked`。
+
+### 3. `mappings` — 映射（半镜像）
+
+```sql
+CREATE TABLE mappings (
+    mapping_id       BLOB    NOT NULL PRIMARY KEY CHECK (length(mapping_id) = 16),
+    peer_device_id   BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+    local_root       BLOB    NOT NULL,
+    grant_id         INTEGER REFERENCES grants(grant_id) ON DELETE SET NULL,
+    default_mode     INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
+    generation       INTEGER NOT NULL DEFAULT 0,
+    manifest_digest  BLOB    CHECK (manifest_digest IS NULL OR length(manifest_digest) = 32),
+    peer_generation  INTEGER NOT NULL DEFAULT 0,
+    peer_digest      BLOB    CHECK (peer_digest IS NULL OR length(peer_digest) = 32),
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
+```
+
+| 列 | 镜像 | 语义 |
+| --- | --- | --- |
+| `mapping_id` | 是 | 创建端随机生成，双端同值 |
+| `peer_device_id` | 是 | 对端设备 |
+| `default_mode` | 是 | `0 = 宽松`（默认）、`1 = 严格`；单次同步可临时覆盖，不写回 |
+| `local_root` | 否 | 本机目录绝对路径；对端看到的是它自己的本地路径 |
+| `grant_id` | 否 | 本机对端的授权；`NULL` = 授权已撤销 → 对端显示降级 |
+| `generation` | 否 | **本机目录**的代数，内容变更时递增 |
+| `manifest_digest` | 否 | **本机目录**当前代数的清单摘要 |
+| `peer_generation` | 缓存 | 对端上次报告的代数，仅用于"代数未变则跳过清单交换" |
+| `peer_digest` | 缓存 | 对端上次报告的摘要 |
+
+镜像字段的冲突收敛在 M3 定案（同一次会话内由发起方提议、双方确认后写入，**不以设备时钟做 LWW**）。缓存列不具权威性：丢弃后只是多走一次清单交换。
+
+### 4. `hash_cache` — 哈希缓存
+
+```sql
+CREATE TABLE hash_cache (
+    mapping_id  BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key    BLOB    NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime_ns    INTEGER NOT NULL,
+    hash        BLOB    NOT NULL CHECK (length(hash) = 32),
+    hashed_at   INTEGER NOT NULL,
+    PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+```
+
+缓存键是 `(mapping_id, path_key)`，命中条件是 `size` 与 `mtime_ns` 与当前扫描结果 **完全相同**。任一不符即视为未命中并重算哈希（`mtime` 容差只用于跳过重哈希的快速判等，不写进本表）。
+
+### 5. `sync_state` — 基线
+
+```sql
+CREATE TABLE sync_state (
+    mapping_id     BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key       BLOB    NOT NULL,
+    size           INTEGER NOT NULL,
+    mtime_ns       INTEGER NOT NULL,
+    hash           BLOB    NOT NULL CHECK (length(hash) = 32),
+    synced_at      INTEGER NOT NULL,
+    status         INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0,1)),
+    pending_since  INTEGER,
+    PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX sync_state_pending ON sync_state(mapping_id) WHERE status = 1;
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `size` / `mtime_ns` / `hash` | 上一次两侧一致时的本机快照 |
+| `status` | `0 = 一致`、`1 = 待定`（冲突选择"保留本地"后的终态） |
+| `pending_since` | 进入待定的时间；`status = 0` 时为 `NULL` |
+
+基线是判定"单方修改 / 双方修改"的 **唯一** 依据（见 `doc/StateMachine.md`）。不允许旁路本表另建状态：缺失基线行即"无基线"，等价于双方均有且不同时按冲突处理。
+
+### 6. `sync_log` — 同步记录
+
+```sql
+CREATE TABLE sync_log (
+    log_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    mapping_id       BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    session_id       BLOB    NOT NULL CHECK (length(session_id) = 16),
+    peer_device_id   BLOB    NOT NULL,
+    mode             INTEGER NOT NULL CHECK (mode IN (0,1)),
+    started_at       INTEGER NOT NULL,
+    finished_at      INTEGER,
+    status           INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0,1,2,3)),
+    pulled_files     INTEGER NOT NULL DEFAULT 0,
+    pulled_bytes     INTEGER NOT NULL DEFAULT 0,
+    deleted_items    INTEGER NOT NULL DEFAULT 0,
+    conflicted_items INTEGER NOT NULL DEFAULT 0,
+    pending_items    INTEGER NOT NULL DEFAULT 0,
+    verify_diff      INTEGER,
+    abort_reason     TEXT
+) STRICT;
+
+CREATE UNIQUE INDEX sync_log_session ON sync_log(session_id);
+CREATE INDEX sync_log_by_mapping ON sync_log(mapping_id, started_at DESC);
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `status` | `0 = 进行中`、`1 = 一致`、`2 = 未完全一致`、`3 = 失败` |
+| `verify_diff` | 同步后一致性校验的差异条目数；`NULL` = 未执行校验 |
+| `abort_reason` | 中断原因（含强杀后重启补记的 `interrupted`） |
+
+启动时把所有 `status = 0` 的行改写为 `status = 3` 且 `abort_reason = 'interrupted'`，作为崩溃恢复的一部分。
+
+### 7. `trash_index` — 回收站索引
+
+```sql
+CREATE TABLE trash_index (
+    trash_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    mapping_id    BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    session_id    BLOB    CHECK (session_id IS NULL OR length(session_id) = 16),
+    original_path BLOB    NOT NULL,
+    path_key      BLOB    NOT NULL,
+    kind          INTEGER NOT NULL CHECK (kind IN (0,1)),
+    size          INTEGER NOT NULL DEFAULT 0,
+    hash          BLOB    CHECK (hash IS NULL OR length(hash) = 32),
+    trash_path    BLOB    NOT NULL,
+    deleted_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    restored_at   INTEGER,
+    UNIQUE (mapping_id, trash_path)
+) STRICT;
+
+CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored_at IS NULL;
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `original_path` / `path_key` | 被删除或覆盖前的原位置 |
+| `trash_path` | `.localsync/trash/<时间戳>/<相对路径>` 的实际落点 |
+| `expires_at` | `deleted_at + 30 天`；到期由清理任务删除 |
+| `restored_at` | 撤销时间；非 `NULL` 表示已恢复 |
+
+索引行与文件移动必须同事务：先移动成功再写行，移动失败不写行。行存在但 `trash_path` 不存在的记录视为已丢失，展示时标记 `missing` 并可清理。
+
+## 三、事务边界
+
+| 场景 | 事务内容 |
+| --- | --- |
+| 扫描并更新缓存 | `hash_cache` 批量 upsert；按批次提交，不重哈希未变化文件 |
+| 代数推进 | `mappings.generation + 1` 与 `mappings.manifest_digest` 更新同事务 |
+| 拉取落盘 | 文件原子替换 → `sync_state` upsert → `sync_log` 计数更新，三者同事务 |
+| 删除入回收站 | 文件移动成功 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
+| 会话开始 / 结束 | 开始写 `status = 0` 行；结束写 `finished_at` 与 `status`、`verify_diff` |
+
+WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖上表的补记规则与原子写，不依赖日志模式。
+
+## 四、迁移与演进
+
+- schema 变更递增 `user_version`，并附升级脚本；
+- 只增列 / 加表，不删列、不改列类型；删除数据用标记列为宜（如 `revoked_at`）；
+- 迁移必须在单事务内完成，失败回滚且保留原 `user_version`；
+- `hash_cache` 与 `sync_state` 是可重建数据：结构不兼容时允许直接清空重建（代价是重扫重哈希），但 `devices`、`grants`、`mappings`、`trash_index` 必须保留。
+
+## 五、归属与边界
+
+| 内容 | 归属 |
+| --- | --- |
+| DDL、升级脚本、行映射 | `store` |
+| 归一化键生成 | `proto::path`（`store` 只存储，不自行折叠） |
+| 哈希计算 | `fs`（`store` 只存结果） |
+| 会话状态、冲突终局 | `engine`（`store` 不判定业务状态） |
+| 跨 FFI | 禁止传入 `Connection`、文件句柄；只传 DTO |
+
+持久化类型只属于 `store`：`engine` 与边界层使用 DTO，由 `store` 显式映射，不把 SQL 行结构泄漏出去。

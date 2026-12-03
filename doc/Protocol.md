@@ -1,0 +1,232 @@
+# 协议规格
+
+本文件是 `proto` crate 的可执行规格：消息表、编解码、路径编码、版本与能力协商。语义来源是 `doc/Design.md`，此处不重复同步语义，只把"线上字节长什么样"钉死。
+
+**冻结规则**：`proto_version = 1` 的契约自 M0 冻结。此后 **只增不改**：
+
+- 枚举变体只追加到末尾（变体编号即线上 tag）；
+- 结构体字段只追加到末尾（字段顺序即线上顺序）；
+- 已发布字段的类型、单位、语义不得更改；
+- 需要变更语义时提升 `proto_version`，并单独立项。
+
+## 一、传输与分帧
+
+| 项 | 规定 |
+| --- | --- |
+| 传输 | QUIC（quinn），两端完全对等，连接角色仅由设备 ID 仲裁决定 |
+| 控制流 | 每连接 1 条双向流，承载本文件全部消息 |
+| 数据流 | 每文件 1 条双向流，承载文件字节，帧头由 M5 定义（见第六节） |
+| 分帧 | `u32` 大端长度前缀 + 载荷 |
+| 单帧上限 | 8 MiB（`MAX_CONTROL_FRAME_BYTES`）；超过即断连 |
+| 载荷编码 | bincode 2 `config::standard()`：小端、整数与序列长度用 varint、枚举为 varint 变体号 |
+| 尾部字节 | 解码后必须 **恰好** 消耗完载荷，否则视为协议错误 |
+| 编码归属 | 只允许 `proto` 定义线上格式；`engine` 不得自行拼字节 |
+
+`u32` 长度前缀是协议的一部分，与 bincode 内部的长度前缀无关：前者给流式读取定边界，后者给变长结构定边界。
+
+数据面与控制面分离：文件字节 **不** 经过 bincode（避免一次额外拷贝），只在控制流上交换开始 / 接受 / 结束 / 中止。
+
+## 二、握手
+
+两端对称，连接建立后各自按下列顺序执行，禁止等待对方先发：
+
+```text
+A: 发 Hello        B: 发 Hello
+A: 读 Hello        B: 读 Hello
+A: 发 HelloAck     B: 发 HelloAck
+A: 读 HelloAck     B: 读 HelloAck
+```
+
+| 消息 | 方向 | 字段 |
+| --- | --- | --- |
+| `Hello` | 请求 | `protocol_version: u16`、`capabilities: u64`、`device_id: DeviceId`、`device_name: PeerName` |
+| `HelloAck` | 响应 | `protocol_version: u16`、`capabilities: u64`（协商结果）、`device_id: DeviceId`、`device_name: PeerName` |
+
+`device_id` 是 Ed25519 公钥指纹：`BLAKE3(SubjectPublicKeyInfo 公钥字节)` 的前 32 字节。握手阶段它 **只是声称**，身份确认由传输层 SPKI 固定完成（M1）；两者不一致时立即断连。
+
+`HelloAck.capabilities` 必须等于 `Hello.capabilities ∩ 本端能力`，接收方按同一公式复算并校验，不一致视为协议错误。
+
+### 版本协商
+
+- v1 只接受精确相等：`peer.protocol_version != 1` → 发 `Fault { code: UpgradeRequired }` 后 `Bye`；
+- 未来扩展预留版本区间协商，字段不变，只放宽判定条件（属于"只增不改"允许的变更）。
+
+### 能力位
+
+`capabilities` 是 `u64` 位图。发送方必须把未定义位置 0；接收方忽略未定义位，协商时把它们从交集中剔除（向前兼容）。未定义位不参与分帧与解码。
+
+| 位 | 名称 | 必需 | 含义 | 里程碑 |
+| --- | --- | --- | --- | --- |
+| 0 | `STREAMING_MANIFEST` | 是 | 支持 `ManifestBegin/Chunk/End` 流式清单 | M3 |
+| 1 | `MANIFEST_SKIP` | 否 | 支持按代数 + 摘要跳过清单交换（`ManifestNotModified`） | M3 |
+| 2 | `RESUME_OFFSET` | 否 | 支持 `FileAccept.offset` 流内续传 | M5 |
+| 3 | `DIRTY_HINTS` | 否 | 支持 `ChangesHint` 增量告知 | M4 |
+| 4 | `FILE_ID` | 否 | 清单携带 `file_id`（二期，v1 恒 0） | 二期 |
+| 5 | `CHUNKED_HASH` | 否 | 二期分块哈希（v1 恒 0） | 二期 |
+
+规则：
+
+- `agreed = local ∩ peer ∩ SUPPORTED`；
+- `peer` 缺少任一 **必需** 位 → `Fault { code: UpgradeRequired }`；
+- 对端声明 `FILE_ID` 但本端未声明时，本端接收的清单中 `file_id` 必须为 `None`，否则 `Fault { code: PathRejected }`；
+- 能力位不参与分帧与解码，缺能力只影响是否使用对应消息。
+
+## 三、消息表
+
+变体编号 = 在 `Msg` 枚举中的声明顺序，从 0 开始，只追加。
+
+| # | 变体 | 类别 | 字段 | 里程碑 |
+| --- | --- | --- | --- | --- |
+| 0 | `Hello` | 握手请求 | 见第二节 | M1 |
+| 1 | `HelloAck` | 握手响应 | 见第二节 | M1 |
+| 2 | `Fault` | 事件 | `code: FaultCode`、`detail: String`（≤256 字节） | M1 |
+| 3 | `Bye` | 事件 | `reason: ByeReason` | M1 |
+| 4 | `MappingsGet` | 请求 | 无 | M3 |
+| 5 | `MappingsListing` | 响应 | `mappings: Vec<MappingInfo>`（≤256 条） | M3 |
+| 6 | `ManifestOpen` | 请求 | `mapping_id`、`known_generation: Option<u64>`、`known_digest: Option<Digest>` | M3 |
+| 7 | `ManifestNotModified` | 响应 | `mapping_id`、`generation: u64` | M3 |
+| 8 | `ManifestBegin` | 响应 | `mapping_id`、`generation`、`entry_count: u64`、`total_bytes: u64`、`digest: Digest` | M3 |
+| 9 | `ManifestChunk` | 响应 | `seq: u32`、`entries: Vec<ManifestEntry>`（≤512 条且 ≤1 MiB） | M3 |
+| 10 | `ManifestEnd` | 响应 | `mapping_id`、`generation`、`digest`、`chunk_count: u32` | M3 |
+| 11 | `FileOpen` | 请求 | `mapping_id`、`path`、`known_size: Option<u64>` | M5 |
+| 12 | `FileAccept` | 响应 | `offset: u64`、`total_size: u64`、`mtime_ns: i64`、`digest: Digest` | M5 |
+| 13 | `FileDone` | 事件 | `received_bytes: u64` | M5 |
+| 14 | `FileAbort` | 事件 | `code: FaultCode`、`detail: String` | M5 |
+| 15 | `ChangesHint` | 事件 | `mapping_id`、`generation: u64`、`paths: Vec<PathBytes>`（≤1024 条） | M4 |
+
+`MappingInfo`：
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `mapping_id` | `MappingId` | 映射标识，16 字节，创建端随机生成，双端镜像 |
+| `mode` | `SyncMode` | 默认模式：`Loose = 0`、`Strict = 1` |
+| `generation` | `u64` | 源端目录代数 |
+| `digest` | `Option<Digest>` | 源端当前代数清单摘要；尚未扫描出清单时为 `None` |
+| `state` | `MappingState` | `Active = 0`、`GrantRevoked = 1`（降级显示） |
+
+**协议里没有"写入对方目录"的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
+
+## 四、清单
+
+条目结构（`ManifestEntry`）：
+
+| 字段 | 类型 | 规则 |
+| --- | --- | --- |
+| `path` | `PathBytes` | 相对映射根，见第五节 |
+| `kind` | `EntryKind` | `File = 0`、`Dir = 1`；不传链接，未知类型解码失败 |
+| `size` | `u64` | 文件字节数；目录恒为 0 |
+| `mtime_ns` | `i64` | Unix 纪元纳秒；解码时不做合理性裁剪（时钟不可信） |
+| `hash` | `Option<Digest>` | 文件必有、目录必无；空文件的哈希是空内容的 BLAKE3，不是 `None` |
+| `file_id` | `Option<FileId>` | 二期预留，`FileId` 为 `u128`（inode 或 NTFS file ID）；v1 恒 `None` |
+
+流式交换：
+
+1. 拉取方发 `ManifestOpen`，`known_generation` / `known_digest` 为上次拿到的值（首次为 `None`）；
+2. 源端若发现代数与摘要都相同且双方都声明 `MANIFEST_SKIP`，回 `ManifestNotModified` 并结束，**不发任何 `ManifestChunk`**；
+3. 否则回 `ManifestBegin`，随后按 `seq` 从 0 递增发 `ManifestChunk`，条目不重排、不重复、不丢弃；
+4. 收尾发 `ManifestEnd`，`chunk_count` 必须与实际块数一致，`digest` 必须与 `ManifestBegin.digest` 相同；
+5. 拉取方只有在收齐并校验通过后才与源端清单摘要比对，失败则整轮作废（不保留部分清单）。
+
+分块上限：
+
+| 限制 | 值 | 归属 |
+| --- | --- | --- |
+| 每块条目数 | 512 | `proto` |
+| 每块编码字节 | 1 MiB | `proto` |
+| 清单总条目数 | 1,000,000 | `engine`（M3 校验） |
+| 清单总字节 | 1 TiB | `engine`（M3 校验） |
+
+分块按"条目编码长度累计 + 64 字节块开销预算"切分，保证编码后的 `ManifestChunk` 不超过 1 MiB。单条条目编码后若已超过 1 MiB，说明路径超出协议上限，发送侧必须跳过并报错，不得拆条目。
+
+代数（`generation`）：源端目录内容任一变更即递增，与变更同事务提交。拉取方只把代数当作"可能没变"的提示，最终一致性由摘要（`Digest`）裁决。
+
+摘要：清单摘要由 `fs` 按规范序列（按 `path_key` 排序后的条目逐条编码）计算 BLAKE3，`proto` 只承载 32 字节结果，不实现哈希。
+
+## 五、路径编码
+
+路径是 **字节串 + 编码标记**，不做 lossy 转换：
+
+| 字段 | 类型 | 规则 |
+| --- | --- | --- |
+| `encoding` | `PathEncoding` | `Utf8 = 0`、`Raw = 1` |
+| `bytes` | `Vec<u8>` | 段间用 `/` 分隔，不含前导 / 尾随分隔符 |
+
+结构约束（`PathBytes` 构造即校验，**解码阶段就拒绝**，非法路径不会进入引擎）：
+
+1. 非空；
+2. 不以 `/` 开头（非绝对）；
+3. 不以 `/` 结尾，且不含空段（`//`）；
+4. 不含 `.` 或 `..` 段；
+5. 不含 `\`（避免跨平台时被当作分隔符）；
+6. 不含 `\0` 与任何控制字符（`< 0x20`、`0x7f`）；
+7. 单段 ≤ 255 字节，整路径 ≤ 4096 字节，段数 ≤ 128；
+8. `encoding == Utf8` 时 `bytes` 必须是合法 UTF-8；`encoding == Raw` 时不对内容作字符集假设。
+
+平台归一化键（`path_key`，用于比较、去重、折叠碰撞检测）：
+
+| `PathStyle` | 平台 | 规则 |
+| --- | --- | --- |
+| `Sensitive` | Debian | 原始字节，原样比较 |
+| `Insensitive` | Windows、Android | 逐段：ASCII 大小写折叠 + 去掉尾随 `.` 与空格，段间用 `/` 连接 |
+
+ASCII 折叠是 **保守** 实现：非 ASCII 大小写的等价对（如西里尔字母）不会被折叠，结果只是"该合并的没合并"，不会把不同路径判成同一个。完整折叠留给 M4 之后接平台 API（Windows `CompareStringOrdinal`、Android `File.equals`），属已知限制，见 `doc/Roadmap.md` 风险节。
+
+折叠碰撞：两条不同路径产生相同 `key` 时（`A.txt` / `a.txt`），标记冲突并跳过，绝不静默覆盖；由 `diff` 在 M4 实现。
+
+`PathBuf` / `OsStr` 的转换归 `platform`，不属 `proto`：`proto` 里 **没有** `cfg(target_os)`，平台差异以 `PathStyle` 参数传入。
+
+Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Windows 卷时调用）：
+
+- 保留名：`CON`、`PRN`、`AUX`、`NUL`、`COM0-9`、`LPT0-9`（含带扩展名形式 `CON.txt`，大小写不敏感）；
+- 非法字符：`< > : " | ? *`；
+- 尾随点 / 空格（按段判断）；
+- ADS（`name:stream`）由 `:` 检查一并拒绝。
+
+### 对端清单是不可信输入：校验归属
+
+| Design 校验项 | 归属 | 实现点 |
+| --- | --- | --- |
+| 1. 非空、非绝对、无 `..`、不以分隔符结尾 | `proto` | `PathBytes` 解码校验 |
+| 2. 控制字符、段长 / 总长超限 | `proto` | `PathBytes` 解码校验 |
+| 2. Windows 保留名、`<>:"\|?*`、尾随点空格 | `proto` 提供检查 | `check_windows_compat()`，拉取侧调用 |
+| 3. 拒 ADS、拒链接 | `proto` + `fs` | ADS 同上一行；链接类型在扫描侧不产出，解码侧拒绝未知 `kind` |
+| 4. canonicalize 在映射根内、父链无符号链接 | `engine` / `fs` | M5 落盘前 |
+| 5. 大小上限与剩余空间 | `engine` | M5 落盘前 |
+| 6. 条目数与总字节上限 | `proto`（分块）+ `engine`（总量） | 第四节分块上限表、第四节 `ManifestBegin` 字段 |
+| 7. 落盘前哈希校验 | `fs` | M5 |
+
+## 六、数据面帧（M5 定义）
+
+以下内容在 M0 只做规格预留，不在 `proto` 实现：
+
+- 每条文件流的前 4 字节为 `u32` 大端 `payload_len`，随后是文件字节；
+- `FileOpen` 协商后由源端先发 `FileAccept`，`offset` 表示从文件第几字节开始发；
+- 有 `RESUME_OFFSET` 时拉取方按已有临时文件长度请求续传，无该能力时 `offset` 恒为 0；
+- 流结束由 `FileDone` 标记，字节数与 `FileAccept.total_size - offset` 不符即失败；
+- 任何中止都先发 `FileAbort` 再关流。
+
+## 七、错误码
+
+`FaultCode`：
+
+| 值 | 名称 | 触发场景 |
+| --- | --- | --- |
+| 0 | `UpgradeRequired` | 版本不兼容、缺少必需能力位 |
+| 1 | `Unauthorized` | 未配对、超出授权范围 |
+| 2 | `UnknownMapping` | 映射不存在或已删除 |
+| 3 | `PathRejected` | 路径校验失败、折叠碰撞、Windows 不兼容 |
+| 4 | `Busy` | 严格模式方向被占、并发超限 |
+| 5 | `Aborted` | 主动中止（取消同步、断点放弃） |
+| 6 | `Internal` | 本端内部错误；`detail` 给可读原因，可含路径，但不得含私钥 / 凭据 |
+
+`ByeReason`：`SessionEnd = 0`、`Shutdown = 1`、`IdleTimeout = 2`、`ProtocolFault = 3`。
+
+## 八、里程碑对应
+
+| 里程碑 | 本文件提供的契约 |
+| --- | --- |
+| M0 | 全部消息表、路径编码、版本与能力位、分块上限、错误码 |
+| M1 | 握手与 `Fault`/`Bye` 落地（`transport` 引用本文件） |
+| M3 | 映射列表与清单流式交换 |
+| M4 | `ChangesHint` |
+| M5 | 数据面帧、`FileOpen/Accept/Done/Abort` |
