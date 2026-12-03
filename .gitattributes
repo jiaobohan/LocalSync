@@ -1,0 +1,16 @@
+# 统一换行符，避免 Windows / Debian / Android 三端的 diff 噪音
+* text=auto eol=lf
+
+# Windows 脚本保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary
+*.apk binary
+*.aab binary
+*.msi binary
+*.deb binary

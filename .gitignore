@@ -1,0 +1,21 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# 引擎联调与测试产物
+/.localsync-test/
+
+# 构建与打包
+/dist/
+*.apk
+*.aab
+*.msi
+*.deb
+
+# 编辑器与系统
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
