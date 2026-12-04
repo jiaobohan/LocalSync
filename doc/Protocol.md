@@ -189,6 +189,8 @@ A: 读 HelloAck     B: 读 HelloAck
 
 摘要：清单摘要由 `fs` 按规范序列（按 `path_key` 排序后的条目逐条编码）计算 BLAKE3，`proto` 只承载 32 字节结果，不实现哈希。
 
+**M3 边界**：M3 由夹具提供 `digest`，接收侧只校验 `ManifestBegin` / `ManifestEnd` 摘要一致、块序号与条目 / 字节计数；按规范序列重算摘要随 M4 的 `fs` 接入。
+
 ## 五、路径编码
 
 路径是 **字节串 + 编码标记**，不做 lossy 转换：

@@ -1,0 +1,21 @@
+[package]
+name = "localsync-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "LocalSync 编排层：映射对账、清单交换与会话驱动（M3）"
+publish = false
+
+[dependencies]
+localsync-proto = { path = "../proto" }
+localsync-store = { path = "../store" }
+localsync-transport = { path = "../transport" }
+ring = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+localsync-identity = { path = "../identity" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

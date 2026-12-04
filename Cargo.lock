@@ -288,6 +288,7 @@ name = "localsync-cli"
 version = "0.1.0"
 dependencies = [
  "localsync-discovery",
+ "localsync-engine",
  "localsync-identity",
  "localsync-pairing",
  "localsync-platform",
@@ -306,6 +307,19 @@ dependencies = [
  "localsync-proto",
  "mdns-sd",
  "thiserror",
+]
+
+[[package]]
+name = "localsync-engine"
+version = "0.1.0"
+dependencies = [
+ "localsync-identity",
+ "localsync-proto",
+ "localsync-store",
+ "localsync-transport",
+ "ring",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

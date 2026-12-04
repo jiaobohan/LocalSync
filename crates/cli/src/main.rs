@@ -1,18 +1,21 @@
 //! LocalSync 双 CLI 联调工具（引擎先行阶段）。
 //!
-//! 四个子命令：
+//! 子命令：
 //!
 //! - `discover`：广告本机并列出发现的设备（验证 mDNS）；
-//! - `serve`：广告 + 接收连接 + 双向握手 + 信任校验（只服务已配对设备）；
-//! - `connect --to <ip:port | 16 位十六进制前缀>`：发现 / 直连 + 握手，
-//!   断线后按指数退避自动重连；
-//! - `pair`：短码配对（`--to` 主动拨号，`--wait` 等待入站）。
+//! - `serve`：广告 + 接收连接 + 信任校验 + 映射对账 / 清单服务；
+//! - `connect --to <ip:port | 16 位十六进制前缀>`：发现 / 直连 + 映射对账，
+//!   可 `--fetch` 拉取清单，断线后按指数退避自动重连；
+//! - `pair`：短码配对（`--to` 主动拨号，`--wait` 等待入站）；
+//! - `mapping`：本地映射管理（M3）。
 //!
 //! 这是边界层：只做参数解析、打印与用户确认，协议与传输逻辑在 `transport`，
 //! 短码派生在 `pairing`，信任库在 `store`，身份与数据目录在 `platform`。
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod mapping;
 
 use std::{
     net::SocketAddr,
@@ -25,6 +28,7 @@ use std::{
 use localsync_discovery::{
     DEVICE_ID_PREFIX_BYTES, DiscoveredPeer, Discovery, DiscoveryEvent, parse_device_id_prefix,
 };
+use localsync_engine::{Engine, ManifestSource};
 use localsync_identity::Identity;
 use localsync_pairing::{
     AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, derive_short_code,
@@ -41,14 +45,23 @@ LocalSync 联调 CLI
 用法：
   localsync discover [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync serve    [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
-  localsync connect  --to <ip:port | 设备ID前16位> [--once] [--timeout 秒] [--name 名称] [--data-dir 目录]
+  localsync connect  --to <ip:port | 设备ID前16位> [--once] [--fetch 映射ID] [--fixture-entries N]
+                     [--fixture-generation G] [--timeout 秒] [--name 名称] [--data-dir 目录]
   localsync pair     [--to <ip:port | 设备ID前16位>] [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
+  localsync mapping list [--data-dir 目录]
+  localsync mapping create --peer <设备ID或前缀> --root <目录> [--mode loose|strict] [--data-dir 目录]
+  localsync mapping accept <映射ID> --root <目录> [--data-dir 目录]
+  localsync mapping revoke <映射ID> [--data-dir 目录]
+  localsync mapping delete <映射ID> [--data-dir 目录]
 
 说明：
   discover  广告本机并打印发现的设备（默认 10 秒）
   serve     广告并接受入站连接，只服务已配对设备；--timeout 到期退出
   connect   连到已配对设备并握手；默认断线后指数退避重连，--once 成功即退出
   pair      短码配对：--to 主动拨号；不带 --to 时等待入站（默认 10 分钟）
+  mapping   本地映射管理（M3 不扫描目录；清单用 --fixture-entries 夹具验证交换）
+  --fixture-entries 为每条映射生成 N 条合成清单条目；缺省时不提供清单
+  --fixture-generation 夹具目录代数（默认 1）
   --data-dir 覆盖数据目录；默认取 LOCALSYNC_DATA_DIR 或平台默认目录
 ";
 
@@ -87,6 +100,9 @@ enum CliError {
 
     #[error("存储：{0}")]
     Store(#[from] localsync_store::StoreError),
+
+    #[error("引擎：{0}")]
+    Engine(#[from] localsync_engine::EngineError),
 
     #[error("IO：{0}")]
     Io(#[from] std::io::Error),
@@ -146,6 +162,7 @@ async fn dispatch() -> Result<(), CliError> {
         "serve" => run_serve(&mut args).await,
         "connect" => run_connect(&mut args).await,
         "pair" => run_pair(&mut args).await,
+        "mapping" => mapping::run(&mut args).await,
         other => Err(CliError::Message(format!(
             "未知子命令 `{other}`\n\n{USAGE}"
         ))),
@@ -196,6 +213,7 @@ async fn run_serve(args: &mut Arguments) -> Result<(), CliError> {
     let profile = profile(args)?;
     let name = peer_name(args)?;
     let timeout = duration_arg(args, "--timeout")?;
+    let source = mapping::fixture_source(args)?;
     let endpoint = Arc::new(PeerEndpoint::bind(
         load_identity(&profile)?,
         name,
@@ -212,12 +230,11 @@ async fn run_serve(args: &mut Arguments) -> Result<(), CliError> {
     println!("广告实例：{}", discovery.own_fullname());
     println!("等待入站连接（Ctrl-C 退出）……");
 
-    let mut sessions: Vec<Session> = Vec::new();
     let result = match timeout {
         Some(timeout) => {
             match tokio::time::timeout(
                 timeout,
-                serve_loop(&endpoint, &mut discovery, &profile, &mut sessions),
+                serve_loop(&endpoint, &mut discovery, &profile, &source),
             )
             .await
             {
@@ -228,7 +245,7 @@ async fn run_serve(args: &mut Arguments) -> Result<(), CliError> {
                 }
             }
         }
-        None => serve_loop(&endpoint, &mut discovery, &profile, &mut sessions).await,
+        None => serve_loop(&endpoint, &mut discovery, &profile, &source).await,
     };
     result?;
 
@@ -241,6 +258,8 @@ async fn run_connect(args: &mut Arguments) -> Result<(), CliError> {
         .opt_value_from_str("--to")?
         .ok_or_else(|| CliError::Message("缺少 --to <ip:port | 设备ID前16位>".to_owned()))?;
     let once = args.contains("--once");
+    let fetch = args.opt_value_from_str::<_, String>("--fetch")?;
+    let source = mapping::fixture_source(args)?;
     let profile = profile(args)?;
     let name = peer_name(args)?;
     let timeout = duration_arg(args, "--timeout")?;
@@ -291,15 +310,24 @@ async fn run_connect(args: &mut Arguments) -> Result<(), CliError> {
 
                 backoff.reset();
 
-                if once {
-                    session.close();
-                    discovery.stop();
-                    return Ok(());
-                }
-
                 if trust == TrustState::Trusted {
-                    session.wait_closed().await;
-                    println!("连接断开");
+                    let mut engine = Engine::new(
+                        open_store(&profile)?,
+                        Arc::clone(&source),
+                        info.capabilities,
+                    );
+                    let result =
+                        handle_trusted_session(&mut engine, &session, fetch.as_deref(), once).await;
+                    if once {
+                        session.close();
+                        discovery.stop();
+                        return result;
+                    }
+                    match result {
+                        Ok(()) => println!("连接断开"),
+                        Err(error) => eprintln!("会话错误：{error}"),
+                    }
+                    session.close();
                 }
             }
             Err(error) => {
@@ -326,6 +354,56 @@ async fn run_connect(args: &mut Arguments) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// 已配对连接：映射对账 → 可选清单拉取 →（非 `--once`）持续服务入站请求。
+async fn handle_trusted_session(
+    engine: &mut Engine,
+    session: &Session,
+    fetch: Option<&str>,
+    once: bool,
+) -> Result<(), CliError> {
+    engine.reconcile(session).await?;
+    println!(
+        "映射对账完成：{}（{}）",
+        session.peer_device_id().short(),
+        session.remote_address()
+    );
+
+    if let Some(text) = fetch {
+        let mapping_id = mapping::parse_mapping_id(text)?;
+        let outcome = engine.fetch_manifest(session, mapping_id).await?;
+        mapping::print_manifest_outcome(mapping_id, outcome);
+    }
+
+    if once {
+        return Ok(());
+    }
+
+    tokio::select! {
+        result = engine.serve(session) => {
+            if let Err(error) = result {
+                if !is_connection_closed(&error) {
+                    return Err(error.into());
+                }
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            println!("收到 Ctrl-C，退出");
+        }
+    }
+    Ok(())
+}
+
+/// 对端正常关闭时传输层报 `Read` / `ConnectionLost`，不是协议错误。
+fn is_connection_closed(error: &localsync_engine::EngineError) -> bool {
+    matches!(
+        error,
+        localsync_engine::EngineError::Transport(
+            localsync_transport::TransportError::Read { .. }
+                | localsync_transport::TransportError::ConnectionLost { .. }
+        )
+    )
 }
 
 async fn run_pair(args: &mut Arguments) -> Result<(), CliError> {
@@ -567,7 +645,7 @@ async fn serve_loop(
     endpoint: &PeerEndpoint,
     discovery: &mut Discovery,
     profile: &Profile,
-    sessions: &mut Vec<Session>,
+    source: &Arc<dyn ManifestSource>,
 ) -> Result<(), CliError> {
     loop {
         tokio::select! {
@@ -582,8 +660,44 @@ async fn serve_loop(
                                         "入站握手成功（已配对）：{}（{}），能力 {:?}",
                                         info.peer_name, info.peer_device_id, info.capabilities
                                     );
-                                    // 持有会话，避免连接因 drop 被关闭。
-                                    sessions.push(session);
+                                    let store = open_store(profile)?;
+                                    let source = Arc::clone(source);
+                                    let capabilities = info.capabilities;
+                                    tokio::spawn(async move {
+                                        let mut engine = Engine::new(store, source, capabilities);
+                                        let change = match engine.reconcile(&session).await {
+                                            Ok(change) => change,
+                                            Err(error) => {
+                                                eprintln!("映射对账失败：{error}");
+                                                session.close();
+                                                return;
+                                            }
+                                        };
+                                        println!(
+                                            "映射对账完成：{}（{}）新增 {} / 更新 {} / 删除 {} / 对端撤销授权 {} / 待接受 {}",
+                                            session.peer_device_id().short(),
+                                            session.remote_address(),
+                                            change.added,
+                                            change.updated,
+                                            change.deleted,
+                                            change.revoked,
+                                            change.pending_total
+                                        );
+                                        match engine.serve(&session).await {
+                                            Ok(()) => println!(
+                                                "会话结束：{}",
+                                                session.peer_device_id().short()
+                                            ),
+                                            Err(error) if is_connection_closed(&error) => {
+                                                println!(
+                                                    "连接断开：{}",
+                                                    session.peer_device_id().short()
+                                                );
+                                            }
+                                            Err(error) => eprintln!("会话错误：{error}"),
+                                        }
+                                        session.close();
+                                    });
                                 }
                                 Ok(_) => {
                                     let hint = "设备尚未配对：请先用 localsync pair 配对";

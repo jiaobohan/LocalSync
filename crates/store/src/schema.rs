@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use crate::{Result, StoreError};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// 建表 DDL。与 `doc/Database.md` 第二节逐表对应。
 const DDL: &str = r#"
@@ -43,7 +43,10 @@ CREATE TABLE mappings (
     peer_generation  INTEGER NOT NULL DEFAULT 0,
     peer_digest      BLOB    CHECK (peer_digest IS NULL OR length(peer_digest) = 32),
     created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL
+    updated_at       INTEGER NOT NULL,
+    origin           INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1)),
+    accepted         INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1)),
+    missing_listings INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
@@ -112,6 +115,13 @@ CREATE TABLE trash_index (
 CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored_at IS NULL;
 "#;
 
+/// v1 → v2：只增列，旧行按“本端创建、已接受、无缺失”回填。
+const V1_TO_V2: &str = r#"
+ALTER TABLE mappings ADD COLUMN origin INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1));
+ALTER TABLE mappings ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1));
+ALTER TABLE mappings ADD COLUMN missing_listings INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// 连接级 PRAGMA。`journal_mode` 在内存库上会退化为 `memory`，不影响测试。
 pub(crate) fn apply_pragmas(conn: &Connection) -> Result<()> {
     // journal_mode 会返回一行结果，必须用查询形式执行。
@@ -131,6 +141,13 @@ pub(crate) fn migrate(conn: &Connection) -> Result<u32> {
         0 => {
             let transaction = conn.unchecked_transaction()?;
             transaction.execute_batch(DDL)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(SCHEMA_VERSION)
+        }
+        1 => {
+            let transaction = conn.unchecked_transaction()?;
+            transaction.execute_batch(V1_TO_V2)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             Ok(SCHEMA_VERSION)
@@ -188,6 +205,50 @@ mod tests {
             ],
             "七张表必须与 doc/Database.md 一致"
         );
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2() {
+        let conn = connection();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE mappings (
+                mapping_id       BLOB    NOT NULL PRIMARY KEY CHECK (length(mapping_id) = 16),
+                peer_device_id   BLOB    NOT NULL,
+                local_root       BLOB    NOT NULL,
+                grant_id         INTEGER,
+                default_mode     INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
+                generation       INTEGER NOT NULL DEFAULT 0,
+                manifest_digest  BLOB,
+                peer_generation  INTEGER NOT NULL DEFAULT 0,
+                peer_digest      BLOB,
+                created_at       INTEGER NOT NULL,
+                updated_at       INTEGER NOT NULL
+            ) STRICT;
+            PRAGMA user_version = 1;
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mappings
+                (mapping_id, peer_device_id, local_root, default_mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, 1, 1)",
+            rusqlite::params![vec![1_u8; 16], vec![2_u8; 32], b"root".to_vec()],
+        )
+        .unwrap();
+
+        assert_eq!(migrate(&conn).unwrap(), 2);
+        assert_eq!(migrate(&conn).unwrap(), 2, "迁移必须幂等");
+
+        let (origin, accepted, missing): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT origin, accepted, missing_listings FROM mappings WHERE mapping_id = ?1",
+                [vec![1_u8; 16]],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((origin, accepted, missing), (0, 1, 0));
     }
 
     #[test]

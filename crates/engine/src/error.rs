@@ -1,0 +1,64 @@
+//! 引擎错误。生产路径禁止无条件 `unwrap` / `expect`。
+
+use localsync_proto::{ByeReason, FaultCode, MappingId};
+use localsync_store::{StageError, StoreError};
+use localsync_transport::TransportError;
+
+/// 引擎层错误。
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("存储：{0}")]
+    Store(#[from] StoreError),
+
+    #[error("传输：{0}")]
+    Transport(#[from] TransportError),
+
+    #[error("协议：{0}")]
+    Proto(#[from] localsync_proto::ProtoError),
+
+    #[error("清单源：{0}")]
+    Manifest(#[from] ManifestSourceError),
+
+    #[error("清单暂存：{0}")]
+    Stage(#[from] StageError),
+
+    #[error("映射不存在：{0}")]
+    UnknownMapping(MappingId),
+
+    #[error("对端无权访问映射 {0}")]
+    UnauthorizedMapping(MappingId),
+
+    #[error("映射 {0} 尚未接受")]
+    MappingNotAccepted(MappingId),
+
+    #[error("清单源不可用：{0}")]
+    ManifestUnavailable(String),
+
+    #[error("协议错误：{0}")]
+    Protocol(String),
+
+    #[error("对端返回 {code:?}：{detail}")]
+    PeerFault { code: FaultCode, detail: String },
+
+    #[error("对端断开：{reason:?}")]
+    PeerBye { reason: ByeReason },
+
+    #[error("清单不自洽：{detail}")]
+    ManifestInconsistent { detail: String },
+
+    #[error("映射数量超过上限：{detail}")]
+    TooManyMappings { detail: String },
+
+    #[error("系统随机源不可用")]
+    Random,
+}
+
+/// 清单来源错误。M4 的 `fs` 实现用它携带扫描 / IO 失败。
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestSourceError {
+    #[error("{0}")]
+    Message(String),
+}
+
+/// 引擎结果。
+pub type Result<T, E = EngineError> = std::result::Result<T, E>;

@@ -13,12 +13,13 @@ crates/
 │                       TLS exporter 导出（M1/M2）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
 ├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
-├── platform/           数据目录、身份私钥安全存储（Windows DPAPI / Unix 0600）（M2）
-├── store/              SQLite schema、迁移、信任库（M2）
-└── cli/                双 CLI 联调工具：discover / serve / connect / pair（M1/M2）
+├── platform/           数据目录、身份私钥安全存储、路径字节无损编解码（M2/M3）
+├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存（M2/M3）
+├── engine/             映射对账、清单交换、ManifestSource 与夹具（M3）
+└── cli/                双 CLI 联调工具：discover / serve / connect / pair / mapping（M1–M3）
 ```
 
-尚未开始的 crate（`fs` / `diff` / `engine` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+尚未开始的 crate（`fs` / `diff` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -83,10 +84,10 @@ cargo check -p localsync-platform --target x86_64-pc-windows-msvc
 | `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
-| `ring` | 0.17.14 | `pairing` | HKDF-SHA256 短码派生；与 `rustls` 的 ring 后端同版本，不新增编译树 |
+| `ring` | 0.17.14 | `pairing`、`engine` | HKDF-SHA256 短码派生；`engine` 用 `SystemRandom` 生成 `mapping_id`；与 `rustls` 的 ring 后端同版本，不新增编译树 |
 | `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI（`CryptProtectData` / `CryptUnprotectData`）；全仓库唯一 `unsafe` 边界 |
 
-尚未引入：`slint`（M7，`ui`）。`blake3` 已在 M1/M2 使用，M4 的 `fs` 复用同一版本。
+尚未引入：`slint`（M7，`ui`）。`blake3` 已在 M1/M2 使用，M4 的 `fs` 复用同一版本；M3 的清单摘要是夹具值，不做哈希。
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
 
@@ -342,3 +343,56 @@ Windows 上 `<data-dir>/identity.key` 为 DPAPI 密文（本次 310 字节，头
 - Debian 尚未接入 Secret Service，私钥只受文件权限保护（`doc/Roadmap.md` 风险节）；
 - 短码不一致（中间人）与冷却由单元测试覆盖，没有做端到端中间人注入夹具；
 - `AttemptGate` 计数在内存中，进程重启清零。
+
+## 十一、M3 门禁记录
+
+2026-12-04：
+
+```text
+cargo fmt --all -- --check                                   通过
+cargo clippy --workspace --all-targets --offline -D warnings  通过
+cargo test --workspace --offline                              通过（137 个测试）
+cargo build --workspace --all-targets --offline               通过
+cargo check -p localsync-platform --target x86_64-pc-windows-msvc  通过
+```
+
+### 1. 分层与测试
+
+- `localsync-store`：schema v2 迁移、映射 / 授权事务、完整列表对账、清单暂存；27 个测试；
+- `localsync-engine`：夹具清单、流式接收校验、对账 / 服务 / 拉取、100k 条目回环；7 个单测 + 6 个集成测试；
+- `localsync-platform`：路径字节无损编解码（含非 UTF-8 / Windows UTF-16 分支测试）。
+
+### 2. 双进程映射与清单实测（本机 127.0.0.1）
+
+沿用 M2 的已配对实例；A 为本端创建方，B 为接受方：
+
+```bash
+# A 创建映射（对端用 B 的设备 ID 前缀）
+localsync mapping create --peer a7bb03a7 --root D:/tmp/ls-root-a --mode loose --data-dir D:/tmp/ls-a
+# A 提供服务，夹具 10 条、代数 7
+localsync serve --listen 127.0.0.1:47102 --timeout 25 \
+  --fixture-entries 10 --fixture-generation 7 --data-dir D:/tmp/ls-a
+# B 对账，看到待接受
+localsync connect --to 127.0.0.1:47102 --once --data-dir D:/tmp/ls-b
+localsync mapping list --data-dir D:/tmp/ls-b
+
+# B 接受后拉取清单
+localsync mapping accept <mapping_id> --root D:/tmp/ls-root-b --data-dir D:/tmp/ls-b
+localsync serve --listen 127.0.0.1:47103 --timeout 20 \
+  --fixture-entries 10 --fixture-generation 7 --data-dir D:/tmp/ls-a
+localsync connect --to 127.0.0.1:47103 --once --fetch <mapping_id> --data-dir D:/tmp/ls-b
+```
+
+本次结果：
+
+- B 端出现“待接受”，`对端代数=7`、对端摘要非空；
+- 接受后 B 端授权有效，A 端 `--fetch` 打印 `清单已接收：10 条 / 55 字节 / 代数 7 / 摘要 b3b201b5`；
+- A 端 `mapping delete` 后，B 第一次对账保留映射（`missing_listings = 1`），第二次对账后列表为空；
+- 会话结束时对端主动关闭打印“连接断开”，属于正常断开路径。
+
+### 3. 已知限制
+
+- M3 无目录扫描、无文件哈希、无差异与传输；清单内容来自 `--fixture-entries` 夹具；
+- 清单摘要由夹具提供，接收侧只校验 `Begin` / `End` 一致与计数；规范摘要重算随 M4 `fs` 接入；
+- 10 万条测试验证的是磁盘暂存路径与回环完成，没有做分配器峰值断言；
+- 远端 `GrantRevoked` 当轮可见并计入对账统计，但 schema 无远端状态列，不跨会话持久化。

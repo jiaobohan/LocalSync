@@ -16,7 +16,7 @@
 | M0 | 规格定稿 | 协议消息表、状态机、DB schema | S | 已完成（2026-12-03） |
 | M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 已完成（2026-12-04） |
 | M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 已完成（2026-12-04） |
-| M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 未开始 |
+| M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 已完成（2026-12-04） |
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 未开始 |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 未开始 |
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 未开始 |
@@ -113,6 +113,30 @@
 **退出标准**：一端建映射，另一端出现待接受项；接受后可双向拉取；一端删除映射，另一端在连续两次完整列表后删除镜像且本端授权已被撤销；10 万文件清单交换内存平稳（夹具快照）；代数未变时跳过清单交换（夹具快照）。
 
 **边界**：M3 不实现目录扫描、哈希计算与代数自动递增；`ManifestSource` 在 M4 由 `fs` 的扫描结果实现，`engine` 只负责编排、校验与临时表落盘。非创建端不能单方删除或拒绝映射（镜像语义），要停止同步须由创建端删除；本地“忽略”能力如需再做，单独立项。
+
+**进度（2026-12-04，已完成）**：
+
+- 交付落地：
+  - `crates/store`：schema v2 迁移（`origin` / `accepted` / `missing_listings`）；`create_mapping` / `accept_mapping` / `delete_mapping` / `revoke_mapping_grant` 与 `apply_listing` 按文档事务边界实现；重复本地根拒绝、列表重复 ID / 本端映射拒绝、待接受缺失即时删除、连续两次缺失删除并撤销授权；
+  - `crates/engine`：`ManifestSource` + M3 夹具；`reconcile` / `serve` / `fetch_manifest`；流式接收与磁盘临时暂存（`Connection::open("")`，`(seq, ord)` 主键，不按 `path_key` 折叠）；`MANIFEST_SKIP` 只在本进程真正收到过完整清单后启用，避免拿列表摘要跳过导致内容缺失；
+  - `crates/platform`：`encode_path` / `decode_path` 无损路径字节编解码；
+  - `crates/cli`：`mapping list/create/accept/revoke/delete`；`serve` / `connect --fetch` 接入对账与清单交换；`--fixture-entries` / `--fixture-generation` 提供 M3 夹具；
+  - `doc/Database.md` 路径编码说明、`doc/Protocol.md` 摘要边界说明已同步。
+- 退出门槛证据：
+  - 一端建映射、另一端待接受：`listing_reconciliation_adds_pending_and_accepts`；双进程实测 `mapping create` → `connect --once` → `mapping list` 显示待接受；
+  - 接受后可双向拉取：`both_directions_can_pull_from_accepted_mapping`；双进程 A `serve --fixture-entries 10 --fixture-generation 7`，B `connect --fetch` 打印 `10 条 / 55 字节 / 代数 7 / 摘要 b3b201b5`；
+  - 删除后连续两次列表删除镜像并撤销本端授权：`accepted_mirror_survives_one_miss_and_is_deleted_on_second`；双进程 A `mapping delete` 后，B 第一次 `connect --once` 保留映射，第二次后列表为空；
+  - 10 万条清单交换：`hundred_thousand_entries_stream_through_staging` 回环通过；暂存落盘，Rust 侧只保留计数。**证据边界**：未做分配器峰值断言，“内存平稳”依据是暂存介质与 100k 回环，不是数值测量；
+  - 代数未变跳过：`fetch_manifest_streams_and_second_fetch_skips`（首次 `Received`，第二次 `NotModified`）；
+  - 授权降级：`revoking_grant_degrades_listing_without_deleting_mapping`；列表携带 `GrantRevoked`，对账结果统计 `revoked`。
+- 门禁：fmt / clippy `-D warnings` / `test --workspace` / `build --all-targets` 全绿；`store` 27 个测试、`engine` 7 个单测 + 6 个集成测试。
+- 已知边界：
+  - M3 不扫描目录、不计算文件哈希、不做差异分类与文件传输；
+  - 清单摘要由夹具提供，接收侧重算规范摘要随 M4 的 `fs` 接入；
+  - 远端 `GrantRevoked` 在当轮列表中体现并在对账结果计数，但 schema 无远端状态列，不跨会话持久化；本端授权撤销用 `grants.revoked_at` 持久化；
+  - 远端清单内容接收后即随会话暂存丢弃，M4 的 `diff` 需要时由 `fs` / 基线重新获取；
+  - 本地根去重目前只按字节精确比较，未做 Windows 大小写折叠 / 嵌套重叠校验，M4 扫描前必须补齐；
+  - M3 CLI 一次只发起一个方向的清单拉取；两端同时拉取的全双工调度归 M6 会话执行。
 
 ### M4 差异引擎（L，最高风险）
 

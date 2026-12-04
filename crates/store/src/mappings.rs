@@ -1,0 +1,977 @@
+//! 映射与读授权：`mappings` / `grants` 表的读写与对账事务。
+//!
+//! 规格：`doc/Database.md` 第二、三节，`doc/Protocol.md`「映射发现与对账」。
+//!
+//! 本模块只做持久化与事务边界，不判定同步方向、不执行扫描：
+//! - `apply_listing` 把一轮完整列表的增 / 删 / 更新放在**一个事务**里；
+//! - 只有创建端（`origin = 0`）的行进入列表；
+//! - 删除映射与撤销对应授权同事务；
+//! - `local_root` / `root_path` 是平台编码的路径字节，由 `platform` 编解码。
+
+use std::collections::HashSet;
+
+use localsync_proto::{DeviceId, Digest, MAX_MAPPINGS, MappingId, MappingsListing, SyncMode};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
+
+use crate::{Result, Store, StoreError};
+
+/// 映射来源：本端创建 / 从对端学到的镜像行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappingOrigin {
+    /// 本端创建，拥有 `mapping_id` 与模式，是列表的权威方。
+    Created = 0,
+    /// 对端创建，本端只拥有本地目录与是否接受。
+    Mirrored = 1,
+}
+
+/// 一条映射记录。`grant_revoked` 由 `grants.revoked_at` 联接得出，不是独立列。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingRecord {
+    /// 映射标识，双端同值。
+    pub mapping_id: MappingId,
+    /// 对端设备。
+    pub peer_device_id: DeviceId,
+    /// 本机目录的平台编码字节；待接受时为空。
+    pub local_root: Vec<u8>,
+    /// 本机对创建端的授权；待接受时为 `None`。
+    pub grant_id: Option<i64>,
+    /// 默认同步模式。
+    pub default_mode: SyncMode,
+    /// 本机目录代数（M4 由 `fs` 推进；M3 保留字段）。
+    pub generation: u64,
+    /// 本机目录清单摘要。
+    pub manifest_digest: Option<Digest>,
+    /// 对端上次报告的代数。
+    pub peer_generation: u64,
+    /// 对端上次报告的摘要。
+    pub peer_digest: Option<Digest>,
+    /// 创建时间。
+    pub created_at: i64,
+    /// 最近更新时间。
+    pub updated_at: i64,
+    /// 本端创建 / 对端镜像。
+    pub origin: MappingOrigin,
+    /// 是否已接受；镜像行接受前为 `false`。
+    pub accepted: bool,
+    /// 对端镜像行连续缺失完整列表的次数。
+    pub missing_listings: u32,
+    /// 本端授权是否已撤销（或从未建立）。
+    pub grant_revoked: bool,
+}
+
+impl MappingRecord {
+    /// 是否是本端创建的映射。
+    #[must_use]
+    pub const fn is_created(&self) -> bool {
+        matches!(self.origin, MappingOrigin::Created)
+    }
+
+    /// 是否是等待本机选择目录的镜像行。
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        !self.accepted
+    }
+}
+
+/// 一轮完整列表对账的结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListingChange {
+    /// 新建的待接受镜像数。
+    pub added: usize,
+    /// 已存在镜像的更新数。
+    pub updated: usize,
+    /// 因缺失被删除的镜像数。
+    pub deleted: usize,
+    /// 对账后该对端的待接受总数。
+    pub pending_total: usize,
+    /// 本轮列表中标记为 `GrantRevoked` 的映射数。
+    pub revoked: usize,
+}
+
+const COLUMNS: &str = "m.mapping_id, m.peer_device_id, m.local_root, m.grant_id, m.default_mode, \
+     m.generation, m.manifest_digest, m.peer_generation, m.peer_digest, m.created_at, \
+     m.updated_at, m.origin, m.accepted, m.missing_listings, g.revoked_at";
+
+impl Store {
+    /// 创建映射：插映射 + 建 / 启用授权，同事务。
+    ///
+    /// 同一对端、同一本机目录只允许一条映射，避免两条映射共享授权后
+    /// 删除其中一条时误伤另一条。
+    pub fn create_mapping(
+        &mut self,
+        mapping_id: MappingId,
+        peer: DeviceId,
+        local_root: &[u8],
+        mode: SyncMode,
+        now_ms: i64,
+    ) -> Result<MappingRecord> {
+        validate_root(local_root)?;
+
+        let tx = self.connection.transaction()?;
+        ensure_device(&tx, peer)?;
+
+        if mapping_exists(&tx, mapping_id)? {
+            return Err(StoreError::MappingExists {
+                mapping_id: mapping_id.to_hex(),
+            });
+        }
+
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mappings WHERE peer_device_id = ?1 AND origin = 0",
+            [peer.as_bytes().to_vec()],
+            |row| row.get(0),
+        )?;
+        if count as usize >= MAX_MAPPINGS {
+            return Err(StoreError::TooManyMappings {
+                peer_device_id: peer.to_hex(),
+                max: MAX_MAPPINGS,
+            });
+        }
+
+        ensure_root_free(&tx, peer, local_root, Some(mapping_id))?;
+
+        let grant_id = upsert_grant(&tx, peer, local_root, now_ms)?;
+        tx.execute(
+            "INSERT INTO mappings (
+                 mapping_id, peer_device_id, local_root, grant_id, default_mode,
+                 generation, manifest_digest, peer_generation, peer_digest,
+                 created_at, updated_at, origin, accepted, missing_listings
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 0, NULL, ?6, ?6, 0, 1, 0)",
+            params![
+                mapping_id.as_bytes().to_vec(),
+                peer.as_bytes().to_vec(),
+                local_root,
+                grant_id,
+                mode as i64,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+
+        self.mapping(mapping_id)?
+            .ok_or_else(|| StoreError::MappingNotFound {
+                mapping_id: mapping_id.to_hex(),
+            })
+    }
+
+    /// 接受镜像映射：写本地目录 + 反向授权 + `accepted = 1`，同事务。
+    pub fn accept_mapping(
+        &mut self,
+        mapping_id: MappingId,
+        local_root: &[u8],
+        now_ms: i64,
+    ) -> Result<MappingRecord> {
+        validate_root(local_root)?;
+
+        let tx = self.connection.transaction()?;
+        let record = load(&tx, mapping_id)?.ok_or_else(|| StoreError::MappingNotFound {
+            mapping_id: mapping_id.to_hex(),
+        })?;
+
+        if record.origin != MappingOrigin::Mirrored {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: "只有对端创建的映射可以被接受".to_owned(),
+            });
+        }
+        if record.accepted {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: "映射已经接受".to_owned(),
+            });
+        }
+
+        ensure_root_free(&tx, record.peer_device_id, local_root, Some(mapping_id))?;
+
+        let grant_id = upsert_grant(&tx, record.peer_device_id, local_root, now_ms)?;
+        tx.execute(
+            "UPDATE mappings
+                SET local_root = ?2, grant_id = ?3, accepted = 1, updated_at = ?4
+              WHERE mapping_id = ?1",
+            params![mapping_id.as_bytes().to_vec(), local_root, grant_id, now_ms,],
+        )?;
+        tx.commit()?;
+
+        self.mapping(mapping_id)?
+            .ok_or_else(|| StoreError::MappingNotFound {
+                mapping_id: mapping_id.to_hex(),
+            })
+    }
+
+    /// 删除映射并撤销对应授权，同事务。
+    pub fn delete_mapping(&mut self, mapping_id: MappingId, now_ms: i64) -> Result<()> {
+        let tx = self.connection.transaction()?;
+        let record = load(&tx, mapping_id)?.ok_or_else(|| StoreError::MappingNotFound {
+            mapping_id: mapping_id.to_hex(),
+        })?;
+
+        if let Some(grant_id) = record.grant_id {
+            tx.execute(
+                "UPDATE grants SET revoked_at = COALESCE(revoked_at, ?2) WHERE grant_id = ?1",
+                params![grant_id, now_ms],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM mappings WHERE mapping_id = ?1",
+            [mapping_id.as_bytes().to_vec()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 撤销映射对应的本端授权，但保留映射行（对端列表将降级为 `GrantRevoked`）。
+    pub fn revoke_mapping_grant(&mut self, mapping_id: MappingId, now_ms: i64) -> Result<()> {
+        let tx = self.connection.transaction()?;
+        let record = load(&tx, mapping_id)?.ok_or_else(|| StoreError::MappingNotFound {
+            mapping_id: mapping_id.to_hex(),
+        })?;
+        let Some(grant_id) = record.grant_id else {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: "映射没有可撤销的授权".to_owned(),
+            });
+        };
+        tx.execute(
+            "UPDATE grants SET revoked_at = COALESCE(revoked_at, ?2) WHERE grant_id = ?1",
+            params![grant_id, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE mappings SET updated_at = ?2 WHERE mapping_id = ?1",
+            params![mapping_id.as_bytes().to_vec(), now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 取一条映射。
+    pub fn mapping(&self, mapping_id: MappingId) -> Result<Option<MappingRecord>> {
+        load(&self.connection, mapping_id)
+    }
+
+    /// 列出某对端相关的全部映射（本端创建 + 镜像）。
+    pub fn mappings_for_peer(&self, peer: DeviceId) -> Result<Vec<MappingRecord>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {COLUMNS}
+               FROM mappings m
+               LEFT JOIN grants g ON g.grant_id = m.grant_id
+              WHERE m.peer_device_id = ?1
+              ORDER BY m.created_at ASC, m.mapping_id ASC"
+        ))?;
+        let rows = statement.query_map([peer.as_bytes().to_vec()], map_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// 列出全部映射（CLI 展示用）。
+    pub fn mappings(&self) -> Result<Vec<MappingRecord>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {COLUMNS}
+               FROM mappings m
+               LEFT JOIN grants g ON g.grant_id = m.grant_id
+              ORDER BY m.created_at ASC, m.mapping_id ASC"
+        ))?;
+        let rows = statement.query_map([], map_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// 应用一轮完整列表。整轮一个事务，失败回滚，不做部分增删。
+    ///
+    /// 规则见 `doc/Protocol.md`「映射发现与对账」：
+    /// - 未知 `mapping_id` → 建待接受行；
+    /// - 已知镜像 → 更新模式与对端代数 / 摘要、清零缺失计数；
+    /// - 待接受行缺失 → 立即删除；
+    /// - 已接受行缺失 → 计数 +1，连续两次才删除并撤销本端授权；
+    /// - 列表中出现本端创建的行 → 协议错误，整轮作废。
+    pub fn apply_listing(
+        &mut self,
+        peer: DeviceId,
+        listing: &MappingsListing,
+        now_ms: i64,
+    ) -> Result<ListingChange> {
+        if listing.mappings.len() > MAX_MAPPINGS {
+            return Err(StoreError::InvalidListing {
+                detail: format!(
+                    "列表条目 {} 超过上限 {MAX_MAPPINGS}",
+                    listing.mappings.len()
+                ),
+            });
+        }
+
+        let mut seen = HashSet::with_capacity(listing.mappings.len());
+        for info in &listing.mappings {
+            if !seen.insert(info.mapping_id) {
+                return Err(StoreError::InvalidListing {
+                    detail: format!("mapping_id {} 在列表中重复", info.mapping_id),
+                });
+            }
+        }
+
+        let tx = self.connection.transaction()?;
+        ensure_device(&tx, peer)?;
+
+        let mut change = ListingChange::default();
+        for info in &listing.mappings {
+            if matches!(info.state, localsync_proto::MappingState::GrantRevoked) {
+                change.revoked += 1;
+            }
+            match load(&tx, info.mapping_id)? {
+                None => {
+                    tx.execute(
+                        "INSERT INTO mappings (
+                             mapping_id, peer_device_id, local_root, grant_id, default_mode,
+                             generation, manifest_digest, peer_generation, peer_digest,
+                             created_at, updated_at, origin, accepted, missing_listings
+                         ) VALUES (?1, ?2, x'', NULL, ?3, 0, NULL, ?4, ?5, ?6, ?6, 1, 0, 0)",
+                        params![
+                            info.mapping_id.as_bytes().to_vec(),
+                            peer.as_bytes().to_vec(),
+                            info.mode as i64,
+                            u64_to_i64(info.generation)?,
+                            digest_to_blob(info.digest),
+                            now_ms,
+                        ],
+                    )?;
+                    change.added += 1;
+                }
+                Some(record) => {
+                    if record.peer_device_id != peer || record.origin != MappingOrigin::Mirrored {
+                        return Err(StoreError::InvalidListing {
+                            detail: format!(
+                                "列表包含不属于该对端或本端创建的映射 {}",
+                                info.mapping_id
+                            ),
+                        });
+                    }
+                    tx.execute(
+                        "UPDATE mappings
+                            SET default_mode = ?2,
+                                peer_generation = ?3,
+                                peer_digest = ?4,
+                                missing_listings = 0,
+                                updated_at = ?5
+                          WHERE mapping_id = ?1",
+                        params![
+                            info.mapping_id.as_bytes().to_vec(),
+                            info.mode as i64,
+                            u64_to_i64(info.generation)?,
+                            digest_to_blob(info.digest),
+                            now_ms,
+                        ],
+                    )?;
+                    change.updated += 1;
+                }
+            }
+        }
+
+        // 收集缺失的镜像行后再改动，避免持有语句期间写同一张表。
+        let missing: Vec<(Vec<u8>, bool, u32, Option<i64>)> = {
+            let mut statement = tx.prepare(
+                "SELECT mapping_id, accepted, missing_listings, grant_id
+                   FROM mappings
+                  WHERE peer_device_id = ?1 AND origin = 1",
+            )?;
+            statement
+                .query_map([peer.as_bytes().to_vec()], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        for (id_bytes, accepted, missing_count, grant_id) in missing {
+            let id = MappingId::try_from(id_bytes.as_slice())?;
+            if seen.contains(&id) {
+                continue;
+            }
+
+            if !accepted {
+                tx.execute(
+                    "DELETE FROM mappings WHERE mapping_id = ?1",
+                    [id.as_bytes().to_vec()],
+                )?;
+                change.deleted += 1;
+                continue;
+            }
+
+            let next = missing_count.saturating_add(1);
+            if next >= 2 {
+                if let Some(grant_id) = grant_id {
+                    tx.execute(
+                        "UPDATE grants
+                            SET revoked_at = COALESCE(revoked_at, ?2)
+                          WHERE grant_id = ?1",
+                        params![grant_id, now_ms],
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM mappings WHERE mapping_id = ?1",
+                    [id.as_bytes().to_vec()],
+                )?;
+                change.deleted += 1;
+            } else {
+                tx.execute(
+                    "UPDATE mappings SET missing_listings = ?2, updated_at = ?3 WHERE mapping_id = ?1",
+                    params![id.as_bytes().to_vec(), next, now_ms],
+                )?;
+            }
+        }
+
+        change.pending_total = tx.query_row(
+            "SELECT COUNT(*) FROM mappings
+              WHERE peer_device_id = ?1 AND origin = 1 AND accepted = 0",
+            [peer.as_bytes().to_vec()],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
+
+        tx.commit()?;
+        Ok(change)
+    }
+
+    /// 记录对端最近一次清单的代数与摘要（供下次 `ManifestOpen` 跳过交换）。
+    pub fn set_peer_manifest(
+        &mut self,
+        mapping_id: MappingId,
+        generation: u64,
+        digest: Digest,
+        now_ms: i64,
+    ) -> Result<()> {
+        let changed = self.connection.execute(
+            "UPDATE mappings
+                SET peer_generation = ?2, peer_digest = ?3, updated_at = ?4
+              WHERE mapping_id = ?1",
+            params![
+                mapping_id.as_bytes().to_vec(),
+                u64_to_i64(generation)?,
+                digest.as_bytes().to_vec(),
+                now_ms,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::MappingNotFound {
+                mapping_id: mapping_id.to_hex(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn validate_root(local_root: &[u8]) -> Result<()> {
+    if local_root.is_empty() {
+        return Err(StoreError::InvalidMappingField {
+            field: "local_root",
+            detail: "已接受映射的本地目录不能为空".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_device(connection: &Connection, peer: DeviceId) -> Result<()> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM devices WHERE device_id = ?1",
+            [peer.as_bytes().to_vec()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StoreError::UnknownDevice {
+            device_id: peer.to_hex(),
+        });
+    }
+    Ok(())
+}
+
+fn mapping_exists(connection: &Connection, mapping_id: MappingId) -> Result<bool> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM mappings WHERE mapping_id = ?1",
+            [mapping_id.as_bytes().to_vec()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn ensure_root_free(
+    connection: &Connection,
+    peer: DeviceId,
+    local_root: &[u8],
+    except: Option<MappingId>,
+) -> Result<()> {
+    let conflict: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT mapping_id FROM mappings
+              WHERE peer_device_id = ?1 AND local_root = ?2 AND mapping_id <> ?3
+              LIMIT 1",
+            params![
+                peer.as_bytes().to_vec(),
+                local_root,
+                except.map(|id| id.as_bytes().to_vec()).unwrap_or_default(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = conflict {
+        return Err(StoreError::MappingRootConflict {
+            mapping_id: MappingId::try_from(bytes.as_slice())
+                .map(|id| id.to_hex())
+                .unwrap_or_else(|_| "<损坏>".to_owned()),
+        });
+    }
+    Ok(())
+}
+
+fn upsert_grant(connection: &Connection, peer: DeviceId, root: &[u8], now_ms: i64) -> Result<i64> {
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT grant_id FROM grants WHERE peer_device_id = ?1 AND root_path = ?2",
+            params![peer.as_bytes().to_vec(), root],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match existing {
+        Some(grant_id) => {
+            connection.execute(
+                "UPDATE grants SET revoked_at = NULL WHERE grant_id = ?1",
+                [grant_id],
+            )?;
+            Ok(grant_id)
+        }
+        None => {
+            connection.execute(
+                "INSERT INTO grants (peer_device_id, root_path, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![peer.as_bytes().to_vec(), root, now_ms],
+            )?;
+            Ok(connection.last_insert_rowid())
+        }
+    }
+}
+
+fn load(connection: &Connection, mapping_id: MappingId) -> Result<Option<MappingRecord>> {
+    let record = connection
+        .query_row(
+            &format!(
+                "SELECT {COLUMNS}
+                   FROM mappings m
+                   LEFT JOIN grants g ON g.grant_id = m.grant_id
+                  WHERE m.mapping_id = ?1"
+            ),
+            [mapping_id.as_bytes().to_vec()],
+            map_row,
+        )
+        .optional()?;
+    Ok(record)
+}
+
+fn map_row(row: &Row<'_>) -> rusqlite::Result<MappingRecord> {
+    let mapping_id = mapping_id_from_column(row, 0, "mapping_id")?;
+    let peer_device_id = device_id_from_column(row, 1, "peer_device_id")?;
+
+    let origin_raw: i64 = row.get(11)?;
+    let origin = match origin_raw {
+        0 => MappingOrigin::Created,
+        1 => MappingOrigin::Mirrored,
+        other => return Err(row_error("origin", format!("未知取值 {other}"))),
+    };
+
+    let mode_raw: i64 = row.get(4)?;
+    let default_mode = match mode_raw {
+        0 => SyncMode::Loose,
+        1 => SyncMode::Strict,
+        other => return Err(row_error("default_mode", format!("未知取值 {other}"))),
+    };
+
+    let accepted_raw: i64 = row.get(12)?;
+    let accepted = match accepted_raw {
+        0 => false,
+        1 => true,
+        other => return Err(row_error("accepted", format!("未知取值 {other}"))),
+    };
+
+    let generation: i64 = row.get(5)?;
+    let peer_generation: i64 = row.get(7)?;
+    let missing_listings: i64 = row.get(13)?;
+
+    let grant_id: Option<i64> = row.get(3)?;
+    let revoked_at: Option<i64> = row.get(14)?;
+
+    Ok(MappingRecord {
+        mapping_id,
+        peer_device_id,
+        local_root: row.get(2)?,
+        grant_id,
+        default_mode,
+        generation: i64_to_u64(generation, "generation")?,
+        manifest_digest: digest_from_column(row, 6, "manifest_digest")?,
+        peer_generation: i64_to_u64(peer_generation, "peer_generation")?,
+        peer_digest: digest_from_column(row, 8, "peer_digest")?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+        origin,
+        accepted,
+        missing_listings: u32::try_from(missing_listings)
+            .map_err(|_| row_error("missing_listings", "超出 u32"))?,
+        grant_revoked: grant_id.is_none() || revoked_at.is_some(),
+    })
+}
+
+fn mapping_id_from_column(
+    row: &Row<'_>,
+    column: usize,
+    name: &'static str,
+) -> rusqlite::Result<MappingId> {
+    let bytes: Vec<u8> = row.get(column)?;
+    MappingId::try_from(bytes.as_slice()).map_err(|error| row_error(name, error.to_string()))
+}
+
+fn device_id_from_column(
+    row: &Row<'_>,
+    column: usize,
+    name: &'static str,
+) -> rusqlite::Result<DeviceId> {
+    let bytes: Vec<u8> = row.get(column)?;
+    DeviceId::try_from(bytes.as_slice()).map_err(|error| row_error(name, error.to_string()))
+}
+
+fn digest_from_column(
+    row: &Row<'_>,
+    column: usize,
+    name: &'static str,
+) -> rusqlite::Result<Option<Digest>> {
+    let bytes: Option<Vec<u8>> = row.get(column)?;
+    match bytes {
+        None => Ok(None),
+        Some(bytes) => Digest::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|error| row_error(name, error.to_string())),
+    }
+}
+
+fn digest_to_blob(digest: Option<Digest>) -> Option<Vec<u8>> {
+    digest.map(|value| value.as_bytes().to_vec())
+}
+
+fn u64_to_i64(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| StoreError::InvalidMappingField {
+        field: "generation",
+        detail: "超出 SQLite INTEGER 范围".to_owned(),
+    })
+}
+
+fn i64_to_u64(value: i64, field: &'static str) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| row_error(field, "不能为负数"))
+}
+
+fn row_error(column: &'static str, detail: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        Type::Null,
+        Box::new(RowError {
+            column,
+            detail: detail.into(),
+        }),
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("列 {column} 损坏：{detail}")]
+struct RowError {
+    column: &'static str,
+    detail: String,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use localsync_proto::{MappingState, MappingsListing};
+    use rusqlite::OptionalExtension;
+
+    use crate::{NewDevice, TrustState};
+
+    fn store() -> Store {
+        Store::open_in_memory().unwrap()
+    }
+
+    fn device(seed: u8) -> DeviceId {
+        DeviceId::from_bytes([seed; 32])
+    }
+
+    fn mapping(seed: u8) -> MappingId {
+        MappingId::from_bytes([seed; 16])
+    }
+
+    fn add_device(store: &mut Store, id: DeviceId) {
+        store
+            .upsert_device(&NewDevice {
+                device_id: id,
+                public_key: vec![seed_byte(id); 44],
+                display_name: format!("peer-{}", id.short()),
+                trust_state: TrustState::Trusted,
+                now_ms: 0,
+            })
+            .unwrap();
+    }
+
+    fn seed_byte(id: DeviceId) -> u8 {
+        id.as_bytes()[0]
+    }
+
+    fn info(id: MappingId, mode: SyncMode) -> localsync_proto::MappingInfo {
+        localsync_proto::MappingInfo {
+            mapping_id: id,
+            mode,
+            generation: 3,
+            digest: Some(Digest::from_bytes([7; 32])),
+            state: MappingState::Active,
+        }
+    }
+
+    fn listing(entries: Vec<localsync_proto::MappingInfo>) -> MappingsListing {
+        MappingsListing { mappings: entries }
+    }
+
+    #[test]
+    fn create_mapping_creates_grant_and_is_listed() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        let record = store
+            .create_mapping(id, peer, b"/a", SyncMode::Strict, 10)
+            .unwrap();
+
+        assert_eq!(record.mapping_id, id);
+        assert_eq!(record.peer_device_id, peer);
+        assert!(record.is_created());
+        assert!(record.accepted);
+        assert!(record.grant_id.is_some());
+        assert!(!record.grant_revoked);
+        assert_eq!(record.default_mode, SyncMode::Strict);
+        assert_eq!(record.local_root, b"/a");
+
+        let all = store.mappings_for_peer(peer).unwrap();
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn accept_mapping_creates_reverse_grant() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .apply_listing(peer, &listing(vec![info(id, SyncMode::Loose)]), 10)
+            .unwrap();
+
+        let pending = store.mapping(id).unwrap().unwrap();
+        assert!(pending.is_pending());
+        assert!(pending.local_root.is_empty());
+        assert!(pending.grant_id.is_none());
+
+        let accepted = store.accept_mapping(id, b"/b", 11).unwrap();
+        assert!(accepted.accepted);
+        assert_eq!(accepted.local_root, b"/b");
+        assert!(accepted.grant_id.is_some());
+        assert_eq!(accepted.default_mode, SyncMode::Loose);
+    }
+
+    #[test]
+    fn pending_listing_row_is_deleted_immediately_when_missing() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .apply_listing(peer, &listing(vec![info(id, SyncMode::Loose)]), 10)
+            .unwrap();
+        assert!(store.mapping(id).unwrap().is_some());
+
+        let change = store.apply_listing(peer, &listing(Vec::new()), 11).unwrap();
+        assert_eq!(change.deleted, 1);
+        assert!(store.mapping(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn accepted_mirror_survives_one_miss_and_is_deleted_on_second() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .apply_listing(peer, &listing(vec![info(id, SyncMode::Loose)]), 10)
+            .unwrap();
+        store.accept_mapping(id, b"/b", 11).unwrap();
+
+        let change = store.apply_listing(peer, &listing(Vec::new()), 12).unwrap();
+        assert_eq!(change.deleted, 0);
+        let record = store.mapping(id).unwrap().unwrap();
+        assert_eq!(record.missing_listings, 1);
+
+        let change = store.apply_listing(peer, &listing(Vec::new()), 13).unwrap();
+        assert_eq!(change.deleted, 1);
+        assert!(store.mapping(id).unwrap().is_none());
+
+        let revoked: Option<i64> = store
+            .connection
+            .query_row(
+                "SELECT revoked_at FROM grants WHERE peer_device_id = ?1",
+                [peer.as_bytes().to_vec()],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+            .flatten();
+        assert!(revoked.is_some(), "删除镜像必须撤销本端授权");
+    }
+
+    #[test]
+    fn reappearing_listing_resets_missing_counter() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        let entries = vec![info(id, SyncMode::Loose)];
+        store
+            .apply_listing(peer, &listing(entries.clone()), 10)
+            .unwrap();
+        store.accept_mapping(id, b"/b", 11).unwrap();
+        store.apply_listing(peer, &listing(Vec::new()), 12).unwrap();
+        assert_eq!(store.mapping(id).unwrap().unwrap().missing_listings, 1);
+
+        store.apply_listing(peer, &listing(entries), 13).unwrap();
+        let record = store.mapping(id).unwrap().unwrap();
+        assert_eq!(record.missing_listings, 0);
+        assert!(record.accepted);
+    }
+
+    #[test]
+    fn delete_mapping_revokes_grant() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .create_mapping(id, peer, b"/a", SyncMode::Loose, 10)
+            .unwrap();
+        store.delete_mapping(id, 11).unwrap();
+
+        assert!(store.mapping(id).unwrap().is_none());
+        let revoked_at: Option<i64> = store
+            .connection
+            .query_row(
+                "SELECT revoked_at FROM grants WHERE peer_device_id = ?1",
+                [peer.as_bytes().to_vec()],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+            .flatten();
+        assert!(revoked_at.is_some());
+    }
+
+    #[test]
+    fn listing_containing_local_mapping_rolls_back_whole_round() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let local = mapping(1);
+        store
+            .create_mapping(local, peer, b"/a", SyncMode::Loose, 10)
+            .unwrap();
+
+        let fresh = mapping(2);
+        let bad = listing(vec![
+            info(fresh, SyncMode::Loose),
+            info(local, SyncMode::Loose),
+        ]);
+        assert!(matches!(
+            store.apply_listing(peer, &bad, 11),
+            Err(StoreError::InvalidListing { .. })
+        ));
+        assert!(store.mapping(fresh).unwrap().is_none(), "整轮必须回滚");
+    }
+
+    #[test]
+    fn duplicate_root_is_rejected() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        store
+            .create_mapping(mapping(1), peer, b"/a", SyncMode::Loose, 10)
+            .unwrap();
+        assert!(matches!(
+            store.create_mapping(mapping(2), peer, b"/a", SyncMode::Loose, 11),
+            Err(StoreError::MappingRootConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn stage_keeps_folded_path_collisions_as_two_rows() {
+        use localsync_proto::{ManifestEntry, PathBytes};
+
+        let mut stage = crate::ManifestStage::new().unwrap();
+        let first = ManifestEntry::file(
+            PathBytes::from_utf8("A.txt").unwrap(),
+            1,
+            0,
+            Digest::from_bytes([1; 32]),
+        );
+        let second = ManifestEntry::file(
+            PathBytes::from_utf8("a.txt").unwrap(),
+            2,
+            0,
+            Digest::from_bytes([2; 32]),
+        );
+        stage.insert_chunk(0, &[first, second]).unwrap();
+        assert_eq!(stage.entry_count().unwrap(), 2);
+        assert_eq!(stage.total_file_bytes().unwrap(), 3);
+        stage.clear().unwrap();
+        assert_eq!(stage.entry_count().unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod revoke_tests {
+    use super::*;
+    use crate::{NewDevice, TrustState};
+
+    #[test]
+    fn revoke_keeps_mapping_and_marks_grant() {
+        let mut store = Store::open_in_memory().unwrap();
+        let peer = DeviceId::from_bytes([2; 32]);
+        store
+            .upsert_device(&NewDevice {
+                device_id: peer,
+                public_key: vec![2; 44],
+                display_name: "peer".to_owned(),
+                trust_state: TrustState::Trusted,
+                now_ms: 0,
+            })
+            .unwrap();
+
+        let id = MappingId::from_bytes([1; 16]);
+        store
+            .create_mapping(id, peer, b"/a", SyncMode::Loose, 10)
+            .unwrap();
+        store.revoke_mapping_grant(id, 11).unwrap();
+
+        let record = store.mapping(id).unwrap().unwrap();
+        assert!(record.grant_revoked);
+        assert!(record.accepted);
+    }
+}

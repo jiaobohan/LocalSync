@@ -1,0 +1,350 @@
+//! M3 回环集成：映射对账与清单流式交换。
+//!
+//! 全部走 127.0.0.1 的真实 QUIC；清单来源是夹具，不依赖真实目录扫描。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use localsync_engine::{Engine, FixtureManifestSource, ManifestOutcome, NoManifestSource};
+use localsync_identity::Identity;
+use localsync_proto::{
+    Bye, ByeReason, Capabilities, DeviceId, MappingId, MappingsListing, Msg, PeerName, SyncMode,
+};
+use localsync_store::{NewDevice, Store, TrustState};
+use localsync_transport::{PeerEndpoint, Session};
+
+fn capabilities() -> Capabilities {
+    Capabilities::STREAMING_MANIFEST.union(Capabilities::MANIFEST_SKIP)
+}
+
+fn endpoint(name: &str) -> PeerEndpoint {
+    PeerEndpoint::bind(
+        Identity::generate().unwrap(),
+        PeerName::new(name).unwrap(),
+        capabilities(),
+        "0.0.0.0:0".parse().unwrap(),
+    )
+    .unwrap()
+}
+
+fn loopback(endpoint: &PeerEndpoint) -> SocketAddr {
+    let local = endpoint.local_addr().unwrap();
+    SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        local.port(),
+    )
+}
+
+fn store_with_peer(peer: DeviceId) -> Store {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_device(&NewDevice {
+            device_id: peer,
+            public_key: vec![0x5a; 44],
+            display_name: "peer".to_owned(),
+            trust_state: TrustState::Trusted,
+            now_ms: 0,
+        })
+        .unwrap();
+    store
+}
+
+async fn connect(
+    a_endpoint: &PeerEndpoint,
+    b_endpoint: &PeerEndpoint,
+) -> (Arc<Session>, Arc<Session>) {
+    let (dialed, accepted) = tokio::join!(
+        a_endpoint.dial(loopback(b_endpoint), Some(b_endpoint.device_id())),
+        b_endpoint.accept()
+    );
+    let a_session = dialed.unwrap();
+    let b_session = accepted.unwrap();
+    let (info_a, info_b) = tokio::join!(
+        a_session.establish(Some(b_endpoint.device_id())),
+        b_session.establish(Some(a_endpoint.device_id()))
+    );
+    let info_a = info_a.unwrap();
+    let info_b = info_b.unwrap();
+    assert_eq!(info_a.capabilities, capabilities());
+    assert_eq!(info_b.capabilities, capabilities());
+    (Arc::new(a_session), Arc::new(b_session))
+}
+
+/// 建好一条已接受的双向映射：A 创建、B 接受。
+fn setup_mapping(
+    engine_a: &mut Engine,
+    engine_b: &mut Engine,
+    a_id: DeviceId,
+    b_id: DeviceId,
+) -> MappingId {
+    let record = engine_a
+        .create_mapping(b_id, b"/a".to_vec(), SyncMode::Loose)
+        .unwrap();
+    let listing = engine_a.build_listing(b_id).unwrap();
+    engine_b.apply_listing(a_id, &listing).unwrap();
+    let accepted = engine_b
+        .accept_mapping(record.mapping_id, b"/b".to_vec())
+        .unwrap();
+    assert!(accepted.accepted);
+    record.mapping_id
+}
+
+async fn close_sessions(a_session: &Arc<Session>, b_session: &Arc<Session>) {
+    let _ = a_session
+        .send_message(&Msg::Bye(Bye {
+            reason: ByeReason::SessionEnd,
+        }))
+        .await;
+    let _ = b_session
+        .send_message(&Msg::Bye(Bye {
+            reason: ByeReason::SessionEnd,
+        }))
+        .await;
+    a_session.close();
+    b_session.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listing_reconciliation_adds_pending_and_accepts() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let mut engine_a = Engine::new(
+        store_with_peer(b_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+
+    let mapping = engine_a
+        .create_mapping(b_id, b"/a".to_vec(), SyncMode::Loose)
+        .unwrap();
+
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    let pending = engine_b.mapping(mapping.mapping_id).unwrap().unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(pending.peer_generation, 0);
+
+    engine_b
+        .accept_mapping(mapping.mapping_id, b"/b".to_vec())
+        .unwrap();
+    let accepted = engine_b.mapping(mapping.mapping_id).unwrap().unwrap();
+    assert!(accepted.accepted);
+    assert_eq!(accepted.local_root, b"/b");
+
+    close_sessions(&a_session, &b_session).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fetch_manifest_streams_and_second_fetch_skips() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let source = Arc::new(FixtureManifestSource::new(10, 7));
+    let mut engine_a = Engine::new(store_with_peer(b_id), source.clone(), capabilities());
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id);
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    let serve_session = Arc::clone(&a_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_a.serve(&serve_session).await;
+    });
+
+    let first = engine_b.fetch_manifest(&b_session, mapping).await.unwrap();
+    let ManifestOutcome::Received(summary) = first else {
+        panic!("首次拉取必须收到完整清单");
+    };
+    assert_eq!(summary.entry_count, 10);
+    assert_eq!(summary.generation, 7);
+    assert_eq!(summary.digest, source.digest_for(mapping));
+
+    let second = engine_b.fetch_manifest(&b_session, mapping).await.unwrap();
+    assert_eq!(
+        second,
+        ManifestOutcome::NotModified {
+            generation: 7,
+            digest: source.digest_for(mapping)
+        }
+    );
+
+    close_sessions(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn both_directions_can_pull_from_accepted_mapping() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let source_a = Arc::new(FixtureManifestSource::new(4, 1));
+    let source_b = Arc::new(FixtureManifestSource::new(6, 2));
+    let mut engine_a = Engine::new(store_with_peer(b_id), source_a, capabilities());
+    let mut engine_b = Engine::new(store_with_peer(a_id), source_b, capabilities());
+
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id);
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    // B 作为源端：即使映射由 A 创建，B 仍可提供自己的本地目录清单。
+    let serve_session = Arc::clone(&b_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_b.serve(&serve_session).await;
+    });
+    let outcome = engine_a.fetch_manifest(&a_session, mapping).await.unwrap();
+    let ManifestOutcome::Received(summary) = outcome else {
+        panic!("反向拉取必须收到清单");
+    };
+    assert_eq!(summary.entry_count, 6);
+    assert_eq!(summary.generation, 2);
+
+    close_sessions(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn unknown_mapping_returns_fault() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let mut engine_a = Engine::new(
+        store_with_peer(b_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+
+    // B 有一行指向 A 的镜像映射，但 A 从未创建它。
+    let phantom = MappingId::from_bytes([9; 16]);
+    let listing = MappingsListing {
+        mappings: vec![localsync_proto::MappingInfo {
+            mapping_id: phantom,
+            mode: SyncMode::Loose,
+            generation: 3,
+            digest: Some(localsync_proto::Digest::from_bytes([3; 32])),
+            state: localsync_proto::MappingState::Active,
+        }],
+    };
+    engine_b.apply_listing(a_id, &listing).unwrap();
+    engine_b.accept_mapping(phantom, b"/b".to_vec()).unwrap();
+
+    let serve_session = Arc::clone(&a_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_a.serve(&serve_session).await;
+    });
+    let error = engine_b
+        .fetch_manifest(&b_session, phantom)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        localsync_engine::EngineError::PeerFault {
+            code: localsync_proto::FaultCode::UnknownMapping,
+            ..
+        }
+    ));
+
+    close_sessions(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn hundred_thousand_entries_stream_through_staging() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let entries = 100_000;
+    let source = Arc::new(FixtureManifestSource::new(entries, 11));
+    let mut engine_a = Engine::new(store_with_peer(b_id), source, capabilities());
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id);
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    let serve_session = Arc::clone(&a_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_a.serve(&serve_session).await;
+    });
+    let outcome = engine_b.fetch_manifest(&b_session, mapping).await.unwrap();
+    let ManifestOutcome::Received(summary) = outcome else {
+        panic!("必须收到完整清单");
+    };
+    assert_eq!(summary.entry_count, entries);
+
+    close_sessions(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), serve).await;
+}
+
+#[test]
+fn revoking_grant_degrades_listing_without_deleting_mapping() {
+    let b_id = DeviceId::from_bytes([2; 32]);
+    let mut engine = Engine::new(
+        store_with_peer(b_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    let mapping = engine
+        .create_mapping(b_id, b"/a".to_vec(), SyncMode::Loose)
+        .unwrap();
+
+    let active = engine.build_listing(b_id).unwrap();
+    assert_eq!(
+        active.mappings[0].state,
+        localsync_proto::MappingState::Active
+    );
+
+    engine.revoke_grant(mapping.mapping_id).unwrap();
+    let degraded = engine.build_listing(b_id).unwrap();
+    assert_eq!(
+        degraded.mappings[0].state,
+        localsync_proto::MappingState::GrantRevoked
+    );
+    assert!(engine.mapping(mapping.mapping_id).unwrap().is_some());
+}

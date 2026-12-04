@@ -1,19 +1,20 @@
-//! 持久化层：SQLite schema、迁移、信任库。
+//! 持久化层：SQLite schema、迁移、信任库、映射 / 授权、清单暂存。
 //!
-//! 规格：`doc/Database.md`。本 crate 只做"存取"，不做业务判定：
+//! 规格：`doc/Database.md`。本 crate 只做"存取"与事务边界，不做业务判定：
 //! 会话状态归 `engine`，哈希归 `fs`，路径归一化键由 `proto::path` 生成后原样存取。
-//!
-//! 当前（M2）只实现 `devices` 的读写；`grants` / `mappings` 等表已按文档建好，
-//! 对应 API 随 M3 落地。
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod devices;
+mod mappings;
 mod schema;
+mod stage;
 
 pub use devices::{DeviceRecord, NewDevice, TrustState};
+pub use mappings::{ListingChange, MappingOrigin, MappingRecord};
 pub use schema::SCHEMA_VERSION;
+pub use stage::{ManifestStage, StageError};
 
 use std::path::Path;
 
@@ -31,8 +32,35 @@ pub enum StoreError {
     #[error("设备不存在：{device_id}")]
     UnknownDevice { device_id: String },
 
+    #[error("映射不存在：{mapping_id}")]
+    MappingNotFound { mapping_id: String },
+
+    #[error("映射已存在：{mapping_id}")]
+    MappingExists { mapping_id: String },
+
+    #[error("映射状态非法（{mapping_id}）：{detail}")]
+    InvalidMappingState { mapping_id: String, detail: String },
+
+    #[error("对端 {peer_device_id} 的映射数超过上限 {max}")]
+    TooManyMappings { peer_device_id: String, max: usize },
+
+    #[error("本地目录已被映射 {mapping_id} 使用")]
+    MappingRootConflict { mapping_id: String },
+
+    #[error("映射列表非法：{detail}")]
+    InvalidListing { detail: String },
+
+    #[error("清单暂存错误：{0}")]
+    Stage(#[from] StageError),
+
+    #[error("协议值非法：{0}")]
+    Proto(#[from] localsync_proto::ProtoError),
+
     #[error("字段 `{field}` 非法：{detail}")]
     InvalidDeviceField { field: &'static str, detail: String },
+
+    #[error("映射字段 `{field}` 非法：{detail}")]
+    InvalidMappingField { field: &'static str, detail: String },
 
     #[error("数据库行损坏：列 `{column}`，{detail}")]
     CorruptRow {

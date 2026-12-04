@@ -14,9 +14,11 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod path;
 mod secure;
 mod storage;
 
+pub use path::{decode_path, encode_path};
 pub use storage::{IdentityStore, KEY_FILE_NAME};
 
 use std::path::PathBuf;
@@ -57,6 +59,9 @@ pub enum PlatformError {
 
     #[error("当前操作系统没有实现私钥保护")]
     UnsupportedOs,
+
+    #[error("路径编码非法：{detail}")]
+    InvalidPathEncoding { detail: &'static str },
 
     #[error("私钥保护失败：{detail}")]
     Protect { detail: String },

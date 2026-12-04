@@ -65,7 +65,7 @@ CREATE TABLE grants (
 
 | 列 | 语义 |
 | --- | --- |
-| `root_path` | 本机暴露给对端的目录绝对路径（也可指向文件，单文件共享） |
+| `root_path` | 本机暴露给对端的目录绝对路径（也可指向文件，单文件共享）；平台编码字节，由 `platform::encode_path` / `decode_path` 无损互转，`store` 不假设 UTF-8 |
 | `revoked_at` | 撤销时间；非 `NULL` 表示已撤销，行保留用于历史审计 |
 
 授权是本地安全边界：**只在本机存在，不镜像到对端**。撤销后对端看到的映射降级为 `GrantRevoked`。
@@ -107,7 +107,7 @@ CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
 | `mapping_id` | 是 | 创建端随机生成，双端同值 |
 | `peer_device_id` | 是 | 对端设备 |
 | `default_mode` | 是 | `0 = 宽松`（默认）、`1 = 严格`；单次同步可临时覆盖，不写回 |
-| `local_root` | 否 | 本机目录绝对路径；`accepted = 0` 时为空字节（尚未选择）；对端看到的是它自己的本地路径 |
+| `local_root` | 否 | 本机目录绝对路径（平台编码字节，由 `platform` 编解码）；`accepted = 0` 时为空字节（尚未选择）；对端看到的是它自己的本地路径 |
 | `grant_id` | 否 | 本机对创建端的授权；待接受行为 `NULL`；撤销写 `grants.revoked_at`，不置 `NULL`（v1 遗留的 `NULL` 视为已撤销） |
 | `generation` | 否 | **本机目录**的代数，内容变更时递增 |
 | `manifest_digest` | 否 | **本机目录**当前代数的清单摘要 |
