@@ -517,3 +517,271 @@ M6 退出门槛证据：`doc/Roadmap.md` M6 进度节（18 个集成用例 + 回
 - 过期清理只处理有索引行的回收站内容，孤儿文件不自动清扫；
 - `pull_mapping` 跳过 G3，CLI 必须用 `sync_mapping`；
 - 文件传输仍串行，清单仍一次性交给 `diff`。
+
+## 十四、M6 双机手工验收清单（Windows 11 + Debian）
+
+目标：在真实局域网里用双 CLI 完成严格 / 宽松同步、冲突、回收站与一致性校验。**只用临时测试目录**；严格模式会删除目标端独有文件（先入回收站），不要把真实数据目录当目标。
+
+### 1. 拓扑与目录
+
+| 主机 | 角色 | 数据目录 | 测试根目录 |
+| --- | --- | --- | --- |
+| Windows 11 | 创建映射 / 目标 / 反向源 | `D:\LocalSyncTest\data-win` | `D:\LocalSyncTest\root-win` |
+| Debian | 接受映射 / 源 | `~/localsync-test/data-debian` | `~/localsync-test/root-debian` |
+
+- 两台机器同一网段，Windows 网络配置文件为“专用”；
+- 关闭 VPN / 确保路由器未开 AP 隔离；
+- 两端使用同一提交（M6：`5c05b96`，文档修正：`35f31df` 之后）；
+- 所有命令都带同一个 `--data-dir`；同一数据目录不要同时跑两个 CLI 进程。
+
+### 2. 构建
+
+Windows（PowerShell）：
+
+```powershell
+cd D:\Code\LocalSync
+cargo build --release -p localsync-cli
+```
+
+Debian：
+
+```bash
+# Windows 侧
+git bundle create localsync-m6.bundle --all
+scp localsync-m6.bundle <user>@<debian>:/tmp/
+
+# Debian 侧
+sudo apt install -y build-essential
+git clone /tmp/localsync-m6.bundle ~/localsync && cd ~/localsync
+cargo build --release -p localsync-cli
+./target/release/localsync --help | grep -E 'trash|conflict'
+```
+
+### 3. 防火墙
+
+Windows：首次 `serve` 弹窗时勾选“专用网络”；放行 UDP 5353 与 `serve` 端口（下面固定用 47001）。
+
+Debian（ufw）：
+
+```bash
+sudo ufw allow 5353/udp
+sudo ufw allow 47001/udp
+```
+
+手动 IP 兜底：`--to <对端IP>:47001`。
+
+### 4. 配对（只需一次）
+
+Debian：
+
+```bash
+DATA=$HOME/localsync-test/data-debian
+mkdir -p "$DATA"
+./target/release/localsync pair --wait --name debian \
+  --listen 0.0.0.0:47001 --data-dir "$DATA"
+```
+
+Windows：
+
+```powershell
+$Data = "D:\LocalSyncTest\data-win"
+New-Item -ItemType Directory -Force $Data
+.\target\release\localsync.exe pair --to <debian 设备ID前16位> --name win11 --data-dir $Data
+```
+
+两端显示同一 6 位短码后分别输入 `y`；不一致就取消并重试。记下 Debian 的设备 ID 前缀。
+
+### 5. 建映射 + 接受
+
+Windows 创建映射：
+
+```powershell
+$Root = "D:\LocalSyncTest\root-win"
+New-Item -ItemType Directory -Force $Root
+.\target\release\localsync.exe mapping create --peer <debian 前缀> --root $Root --mode loose --data-dir $Data
+```
+
+输出即 32 位 `mapping_id`，记作 `<mapping>`。
+
+Debian 启动源端（保持运行）：
+
+```bash
+ROOT=$HOME/localsync-test/root-debian
+mkdir -p "$ROOT"
+./target/release/localsync serve --scan --listen 0.0.0.0:47001 \
+  --name debian --data-dir "$DATA"
+```
+
+Windows 发起一次对账（推送创建端列表）：
+
+```powershell
+.\target\release\localsync.exe connect --to <debian 前缀> --once --scan --data-dir $Data
+```
+
+Debian 侧看到 `映射对账完成` 后按 Ctrl-C 停掉 `serve`（避免同数据目录并发进程），然后：
+
+```bash
+./target/release/localsync mapping list --data-dir "$DATA"
+./target/release/localsync mapping accept <mapping> --root "$ROOT" --data-dir "$DATA"
+```
+
+再重启 Debian 源端：
+
+```bash
+./target/release/localsync serve --scan --listen 0.0.0.0:47001 \
+  --name debian --data-dir "$DATA"
+```
+
+### 6. 严格同步（含 G3 取消）
+
+准备文件（注意用无 BOM、无换行的写入方式，避免“内容相同”被 CRLF 破坏）：
+
+Debian：
+
+```bash
+printf 'same' > "$ROOT/same.txt"
+printf 'from debian' > "$ROOT/from-debian.txt"
+```
+
+Windows：
+
+```powershell
+[IO.File]::WriteAllText("$Root\same.txt", "same")
+[IO.File]::WriteAllText("$Root\win-only.txt", "win local only")
+```
+
+第一次严格同步，先测取消（不输入 `--yes`）：
+
+```powershell
+.\target\release\localsync.exe pull --to <debian 前缀> --mapping <mapping> `
+  --mode strict --data-dir $Data
+```
+
+应打印方向与待删清单（`win-only.txt`），回答 `n`。检查：`win-only.txt` 仍在，未拉取 `from-debian.txt`，`trash list` 为空。
+
+再执行并回答 `y`：
+
+```powershell
+.\target\release\localsync.exe pull --to <debian 前缀> --mapping <mapping> `
+  --mode strict --data-dir $Data
+```
+
+预期：
+
+- 拉取 `from-debian.txt`、`same.txt`；
+- `win-only.txt` 消失，出现在 `.localsync\trash\<时间戳>\win-only.txt`；
+- 结论“一致”，校验差异 0；
+- `mapping list` 的 `待定=0`。
+
+检查：
+
+```powershell
+Get-ChildItem $Root -Recurse
+.\target\release\localsync.exe trash list --mapping <mapping> --data-dir $Data
+Get-Content "$Root\.localsync\trash\<时间戳>\win-only.txt"
+```
+
+### 7. 宽松同步（只增不删）
+
+Windows 新建 `win-only2.txt`；Debian 源端不创建它。执行：
+
+```powershell
+.\target\release\localsync.exe pull --to <debian 前缀> --mapping <mapping> `
+  --mode loose --yes --data-dir $Data
+```
+
+预期：`win-only2.txt` 保留，`trash list` 不增加，结论一致，校验差异 0。
+
+### 8. 覆盖入回收站
+
+两端先有相同 `note.txt` 并宽松同步一次建立基线；然后只改 Debian 源端为 `v2`：
+
+```bash
+printf 'v2' > "$ROOT/note.txt"
+```
+
+Windows 再宽松同步。预期：`note.txt` 变为 `v2`；旧 `v1` 出现在 `trash list`。
+
+### 9. 冲突三选项
+
+新建 `conflict.txt`，两端写入不同内容（不经过同步 = 无基线）。Windows 依次测试：
+
+```powershell
+# 保留本地：内容不变，结论“未完全一致”，待定=1
+.\target\release\localsync.exe pull --to <debian 前缀> --mapping <mapping> `
+  --mode loose --conflict keep-local --yes --data-dir $Data
+
+# 保留对方：本机内容变为源端，旧版入回收站，待定清零
+.\target\release\localsync.exe pull --to <debian 前缀> --mapping <mapping> `
+  --mode loose --conflict keep-remote --yes --data-dir $Data
+```
+
+再用 `conflict2.txt` 测试 `--conflict keep-both`：本机变为源端内容，旧版在 `.localsync\conflicts\<时间戳>\conflict2.txt`。
+
+最后用 `conflict3.txt`，**不带 `--conflict`** 同步：内容不变，结论“未完全一致”，`mapping list` 待定=1；再加 `--conflict keep-remote` 清除。
+
+### 10. 回收站撤销
+
+```powershell
+.\target\release\localsync.exe trash list --mapping <mapping> --all --data-dir $Data
+.\target\release\localsync.exe trash restore <ID> --data-dir $Data
+```
+
+- 原路径不存在时恢复成功，内容与删除前一致；
+- 原路径已被占用时恢复必须报错且不覆盖；
+- 恢复后若再跑严格同步，源端没有该路径时会再次入回收站（预期）。
+
+### 11. 反向同步
+
+停掉 Debian `serve`；Windows 启动源端：
+
+```powershell
+.\target\release\localsync.exe serve --scan --listen 0.0.0.0:47001 --name win11 --data-dir $Data
+```
+
+Debian 作为目标执行严格同步（第一次需确认）：
+
+```bash
+./target/release/localsync pull --to <win11 前缀或 IP:47001> --mapping <mapping> \
+  --mode strict --data-dir "$DATA"
+```
+
+检查 Debian 测试根目录与 Windows 源端一致（回收站内容保留在本机）。
+
+### 12. 可选：阈值、续传、路径安全
+
+- **101 条阈值**：在目标端造 101 个独有文件，再跑严格同步；即使不是首次也应弹出确认。
+- **续传**：源端放 512 MiB 随机文件，Windows `pull` 中途 Ctrl-C；目标无半文件、`.localsync\tmp` 保留 `.part`；重跑从断点续传，SHA-256 与源端一致。
+- **路径安全**：Debian 源端创建 `CON`、`a:b`、`a.` 等 Windows 非法名，Windows 拉取应拒绝而不是落盘。
+
+### 13. 诊断
+
+```bash
+# Debian
+sqlite3 "$DATA/localsync.db" \
+ "select log_id,mode,status,pulled_files,deleted_items,conflicted_items,pending_items,verify_diff,abort_reason from sync_log order by log_id desc limit 5;"
+```
+
+```powershell
+# Windows 若有 sqlite3
+sqlite3 "$Data\localsync.db" "select log_id,mode,status,verify_diff from sync_log order by log_id desc limit 5;"
+```
+
+`sync_log.status`：`1=一致`、`2=未完全一致（待定）`、`3=失败`。
+
+### 14. 判定清单
+
+| # | 项目 | 通过条件 |
+| --- | --- | --- |
+| 1 | 配对 | 双端短码一致，重启后免配对 |
+| 2 | 严格首次取消 | 回答 `n` 后无写入、无回收站记录 |
+| 3 | 严格执行 | 待删清单展示，删除入回收站，校验差异 0 |
+| 4 | 宽松 | 本机独有文件保留，校验差异 0 |
+| 5 | 覆盖 | 旧版完整在回收站，目标为新版 |
+| 6 | 冲突 keep-local | 内容不变，待定=1 |
+| 7 | 冲突 keep-remote | 目标为源端版本，旧版在回收站，待定=0 |
+| 8 | 冲突 keep-both | 旧版在 `.localsync/conflicts/` |
+| 9 | 回收站恢复 | 原路径空时成功；占用时拒绝 |
+| 10 | 反向同步 | 反向严格同步后两端一致（源端为真值） |
+
+> G2 同时发起的仲裁由 `crates/engine/tests/m6_modes.rs::simultaneous_strict_sync_keeps_only_the_smaller_device_direction` 覆盖；CLI 的 `pull` 只发起连接、不 accept 入站连接，两个 `pull` 进程不能直接互连，因此不作为双机手工项。
