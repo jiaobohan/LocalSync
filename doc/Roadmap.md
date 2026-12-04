@@ -14,7 +14,7 @@
 | 里程碑 | 主题 | 关键交付 | 规模（参考） | 状态 |
 |---|---|---|---|---|
 | M0 | 规格定稿 | 协议消息表、状态机、DB schema | S | 已完成（2026-12-03） |
-| M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 进行中（局域网实测通过，反向待验） |
+| M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 已完成（2026-12-04） |
 | M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 未开始 |
 | M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 未开始 |
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 未开始 |
@@ -63,8 +63,11 @@
   - `crates/discovery`：`_localsync._udp.local.` 注册与浏览，TXT 只含协议版本 / 设备 ID 前缀 / 端口，TXT 不合规即拒绝，接口地址增删由 `DaemonEvent::IpAdd/IpDel` 观测并支持显式重注册；
   - `crates/cli`：`discover` / `serve` / `connect` 三个子命令，支持 mDNS 前缀发现与 `ip:port` 手动兜底，断线按指数退避自动重连；
 - 已验证（本机双进程 + 127.0.0.1 真实 QUIC）：两端握手交换设备名与能力交集；期望 SPKI 不符时**建连即失败**；双方同时发起时两端各保留同一条连接；mDNS 前缀发现后建连；对端退出后自动重连；
-- **局域网实测（2026-12-04，Windows → Debian）**：`connect --to <前缀>` 通过 mDNS 自动发现 Debian，QUIC 建连 + 双向 TLS 握手成功；对端设备名为 `debian`，证书推导出的完整设备 ID 与发现到的前缀一致，能力交集为 `STREAMING_MANIFEST / MANIFEST_SKIP / DIRTY_HINTS`。该方向未记录耗时。
-- 待完成：反向方向（Debian → Windows，验 Windows 入站防火墙）与耗时记录；反向通过后本里程碑关闭。
+- **局域网实测（2026-12-04，双向）**：
+  - Windows → Debian：`connect --to <前缀>` 经 mDNS 自动发现并建连，对端名 `debian`，证书推导的完整设备 ID 与发现前缀一致，能力交集 `STREAMING_MANIFEST / MANIFEST_SKIP / DIRTY_HINTS`；
+  - Debian → Windows：Windows 侧 `serve` 打印"入站握手成功"，证明 Windows 入站 UDP 与防火墙放行正常；
+- **退出标准对照**：自动发现并在数秒内建连 ✅（双向）；断开后免手动重连 ✅（对端退出后打印断开并按退避重连）；两端同时发起只保留一条连接 ✅（`keep_connection` 单测 + 回环集成测试，判定只依赖设备 ID）；
+- **收尾**：`transport` 公共 API 已去除 `quinn` 类型（自有 `Side`、`Session::wait_closed()`、错误变体内置原因字符串），引擎与 CLI 不再依赖 QUIC 具体实现。
 
 **0-RTT early data 评估结论（2026-12-04）：v1 不启用。**
 

@@ -8,8 +8,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use localsync_identity::Identity;
 use localsync_proto::{Capabilities, DeviceId, PeerName};
-use localsync_transport::{PeerEndpoint, TransportError, keep_connection};
-use quinn::Side;
+use localsync_transport::{PeerEndpoint, Side, TransportError, keep_connection};
 
 fn capabilities() -> Capabilities {
     Capabilities::STREAMING_MANIFEST.union(Capabilities::MANIFEST_SKIP)

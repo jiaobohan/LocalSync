@@ -26,7 +26,7 @@ use localsync_proto::{
     Capabilities, DeviceId, FRAME_HEADER_BYTES, Hello, HelloAck, MAX_CONTROL_FRAME_BYTES, Msg,
     PROTO_VERSION, PeerName, decode_body, encode_frame, negotiate, verify_agreement,
 };
-use quinn::{Connection, Endpoint, RecvStream, Side, TokioRuntime};
+use quinn::{Connection, Endpoint, RecvStream, Side as QuinnSide, TokioRuntime};
 use rustls_pki_types::CertificateDer;
 
 /// UDP 收发缓冲（Windows 默认约 64 KB，会卡吞吐）。
@@ -44,17 +44,17 @@ pub enum TransportError {
     #[error("TLS 错误：{0}")]
     Tls(#[from] rustls::Error),
 
-    #[error("发起连接失败：{0}")]
-    Connect(#[from] quinn::ConnectError),
+    #[error("发起连接失败：{reason}")]
+    Connect { reason: String },
 
-    #[error("连接异常关闭：{0}")]
-    ConnectionLost(#[from] quinn::ConnectionError),
+    #[error("连接异常关闭：{reason}")]
+    ConnectionLost { reason: String },
 
-    #[error("流写入失败：{0}")]
-    Write(#[from] quinn::WriteError),
+    #[error("流写入失败：{reason}")]
+    Write { reason: String },
 
-    #[error("流读取失败：{0}")]
-    Read(#[from] quinn::ReadExactError),
+    #[error("流读取失败：{reason}")]
+    Read { reason: String },
 
     #[error("协议编解码失败：{0}")]
     Proto(#[from] localsync_proto::ProtoError),
@@ -85,6 +85,53 @@ pub enum TransportError {
 }
 
 pub type Result<T, E = TransportError> = std::result::Result<T, E>;
+
+impl TransportError {
+    fn connect(error: quinn::ConnectError) -> Self {
+        Self::Connect {
+            reason: error.to_string(),
+        }
+    }
+
+    fn connection_lost(error: quinn::ConnectionError) -> Self {
+        Self::ConnectionLost {
+            reason: error.to_string(),
+        }
+    }
+
+    fn write(error: quinn::WriteError) -> Self {
+        Self::Write {
+            reason: error.to_string(),
+        }
+    }
+
+    fn read(error: quinn::ReadExactError) -> Self {
+        Self::Read {
+            reason: error.to_string(),
+        }
+    }
+}
+
+/// 本端在一条连接上的角色。
+///
+/// 传输层的自有抽象，不让 `quinn` 的类型渗到 `engine` / `cli`：
+/// 将来若增加 TCP + TLS 后备，上层不需要改动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// 本条连接的发起方（QUIC client）。
+    Client,
+    /// 本条连接的接收方（QUIC server）。
+    Server,
+}
+
+impl Side {
+    fn from_quinn(side: QuinnSide) -> Self {
+        match side {
+            QuinnSide::Client => Self::Client,
+            QuinnSide::Server => Self::Server,
+        }
+    }
+}
 
 /// 对端身份与协商结果（握手完成后可见）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,8 +202,10 @@ impl PeerEndpoint {
         let client_config = tls::client_config(&self.identity, expected_peer)?;
         let connection = self
             .endpoint
-            .connect_with(client_config, addr, tls::SERVER_NAME)?
-            .await?;
+            .connect_with(client_config, addr, tls::SERVER_NAME)
+            .map_err(TransportError::connect)?
+            .await
+            .map_err(TransportError::connection_lost)?;
         Session::from_connection(
             connection,
             self.identity.device_id(),
@@ -172,7 +221,7 @@ impl PeerEndpoint {
             .accept()
             .await
             .ok_or(TransportError::EndpointClosed)?;
-        let connection = incoming.await?;
+        let connection = incoming.await.map_err(TransportError::connection_lost)?;
         Session::from_connection(
             connection,
             self.identity.device_id(),
@@ -226,10 +275,10 @@ impl Session {
         self.local_device_id
     }
 
-    /// 本端在这条连接上的 QUIC 角色。
+    /// 本端在这条连接上的角色（发起方 / 接收方）。
     #[must_use]
     pub fn local_side(&self) -> Side {
-        self.connection.side()
+        Side::from_quinn(self.connection.side())
     }
 
     /// 对端网络地址。
@@ -238,10 +287,11 @@ impl Session {
         self.connection.remote_address()
     }
 
-    /// 底层连接（数据流由 `engine` 在 M5 使用）。
-    #[must_use]
-    pub fn connection(&self) -> &Connection {
-        &self.connection
+    /// 等待连接关闭（正常断开、超时或对端主动关闭都返回）。
+    ///
+    /// 不暴露底层连接对象，避免上层把 `quinn` 类型写进引擎。
+    pub async fn wait_closed(&self) {
+        let _ = self.connection.closed().await;
     }
 
     /// 这条连接是否属于"两端同时发起"时应被丢弃的冗余连接。
@@ -266,10 +316,11 @@ impl Session {
             });
         }
 
-        let (mut send, mut recv) = match self.local_side() {
-            Side::Client => self.connection.open_bi().await?,
-            Side::Server => self.connection.accept_bi().await?,
-        };
+        let (mut send, mut recv) = match Side::from_quinn(self.connection.side()) {
+            Side::Client => self.connection.open_bi().await,
+            Side::Server => self.connection.accept_bi().await,
+        }
+        .map_err(TransportError::connection_lost)?;
 
         let hello = Msg::Hello(Hello {
             protocol_version: PROTO_VERSION,
@@ -277,7 +328,9 @@ impl Session {
             device_id: self.local_device_id,
             device_name: self.local_name.clone(),
         });
-        send.write_all(&encode_frame(&hello)?).await?;
+        send.write_all(&encode_frame(&hello)?)
+            .await
+            .map_err(TransportError::write)?;
 
         let peer_hello = read_message(&mut recv).await?;
         let peer_hello = match peer_hello {
@@ -310,7 +363,9 @@ impl Session {
             device_id: self.local_device_id,
             device_name: self.local_name.clone(),
         });
-        send.write_all(&encode_frame(&ack)?).await?;
+        send.write_all(&encode_frame(&ack)?)
+            .await
+            .map_err(TransportError::write)?;
         let _ = send.finish();
 
         let peer_ack = match read_message(&mut recv).await? {
@@ -386,7 +441,9 @@ fn peer_device_id(connection: &Connection) -> Result<DeviceId> {
 
 async fn read_message(recv: &mut RecvStream) -> Result<Msg> {
     let mut header = [0_u8; FRAME_HEADER_BYTES];
-    recv.read_exact(&mut header).await?;
+    recv.read_exact(&mut header)
+        .await
+        .map_err(TransportError::read)?;
     let declared = u32::from_be_bytes(header) as usize;
     if declared > MAX_CONTROL_FRAME_BYTES {
         return Err(TransportError::FrameTooLarge {
@@ -396,7 +453,9 @@ async fn read_message(recv: &mut RecvStream) -> Result<Msg> {
     }
 
     let mut body = vec![0_u8; declared];
-    recv.read_exact(&mut body).await?;
+    recv.read_exact(&mut body)
+        .await
+        .map_err(TransportError::read)?;
     Ok(decode_body(&body)?)
 }
 

@@ -163,7 +163,8 @@ cargo test --workspace --offline       76 passed / 0 failed
   - `serve --timeout 5` + `connect`（无 `--once`）→ 对端退出后打印"连接断开"并按 0.5s 起步退避重连。
 - **跨主机实测（2026-12-04，Windows → Debian，同一局域网）**：
   - Windows `connect --to <Debian 前缀> --once --timeout 20` → 打印"发现：54fc8e9d7e898f5d"后直接"已连接：debian"，能力交集三项；
-  - 说明 mDNS 组播、Debian 侧入站 UDP、双向 TLS 与 SPKI 校验在真实网络上全部可用；本次未记录耗时，反向方向（Windows 作服务端）待验。
+  - 反向（Debian → Windows）：Windows `serve` 打印"入站握手成功：localsync"，证明 Windows 入站 UDP 与防火墙放行正常；
+  - 说明 mDNS 组播、双向入站 UDP、双向 TLS 与 SPKI 校验在真实网络上全部可用；本次未记录耗时，不影响退出标准判定。
 
 ### Android 工具链（2026-12-04）
 

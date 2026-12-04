@@ -264,7 +264,7 @@ async fn run_connect(args: &mut Arguments) -> Result<(), CliError> {
                     return Ok(());
                 }
 
-                session.connection().closed().await;
+                session.wait_closed().await;
                 println!("连接断开");
             }
             Err(error) => {
