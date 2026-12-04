@@ -24,8 +24,22 @@ crates/
 | --- | --- |
 | rustc / cargo | 1.99.1 |
 | edition | 2024（`rust-version = 1.85`） |
-| 已装 target | `x86_64-pc-windows-msvc` |
-| Android 工具链 | **缺失**：NDK r27+、`cargo-ndk`、`adb` 均未安装，T1 阻塞 |
+| 已装 target | `x86_64-pc-windows-msvc`、`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android` |
+| Android SDK | `C:\Users\14383\AppData\Local\Android\Sdk`（`ANDROID_HOME`） |
+| Android 包 | `cmdline-tools;19.0`、`platform-tools;37.0.3`（adb）、`platforms;android-35`、`build-tools;35.0.0`、`ndk;27.3.13750724`（r27d） |
+| `ANDROID_NDK_HOME` | `%ANDROID_HOME%\ndk\27.3.13750724` |
+| cargo-ndk | 4.1.2 |
+| JDK | 17（AGP 8.x 要求） |
+
+### Android 交叉构建
+
+```bash
+cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli
+```
+
+- **最低 API 30**：`mdns-sd` 依赖的 `if_addrs` 需要 bionic 的 `getifaddrs`（API 30 起提供）；这与存储模型选择 `MANAGE_EXTERNAL_STORAGE`（同样 API 30 起）一致；
+- `--platform` 不能写成 `-p`（`-p` 是 `--package`，cargo-ndk 会直接 panic）；
+- 需要 `ANDROID_HOME` 与 `ANDROID_NDK_HOME`，两者已写入用户环境变量。
 
 ## 三、门禁命令
 
@@ -105,9 +119,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
 | 代理误配：`~/.gitconfig` 的 `http.proxy=127.0.0.1:7897` 指向未运行的本地代理，cargo 也会读它 | 访问 crates.io 报 `Failed to connect ... over proxy 127.0.0.1` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器删该文件或改回代理地址 |
-| Android 工具链缺失 | T1（Android 前置验证）无法开工 | 见 `doc/Roadmap.md` 第三节 T1 与第六节决策节点的顺延说明 |
 | 仅 `x86_64-pc-windows-msvc` target | 无法在本机交叉验证 Debian / Android 构建 | M7 / M8 前补 target 与交叉构建环境 |
 | 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号） | v1 只承诺 IPv4 局域网；IPv6-only 网络列入二期评估 |
+| Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`（API 30+），全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |
 
 ## 八、M0 门禁记录
 
@@ -147,3 +161,30 @@ cargo test --workspace --offline       76 passed / 0 failed
   - `serve` + `connect --to 127.0.0.1:<port> --once` → 建连并握手成功，两端打印同一设备 ID；
   - `serve` + `connect --to <16 位前缀> --once` → mDNS 发现并建连；
   - `serve --timeout 5` + `connect`（无 `--once`）→ 对端退出后打印"连接断开"并按 0.5s 起步退避重连。
+
+### Android 工具链（2026-12-04）
+
+```text
+cmdline-tools 19.0        sdkmanager / avdmanager 可用
+platform-tools 37.0.3     adb 1.0.41
+platforms;android-35      已安装
+build-tools;35.0.0        已安装
+ndk;27.3.13750724 (r27d)  已安装，SDK 总占用 2.7 GB
+cargo-ndk 4.1.2           cargo ndk 可用
+```
+
+交叉构建验证（真实编译 + 链接，非仅 `--target`）：
+
+```text
+cargo ndk -t arm64-v8a --platform 30 build -p localsync-cli
+  → target/aarch64-linux-android/debug/localsync：ELF 64-bit LSB pie, ARM aarch64
+cargo ndk -t armeabi-v7a --platform 30 build -p localsync-cli
+  → target/armv7-linux-androideabi/debug/localsync：ELF 32-bit LSB pie, ARM EABI5
+```
+
+`blake3` 的 NEON 与 `ring` 的汇编均通过 NDK clang 编译，说明原生依赖链可用。
+
+安装过程中确认的两个坑（已写进上文）：
+
+- `sdkmanager` 走本机 7897 代理会报 `IO exception while downloading manifest` / `unknown archive`，**直连**（不带 `--proxy`）正常；
+- `cargo-ndk` 的 `-p` 是 `--package`，平台级别必须用 `--platform`。

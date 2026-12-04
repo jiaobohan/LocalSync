@@ -139,7 +139,9 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 
 **不在 T1 范围**：SAF —— 存储模型已定为全文件权限且不上架 Google Play（见第六节决策节点），SAF 只在将来要 Play 渠道时单独立项。
 
-**当前阻塞**：开发机未安装 Android SDK / NDK r27+、`cargo-ndk`、`adb`，T1 尚不能开工。补工具链后即可执行，不必等 M1。
+**工具链就绪（2026-12-04）**：SDK `platforms;android-35` + `build-tools;35.0.0` + `platform-tools` + `ndk;27.3.13750724`（r27d）、`cargo-ndk 4.1.2`、三个 Android target 均已装好；`cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli` 已产出可执行 ELF（见 `doc/Dev.md`）。**最低 API 30**（`getifaddrs` 与全文件权限均自 Android 11 起）。
+
+**待做**：真机验证 Slint 最小应用、中文 IME、通知交互、`FileObserver` 事件可靠性、fuse 层 mtime 精度与 `utimensat`、16 KB 页面对齐。
 
 **产出**：UI 方案结论。不阻塞 M1–M6，但必须早于 M7 定案；若 Slint 不可行，仅 Android UI 层降级 Compose，核心与胶水边界不变。
 
