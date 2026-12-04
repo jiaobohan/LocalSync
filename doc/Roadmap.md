@@ -237,7 +237,7 @@
   - G2 方向互斥：`simultaneous_strict_sync_keeps_only_the_smaller_device_direction`（两端同时发起，小设备 ID 保留方向，败方退让并继续服务，文件状态证明只有一方执行）；
   - G3：`first_strict_sync_confirms_direction_even_without_deletions`、`g3_cancel_aborts_before_any_write`、`g3_thresholds_use_first_sync_and_deletion_counts`（101 条触发；首次即使 0 删除也确认）；
   - 类型变化：`type_change_keep_remote_replaces_file_with_directory`、`type_change_keep_remote_trashes_directory_before_writing_file`、`type_change_keep_local_leaves_the_directory_pending`；
-  - 汇总：`cargo test --workspace --offline` 通过（269 passed / 0 failed / 1 ignored；M6 新增 18 个集成用例、`fs` 6 个回收站单测、`store` 4 个索引单测）。
+  - 汇总：`cargo test --workspace --offline` 通过（270 passed / 0 failed / 1 ignored；M6 新增 18 个集成用例、`fs` 6 个回收站单测、`store` 4 个索引单测）。
 - 门禁：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets --offline -- -D warnings` / `cargo test --workspace --offline` / `cargo build --workspace --all-targets --offline` 全绿；`cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs` 通过（见 `doc/Dev.md` 第十三节）。
 - 已知边界：
   - **G2 未新增协议消息**：严格会话在进程内持有映射租约；收到反向 `ManifestOpen` / `FileOpen` 时按阶段与设备 ID 仲裁，执行阶段一律回 `Busy`。同时发起由 `m6_modes` 的引擎级测试覆盖；CLI 的 `pull` 不 accept 入站连接，两个 `pull` 进程不能直接互连，CLI 的 `Busy` 退让分支为后续全双工会话预留；

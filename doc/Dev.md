@@ -493,7 +493,7 @@ cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocap
 ```bash
 cargo fmt --all -- --check                                   通过
 cargo clippy --workspace --all-targets --offline -D warnings  通过
-cargo test --workspace --offline                              通过（269 passed / 0 failed / 1 ignored；M6 新增 18 个 m6_modes 用例）
+cargo test --workspace --offline                              通过（270 passed / 0 failed / 1 ignored；M6 新增 18 个 m6_modes 用例）
 cargo build --workspace --all-targets --offline               通过
 cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs   通过
 ```

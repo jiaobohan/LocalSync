@@ -10,7 +10,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::{collections::HashMap, net::SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+};
 
 use localsync_proto::{DeviceId, PROTO_VERSION};
 use mdns_sd::{DaemonEvent, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -89,7 +92,7 @@ impl DiscoveredPeer {
 pub enum DiscoveryEvent {
     /// 发现（或重新解析）一个对端。
     Found(DiscoveredPeer),
-    /// 对端下线。
+    /// 对端下线。每个对端在一次上线周期内最多上报一次。
     Removed { fullname: String },
 }
 
@@ -190,6 +193,27 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+/// 已发现的对端实例，用于把重复的 `ServiceRemoved` 收敛成一次下线。
+#[derive(Debug, Default)]
+struct Presence {
+    known: HashSet<String>,
+}
+
+impl Presence {
+    /// 记录一次成功解析。重复解析不改变"在线"状态。
+    fn seen(&mut self, fullname: &str) {
+        self.known.insert(fullname.to_owned());
+    }
+
+    /// 只有"曾经上报过 Found、且不是自己"的移除才返回 `true`。
+    ///
+    /// 返回 `true` 时同时移出集合：同一实例的后续重复 `Removed` 会被忽略，
+    /// 直到它再次被解析（重新上线）后才可能再次上报。
+    fn removed(&mut self, fullname: &str, own_fullname: &str) -> bool {
+        fullname != own_fullname && self.known.remove(fullname)
+    }
+}
+
 /// 运行中的发现器：持有 mDNS 守护进程、浏览事件与接口事件。
 pub struct Discovery {
     daemon: ServiceDaemon,
@@ -197,6 +221,7 @@ pub struct Discovery {
     monitor: Receiver<DaemonEvent>,
     info: ServiceInfo,
     own_prefix: [u8; DEVICE_ID_PREFIX_BYTES],
+    presence: Presence,
 }
 
 impl std::fmt::Debug for Discovery {
@@ -224,6 +249,7 @@ impl Discovery {
             own_prefix: device_id.as_bytes()[..DEVICE_ID_PREFIX_BYTES]
                 .try_into()
                 .map_err(|_| DiscoveryError::InvalidTxt(TXT_DEVICE_ID))?,
+            presence: Presence::default(),
         })
     }
 
@@ -233,7 +259,11 @@ impl Discovery {
         self.info.get_fullname()
     }
 
-    /// 等待下一个发现事件（忽略自己的广告与过程事件）。
+    /// 等待下一个发现事件。
+    ///
+    /// 忽略自己的广告与过程事件；同一个对端在一次上线周期内最多产生一个
+    /// [`DiscoveryEvent::Removed`]——重复的 `ServiceRemoved` 或无对应 `Found`
+    /// 的移除事件不会上报。
     pub async fn next(&mut self) -> Result<DiscoveryEvent> {
         loop {
             let event = self
@@ -255,12 +285,15 @@ impl Discovery {
                             if peer.device_id_prefix == self.own_prefix {
                                 continue;
                             }
+                            self.presence.seen(&peer.fullname);
                             return Ok(DiscoveryEvent::Found(peer));
                         }
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    return Ok(DiscoveryEvent::Removed { fullname });
+                    if self.presence.removed(&fullname, self.info.get_fullname()) {
+                        return Ok(DiscoveryEvent::Removed { fullname });
+                    }
                 }
                 _ => continue,
             }
@@ -479,5 +512,21 @@ mod tests {
         }
         assert_eq!(parse_device_id_prefix("abc"), None);
         assert_eq!(parse_device_id_prefix("01020304050607080"), None);
+    }
+
+    #[test]
+    fn removed_is_reported_once_per_online_period() {
+        let own = "localsync-own._localsync._udp.local.";
+        let peer = "localsync-peer._localsync._udp.local.";
+        let mut presence = Presence::default();
+
+        assert!(!presence.removed(peer, own), "未 Found 过的移除不上报");
+        presence.seen(peer);
+        assert!(presence.removed(peer, own), "上线后第一次下线上报");
+        assert!(!presence.removed(peer, own), "重复 Removed 不再上报");
+        assert!(!presence.removed(own, own), "自己的移除永不上报");
+
+        presence.seen(peer);
+        assert!(presence.removed(peer, own), "重新上线后可以再次上报下线");
     }
 }
