@@ -140,7 +140,9 @@ CREATE TABLE hash_cache (
 ) STRICT, WITHOUT ROWID;
 ```
 
-缓存键是 `(mapping_id, path_key)`，命中条件是 `size` 与 `mtime_ns` 与当前扫描结果 **完全相同**。任一不符即视为未命中并重算哈希（`mtime` 容差只用于跳过重哈希的快速判等，不写进本表）。
+缓存键是 `(mapping_id, path_key)`，命中条件是 `size` 与 `mtime_ns` 与当前扫描结果 **完全相同**。任一不符即视为未命中并重算哈希（`mtime` 容差只用于跨设备 mtime 比较，不参与本表命中，也不写进本表）。
+
+扫描**完整**时删除本次未出现的键（文件已不存在），避免缓存无限增长；扫描不完整时保留，防止因暂时读不到而丢掉仍有效的缓存。
 
 ### 5. `sync_state` — 基线
 

@@ -18,8 +18,8 @@
 
 比较纪律：
 
-- **内容是否相同只由 `hash` 裁决**；`size` 与 `mtime` 只用于跳过重哈希（详见 `doc/Design.md`「变更检测」）。
-- `mtime_ns` 带容差（FAT 2 秒、其余 1 秒），但容差 **不参与** 一致性裁决，只参与"是否需要重算哈希"。
+- **内容是否相同只由 `hash` 裁决**；`size` 与 `mtime` 不参与一致性判定（详见 `doc/Design.md`「变更检测」）。
+- `mtime_ns` 的容差（FAT 2 秒、其余 1 秒）只用于 M5/M6 的跨设备 mtime 比较与时间戳保留；本地哈希缓存命中要求 `size` 与 `mtime_ns` 完全一致（`doc/Database.md` 第 4 表）。
 - 目录（`kind = Dir`）没有 `hash`：目录的一致性由子项收敛保证，目录本身不产生内容差异。
 
 ## 二、差异分类（`diff::classify`）
@@ -54,6 +54,8 @@ match (local, remote):
 `hash = None`（目录）参与 `Different` 判定时沿用 `kind` 规则：目录 ↔ 目录的差异不产生冲突，只由子项差异驱动动作。
 
 折叠碰撞：扫描结果按 `path_key` 聚合时出现两条不同 `path` 映射到同一 `key`（`A.txt` / `a.txt`），该 `key` 下的条目一律标记 `PathCollision`、跳过本轮回合，并写 `Fault { code: PathRejected }` 事件。绝不静默覆盖。
+
+碰撞是**跨侧**判定的：本机 `A.txt` 与源端 `a.txt` 落在同一键同样按碰撞处理（否则拉取会静默覆盖本机另一条路径）。同一路径重复出现（损坏输入）也按碰撞跳过。
 
 ## 三、动作矩阵（`diff::plan`）
 
@@ -190,12 +192,13 @@ Idle
 
 | 规格条目 | 实现位置 | 里程碑 |
 | --- | --- | --- |
-| 清单来源（代数 / 摘要 / 条目流） | `engine::ManifestSource`（M3 夹具，M4 由 `fs` 扫描实现） | M3 / M4 |
+| 清单来源（代数 / 摘要 / 条目流） | `engine::ManifestSource`；M4 由 `engine::LocalManifestSource` + `fs::scan` 实现 | M3 / M4 |
 | 映射对账 / 接受 / 删除 | `engine`（判定）+ `store`（单事务写入） | M3 |
-| `classify` / `attribute` | `crates/diff` | M4 |
-| `plan` / 动作排序 | `crates/diff` | M4 |
-| 折叠碰撞检测 | `crates/diff`（键来自 `proto::path`） | M4 |
+| `classify` / `attribute` | `crates/diff`（M4 已实现） | M4 |
+| `plan` / 动作排序 | `crates/diff::plan_mapping`（M4 已实现） | M4 |
+| 折叠碰撞检测 | `crates/diff` + `crates/fs`（键来自 `proto::path`；M4 已实现） | M4 |
 | 会话状态机 / 终局 | `crates/engine` | M6 |
 | G3 确认交互 | `engine` → CLI / UI 事件通道 | M6 / M7 |
 | G1 / G4 执行与回收站 | `engine` + `fs` | M6 |
-| 判定用例矩阵 | `crates/diff/tests` | M4 |
+| 判定用例矩阵 | `crates/diff/tests/matrix.rs`（14 行） | M4 |
+| 模型对照 / 幂等 / 收敛 | `crates/engine/tests/m4_model.rs` | M4 |

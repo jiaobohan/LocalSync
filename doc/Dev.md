@@ -13,13 +13,17 @@ crates/
 │                       TLS exporter 导出（M1/M2）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
 ├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
-├── platform/           数据目录、身份私钥安全存储、路径字节无损编解码（M2/M3）
-├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存（M2/M3）
-├── engine/             映射对账、清单交换、ManifestSource 与夹具（M3）
-└── cli/                双 CLI 联调工具：discover / serve / connect / pair / mapping（M1–M3）
+├── platform/           数据目录、私钥安全存储、路径编解码、根路径归一化、mtime 容差、
+│                       文件监听（inotify / ReadDirectoryChangesW）（M2–M4）
+├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存、
+│                       哈希缓存与基线（M2–M4）
+├── fs/                 全量扫描、BLAKE3 哈希缓存、规范清单摘要、折叠碰撞（M4）
+├── diff/               四类差异分类、动作矩阵、计划合并与稳定排序（M4）
+├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划（M3/M4）
+└── cli/                双 CLI 联调工具：discover / serve / connect / pair / mapping（M1–M4）
 ```
 
-尚未开始的 crate（`fs` / `diff` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+尚未开始的 crate（`ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -57,10 +61,20 @@ cargo test --workspace --offline
 cargo build --workspace --all-targets --offline
 ```
 
-平台专属代码（如 `platform` 的 DPAPI）在非 Windows 主机上默认被 `cfg` 剪掉，修改后额外跑一次交叉检查，避免只在一边编译通过：
+平台专属代码（如 `platform` 的 DPAPI 与 `ReadDirectoryChangesW`、Unix 的 `inotify`）在其它主机上默认被 `cfg` 剪掉，修改后额外跑交叉检查，避免只在一边编译通过：
 
 ```bash
 cargo check -p localsync-platform --target x86_64-pc-windows-msvc
+cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs
+```
+
+M4 的针对性回归：
+
+```bash
+cargo test -p localsync-diff --offline                       # 判定矩阵 + 计划
+cargo test -p localsync-fs --offline                         # 扫描 / 缓存 / 碰撞
+cargo test -p localsync-engine --test m4_model --offline     # 模型对照 + 幂等 / 收敛
+cargo test -p localsync-engine --test m4_scanning --offline  # 代数 / 监听 / 真实清单
 ```
 
 `--offline` 只是避免解析时回源，依赖已在缓存时更快；去掉同样可行（代理问题见第七节）。
@@ -74,7 +88,7 @@ cargo check -p localsync-platform --target x86_64-pc-windows-msvc
 | `serde` | 1.0.229 | `proto` | 消息与路径的结构化序列化；字段顺序即线上顺序 |
 | `bincode` | 2.0.1 | `proto` | 紧凑、稳定的 varint 编码；用 `bincode::serde` API，**关闭 `derive` 特性**（本地缓存无 `bincode_derive`） |
 | `thiserror` | 2.0.21 | 全部领域层 | 类型化错误，符合 `AGENTS.md` 第 6 节 |
-| `blake3` | 1.8.9 | `identity`、`pairing` | 设备 ID = BLAKE3(SPKI)、短码派生值 = BLAKE3(短码文本)；文件内容哈希仍归 `fs`（M4） |
+| `blake3` | 1.8.9 | `identity`、`pairing`、`fs` | 设备 ID = BLAKE3(SPKI)、短码派生值 = BLAKE3(短码文本)；M4 起 `fs` 用它算文件内容哈希与清单摘要（唯一生产实现） |
 | `rcgen` | 0.13.2 | `identity` | 生成 Ed25519 密钥对与自签证书；`from_key_der` 从持久私钥重建身份 |
 | `quinn` | 0.11.12 | `transport` | QUIC 传输；**必须关默认特性改用 `rustls-ring`**（见下） |
 | `rustls` | 0.23.47 | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
@@ -85,9 +99,10 @@ cargo check -p localsync-platform --target x86_64-pc-windows-msvc
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
 | `ring` | 0.17.14 | `pairing`、`engine` | HKDF-SHA256 短码派生；`engine` 用 `SystemRandom` 生成 `mapping_id`；与 `rustls` 的 ring 后端同版本，不新增编译树 |
-| `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI（`CryptProtectData` / `CryptUnprotectData`）；全仓库唯一 `unsafe` 边界 |
+| `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI；M4 起还提供 `ReadDirectoryChangesW` / `CancelIoEx` / `CreateEventW`（overlapped 监听）；全仓库唯一 `unsafe` 边界 |
+| `rustix` | 1.1.6（`fs` + `event`） | `platform`（`cfg(unix)`） | M4 的 inotify 监听；安全封装、无 `unsafe`，Linux / Android 同一实现 |
 
-尚未引入：`slint`（M7，`ui`）。`blake3` 已在 M1/M2 使用，M4 的 `fs` 复用同一版本；M3 的清单摘要是夹具值，不做哈希。
+尚未引入：`slint`（M7，`ui`）。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
 

@@ -17,7 +17,7 @@
 | M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 已完成（2026-12-04） |
 | M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 已完成（2026-12-04） |
 | M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 已完成（2026-12-04） |
-| M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 未开始 |
+| M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 已完成（2026-12-04） |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 未开始 |
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 未开始 |
 | M7 | 桌面 UI | Slint 三平台构建与界面 | L | 未开始 |
@@ -147,6 +147,36 @@
 **退出标准**：随机文件系统操作序列与参考模型逐项一致；重复同步零变更；监听漏报能被兜底全扫纠正。
 
 **纪律**：本阶段不接 UI，只用 CLI 与测试夹具；未通过不进入 M5。
+
+**进度（2026-12-04，已完成）**：
+
+- 交付落地：
+  - `crates/fs`：全量扫描（根下 `.localsync/` 排除、符号链接不跟随、路径经 `platform` 无损编码）、BLAKE3 哈希（1 MiB 分块、按 CPU 并行、文件在哈希期间变化则重试）、`hash_cache` 判定（`size` + `mtime_ns` 完全一致才命中）、规范清单摘要（`proto::encode_canonical_entry` + `fs::ManifestDigest`）、折叠碰撞检测与剔除；
+  - `crates/diff`：`classify` / `attribute` / `plan` 与 `plan_mapping`（合并两侧、跨侧折叠碰撞、稳定排序：创建目录 → 拉取 → 删除文件 → 删除目录 → 无副作用）；
+  - `crates/platform`：`path_style()`、根路径归一化键与嵌套重叠判定、mtime 容差（FAT 2 秒 / 其余 1 秒）、相对路径无损编解码、文件监听（Linux / Android `inotify`，Windows overlapped `ReadDirectoryChangesW`，不可用时降级全扫）；
+  - `crates/store`：`hash_cache` 批量 upsert / 修剪、`sync_state` 基线读写与待定标记、`set_local_manifest`（代数与摘要同一条语句）；
+  - `crates/engine`：`LocalManifestSource` 快照、`refresh_local`（扫描 → 缓存写回 → 代数推进 → 发布）、清单服务前强制刷新、接收侧按规范序列重算摘要、`baselines` / `plan`、监听启停与 `refresh_dirty`、本地根归一化去重与嵌套预检；
+  - `crates/proto`：清单规范编码与域分隔串（只增不改，`proto_version` 不变）；`PathKey::from_bytes` 供持久化键还原；
+  - `crates/cli`：`--scan` 让 `serve` / `connect` 使用真实目录扫描，`mapping scan <id> [--force]` 打印条目 / 代数 / 摘要 / 缓存统计，`mapping list` 增加本机摘要与待定计数。
+- 退出门槛证据：
+  - 随机操作序列与参考模型逐项一致：`engine/tests/m4_model.rs::random_operations_match_reference_model_and_converge`（8 个种子 × 24 步，含双方同时改、删除文件 / 目录；每一步同步前逐路径比对分类，独立参考实现见测试文件）；类型变化另有 `type_change_is_a_conflict_and_resolves_with_keep_remote`；
+  - 重复同步零变更：同一测试在每个种子末尾断言第二轮 `effects() == 0` 且无冲突；`loose_sync_does_not_delete_and_converges_to_union` 断言宽松模式 `trashes == 0`、仅本地项保留、第二轮零动作；
+  - 监听漏报能被兜底全扫纠正：`m4_scanning.rs::watcher_reports_dirty_paths_and_full_scan_is_the_floor`（先在不消费事件的情况下全扫并断言摘要变化，再验证事件到达与 `refresh_dirty`）；
+  - 判定用例矩阵 14 行：`diff/tests/matrix.rs`（严格 / 宽松两列 + 冲突三选项终局）；
+  - 折叠碰撞：`diff` 单测（同侧 / 跨侧 / 敏感与不敏感风格）、`fs` 集成测试（大小写敏感文件系统上 `A.txt` / `a.txt` 整键剔除）；
+  - 真实目录清单交换：`m4_scanning.rs::manifest_over_quic_comes_from_real_scan`（双端真实 QUIC，服务端扫描真实目录，接收侧重算摘要并与发送端一致；排除区不计入）；
+  - 扫描失败拒绝服务：`incomplete_scan_refuses_to_serve_manifest`（根目录消失 → `Fault{Internal}`，不发空清单）；
+  - 代数与缓存：`generation_advances_only_when_content_changes`（内容不变代数不动、哈希复用；内容变化代数 +1、重算 1 个文件）、`newly_created_file_advances_generation`；
+  - 根路径预检：`nested_and_duplicate_roots_are_rejected`（子目录、同目录、跨设备重叠均拒绝，兄弟目录允许）。
+- 门禁：`cargo fmt --check` / `clippy --workspace --all-targets -D warnings` / `test --workspace` / `build --workspace --all-targets` 全绿；`cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs` 通过。
+- 已知边界：
+  - **哈希缓存命中要求 `size` 与 `mtime_ns` 完全一致**（`doc/Database.md` 第 4 表）。mtime 容差（FAT 2 秒 / 其余 1 秒）保留给 M5/M6 的跨设备 mtime 比较与保留，不参与本地缓存命中——同大小且 mtime 接近的改写必须重算，否则会把变化漏判成一致；
+  - 目录遍历每次刷新仍是全量（v1），"增量"体现在重哈希只发生在变化文件；按子树的增量遍历留待性能需要时再做，兜底全扫因此与正常路径同源；
+  - 扫描不完整（不可读目录 / 文件、无法表示的路径）时**两种模式都拒绝发布清单与生成计划**，比 `doc/Design.md` 允许宽松模式继续更保守；已记录为待 M6 复核；
+  - 类型变化（文件 ↔ 目录）在 `diff` 里一律 `Conflict`，执行器先移除旧类型的行为属于 M6，M4 只用测试执行器模拟；
+  - 拉取落盘、`sync_state` 写入、回收站与回收站索引是 M5/M6；M4 已提供 `store` 接口与 `diff` 计划；
+  - 远端清单仍随会话丢弃（M3 边界未变）；M4 的 `Engine::plan` 接受调用方传入的远端条目，M6 负责从暂存表取出；
+  - 文件监听：Linux / Android 为 inotify（后台线程 50ms 轮询，非阻塞 fd），Windows 为 overlapped `ReadDirectoryChangesW`（`CancelIoEx` 停止）；队列溢出、watch 上限、目录不可读都靠全扫兜底；未实现 macOS。
 
 ### M5 传输引擎（M）
 
