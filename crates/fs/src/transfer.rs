@@ -438,7 +438,7 @@ fn validate_path(path: &PathBytes) -> Result<(), FsError> {
 }
 
 /// 逐段创建目录链；已存在的段必须是普通目录，绝不跟随符号链接。
-fn ensure_directories(root: &Path, relative: &Path) -> Result<(), FsError> {
+pub(crate) fn ensure_directories(root: &Path, relative: &Path) -> Result<(), FsError> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
         let Component::Normal(name) = component else {

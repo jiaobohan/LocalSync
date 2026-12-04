@@ -26,6 +26,7 @@ fn baseline(seed: u8, size: u64) -> Baseline {
         size,
         mtime_ns: 0,
         hash: Digest::from_bytes([seed; 32]),
+        pending: false,
     }
 }
 

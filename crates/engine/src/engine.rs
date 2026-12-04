@@ -10,7 +10,8 @@
 //! - 接收侧按规范序列重算清单摘要（`receiver`）；
 //! - 用 `diff` 生成计划（[`Engine::plan`]）与基线读取；
 //! - 文件监听的启停与脏路径收集（[`Engine::start_watching`] / [`Engine::take_dirty`]）；
-//! - 本地根的归一化去重与嵌套重叠预检。
+//! - 本地根的归一化去重与嵌套重叠预检；
+//! - M6 的严格方向租约（`strict_leases`）与 G2 入站仲裁。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,7 +25,7 @@ use localsync_diff::{Baseline, ConflictChoice, MappingPlan, plan_mapping};
 use localsync_fs::{ScanOptions, ScanReport, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
-    Capabilities, ChunkLimits, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
+    Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
     ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd, ManifestEntry, ManifestNotModified,
     ManifestOpen, MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, PathKey,
     PathStyle, SyncMode,
@@ -58,6 +59,27 @@ struct ScanConfig {
     force_rehash: bool,
 }
 
+/// 严格同步会话所处阶段（G2 方向互斥的仲裁依据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StrictPhase {
+    /// 已抢占方向，正在取对端清单。
+    Fetching,
+    /// 已拿到清单、正在生成计划 / 等待 G3 确认。
+    Planning,
+    /// 已开始写本机（拉取 / 回收站），此阶段拒绝任何反向请求。
+    Executing,
+    /// 正在做同步后一致性校验。
+    Verifying,
+}
+
+/// 一条映射上的严格方向租约。
+#[derive(Debug, Clone, Copy)]
+struct StrictLease {
+    local: DeviceId,
+    peer: DeviceId,
+    phase: StrictPhase,
+}
+
 /// 编排引擎。持有持久化句柄与清单来源；会话状态由方法参数显式传入。
 pub struct Engine {
     store: Store,
@@ -72,6 +94,8 @@ pub struct Engine {
     scanning: Option<ScanConfig>,
     /// 已启动的文件监听（映射 → watcher）。
     watchers: HashMap<MappingId, Watcher>,
+    /// 严格同步的方向租约（映射 → 租约）。宽松模式不仲裁。
+    strict_leases: HashMap<MappingId, StrictLease>,
 }
 
 impl fmt::Debug for Engine {
@@ -94,6 +118,7 @@ impl Engine {
             received_manifests: HashMap::new(),
             scanning: None,
             watchers: HashMap::new(),
+            strict_leases: HashMap::new(),
         }
     }
 
@@ -115,6 +140,53 @@ impl Engine {
                 force_rehash: false,
             }),
             watchers: HashMap::new(),
+            strict_leases: HashMap::new(),
+        }
+    }
+
+    /// 抢占某映射的严格方向。已有活动严格会话时返回 [`EngineError::StrictBusy`]。
+    pub(crate) fn begin_strict(&mut self, session: &Session, mapping_id: MappingId) -> Result<()> {
+        if self.strict_leases.contains_key(&mapping_id) {
+            return Err(EngineError::StrictBusy { mapping_id });
+        }
+        self.strict_leases.insert(
+            mapping_id,
+            StrictLease {
+                local: session.local_device_id(),
+                peer: session.peer_device_id(),
+                phase: StrictPhase::Fetching,
+            },
+        );
+        Ok(())
+    }
+
+    /// 推进严格会话阶段；非严格会话调用是空操作。
+    pub(crate) fn set_strict_phase(&mut self, mapping_id: MappingId, phase: StrictPhase) {
+        if let Some(lease) = self.strict_leases.get_mut(&mapping_id) {
+            lease.phase = phase;
+        }
+    }
+
+    /// 释放严格方向。
+    pub(crate) fn end_strict(&mut self, mapping_id: MappingId) {
+        self.strict_leases.remove(&mapping_id);
+    }
+
+    /// G2：本机是否应拒绝对端的反向请求。
+    ///
+    /// 仲裁规则与连接仲裁一致：双方同时发起时设备 ID 小者保留。
+    /// - 本机已进入执行 / 校验阶段：任何反向请求一律拒绝（先发起者优先）；
+    /// - 本机仍在取清单 / 计划：本机较小时拒绝对端（本机胜），较大时先服务对端
+    ///   （对端小者胜，本机稍后会收到对端的 `Busy` 并退让）。
+    pub(crate) fn strict_rejects_inbound(&self, mapping_id: MappingId, peer: DeviceId) -> bool {
+        match self.strict_leases.get(&mapping_id) {
+            None => false,
+            Some(lease) => match lease.phase {
+                StrictPhase::Executing | StrictPhase::Verifying => true,
+                StrictPhase::Fetching | StrictPhase::Planning => {
+                    lease.local < lease.peer && peer == lease.peer
+                }
+            },
         }
     }
 
@@ -380,6 +452,7 @@ impl Engine {
                     size: record.size,
                     mtime_ns: record.mtime_ns,
                     hash: record.hash,
+                    pending: record.status == localsync_store::BaselineStatus::Pending,
                 },
             );
         }
@@ -395,6 +468,20 @@ impl Engine {
         remote: &[localsync_proto::ManifestEntry],
         mode: SyncMode,
         choices: &HashMap<PathKey, ConflictChoice>,
+    ) -> Result<MappingPlan> {
+        self.plan_with_default(mapping_id, remote, mode, choices, None)
+    }
+
+    /// 生成计划，并允许一个全局默认冲突选择。
+    ///
+    /// CLI 的 `--conflict` 只能给一个全局选项；逐路径选择仍通过 `choices`。
+    pub(crate) fn plan_with_default(
+        &self,
+        mapping_id: MappingId,
+        remote: &[localsync_proto::ManifestEntry],
+        mode: SyncMode,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
     ) -> Result<MappingPlan> {
         let Some(config) = self.scanning else {
             return Err(EngineError::ScanningDisabled);
@@ -415,7 +502,7 @@ impl Engine {
             |key| baselines.get(key).copied(),
             config.style,
             mode,
-            |key| choices.get(key).copied(),
+            |key| choices.get(key).copied().or(default_choice),
         ))
     }
 
@@ -816,6 +903,14 @@ impl Engine {
                 session,
                 FaultCode::Unauthorized,
                 &format!("映射 {mapping_id} 不属于当前对端"),
+            )
+            .await;
+        }
+        if self.strict_rejects_inbound(mapping_id, session.peer_device_id()) {
+            return send_fault(
+                session,
+                FaultCode::Busy,
+                &format!("映射 {mapping_id} 的严格同步方向已被占用"),
             )
             .await;
         }

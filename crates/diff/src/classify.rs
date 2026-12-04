@@ -21,6 +21,11 @@ pub struct Baseline {
     pub mtime_ns: i64,
     /// 一致时的内容哈希。
     pub hash: Digest,
+    /// 是否为 `KeepLocal` 留下的待定基线。
+    ///
+    /// 待定条目在用户重新选择前一律按 `Different(Both)` 处理，避免把
+    /// "保留本地"误判成单方修改而在下一轮静默覆盖。
+    pub pending: bool,
 }
 
 /// 差异归属：双方均有且不同时，是谁改的。
@@ -92,7 +97,7 @@ pub fn attribute(
     let Some(baseline) = baseline else {
         return ChangeSide::Both;
     };
-    if local.kind != remote.kind {
+    if baseline.pending || local.kind != remote.kind {
         return ChangeSide::Both;
     }
 
@@ -127,6 +132,7 @@ mod tests {
             size,
             mtime_ns: 0,
             hash: Digest::from_bytes([seed; 32]),
+            pending: false,
         }
     }
 
@@ -175,6 +181,7 @@ mod tests {
             size: 3,
             mtime_ns: 0,
             hash: Digest::from_bytes([1; 32]),
+            pending: false,
         };
         assert_eq!(
             classify(Some(&local), Some(&remote), Some(&base)),
@@ -185,6 +192,7 @@ mod tests {
             size: 3,
             mtime_ns: 0,
             hash: Digest::from_bytes([2; 32]),
+            pending: false,
         };
         assert_eq!(
             classify(Some(&local), Some(&remote), Some(&base)),

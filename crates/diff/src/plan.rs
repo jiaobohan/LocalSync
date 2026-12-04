@@ -20,7 +20,7 @@ pub enum ConflictChoice {
 
 /// 一条差异要执行的动作。
 ///
-/// `Pull*` 只声明意图，落盘、回收站与校验归 M5 / M6 执行；`diff` 不碰文件系统。
+/// `Pull*` 只声明意图，落盘、回收站与校验由 `engine` 执行；`diff` 不碰文件系统。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     /// 一致，跳过。

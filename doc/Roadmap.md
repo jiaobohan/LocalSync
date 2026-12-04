@@ -19,7 +19,7 @@
 | M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 已完成（2026-12-04） |
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 已完成（2026-12-04） |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 已完成（2026-12-04） |
-| M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 未开始 |
+| M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 已完成（2026-12-04） |
 | M7 | 桌面 UI | Slint 三平台构建与界面 | L | 未开始 |
 | M8 | Android | 胶水层、前台服务、存储模型 | L | 未开始 |
 | M9 | 发布准备 | 许可、打包、文档 | S | 未开始 |
@@ -220,6 +220,36 @@
 
 **退出标准**：模式 × 差异矩阵全绿；严格模式校验差异为零；宽松模式仅本地项不计入差异；回收站可撤销。
 
+**进度（2026-12-04，已完成）**：
+
+- 交付落地：
+  - `crates/fs`：`trash` 模块（`.localsync/trash/<时间戳>[-序号>/<相对路径>` 移动、冲突归档、恢复、过期清理、符号链接 / 排除区拒绝）；
+  - `crates/store`：`trash_index` 读写（移动成功后写索引、删旧基线、`sync_log.deleted_items + 1` 同事务）、待定基线 upsert、待定键查询、过期行、严格同步成功判据；
+  - `crates/diff`：`Baseline.pending` 让待定项继续按冲突处理；删除目录按深度倒序排序；
+  - `crates/engine`：`sync_mapping` 会话执行（严格 / 宽松、覆盖前入回收站、`KeepBoth` 归档、类型变化、`KeepLocal` / 未决策冲突落待定）、G2 方向租约、G3 首次 / 100 条 / 10% 确认、G1 全扫前提、同步后重扫 + 重取源端清单校验、终局三态与 `sync_log` 计数；
+  - `crates/cli`：`pull --conflict` / `--yes`、严格模式展示待删清单并确认、`Busy` 自动退让为服务模式、`trash list` / `trash restore`。
+- 退出门槛证据（`crates/engine/tests/m6_modes.rs`，18 个用例）：
+  - 模式 × 差异：`strict_sync_trashes_local_only_and_verifies_zero`、`loose_sync_never_deletes_and_ignores_local_only_in_verify`、`overwrite_trashes_the_old_version_first`、`local_single_side_change_is_overwritten_and_trashed`、`strict_sync_trashes_nested_local_only_entries_files_first`；
+  - 严格模式校验差异为零：上述严格用例均断言 `terminal == Consistent && verify_diff == 0`；
+  - 宽松模式仅本地项不计入差异：`loose_sync_never_deletes_and_ignores_local_only_in_verify`（`retained_local == 1`、`verify_diff == 0`）；
+  - 回收站可撤销：`trash_can_be_restored_with_original_content`（原内容恢复、标记 `restored_at`）、`expired_trash_is_cleaned_on_next_sync`（30 天到期先删文件后删索引）；
+  - 冲突三选项：`conflict_keep_remote_trashes_local_and_converges`、`conflict_keep_both_archives_local_version`、`conflict_keep_local_is_pending_and_never_overwritten`、`unresolved_conflict_is_pending_and_not_overwritten`；
+  - G2 方向互斥：`simultaneous_strict_sync_keeps_only_the_smaller_device_direction`（两端同时发起，小设备 ID 保留方向，败方退让并继续服务，文件状态证明只有一方执行）；
+  - G3：`first_strict_sync_confirms_direction_even_without_deletions`、`g3_cancel_aborts_before_any_write`、`g3_thresholds_use_first_sync_and_deletion_counts`（101 条触发；首次即使 0 删除也确认）；
+  - 类型变化：`type_change_keep_remote_replaces_file_with_directory`、`type_change_keep_remote_trashes_directory_before_writing_file`、`type_change_keep_local_leaves_the_directory_pending`；
+  - 汇总：`cargo test --workspace --offline` 通过（269 passed / 0 failed / 1 ignored；M6 新增 18 个集成用例、`fs` 6 个回收站单测、`store` 4 个索引单测）。
+- 门禁：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets --offline -- -D warnings` / `cargo test --workspace --offline` / `cargo build --workspace --all-targets --offline` 全绿；`cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs` 通过（见 `doc/Dev.md` 第十三节）。
+- 已知边界：
+  - **G2 未新增协议消息**：严格会话在进程内持有映射租约；收到反向 `ManifestOpen` / `FileOpen` 时按阶段与设备 ID 仲裁，执行阶段一律回 `Busy`。两端同时 `pull` 时，败方由 CLI 自动转入 `serve` 继续服务赢家；赢家在自己的执行阶段不处理任意入站请求；
+  - **待定语义**：`KeepLocal` / 未决策冲突写 `sync_state.status = 1`，分类时 `Baseline.pending` 一律按 `Different(Both)`，直到重新选择并成功拉取 / 归档；目录没有哈希，用全零摘要占位（不参与判定）；待定项不计入 `verify_diff`；
+  - **校验终局**：`verify_diff > 0` 记为 `Failed / verify_diff=N`（`doc/StateMachine.md` 第六节“校验不过 → Failed”）；mtime 不参与差异计数；
+  - **类型变化**：文件 ↔ 目录按 `Conflict` 处理；`KeepRemote` / `KeepBoth` 先按用户选择移走旧类型再落新类型，宽松模式的目录→文件同样会整体入回收站 / conflicts（显式选择，不是静默删除）；
+  - **回收站路径**：数据库存平台编码的**相对路径**（Unix 原始字节 / Windows UTF-16LE），由 `platform` 解码；没有独立编码列，恢复时按平台原生路径还原；
+  - **清理范围**：过期清理由索引行驱动；没有索引行的 `.localsync/trash` 孤儿文件不自动清扫；
+  - `pull_mapping` 保留为 M5 兼容入口，**跳过 G3**；CLI 必须使用 `sync_mapping`；
+  - 文件传输仍串行；`sync_mapping` 在清单接收完成后一次性把条目交给 `diff`，按批从暂存表取仍是后续性能项；
+  - 同一数据目录仍不支持并发 CLI 进程；`sync_log.status = 0 → 3 / interrupted` 仍在每次打开数据库时执行。
+
 ### M7 桌面 UI（L）
 
 **目标**：不看日志完成一次完整同步。
@@ -290,7 +320,7 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 | Android 存储模型 | 已定（2026-12-03）：全文件权限 `MANAGE_EXTERNAL_STORAGE`，不上架 Google Play | 功能范围与分发渠道 |
 | UDP 实测是否可用 | 已定（2026-12-04）：Windows ↔ Debian 经 mDNS 发现后 QUIC 建连成功，UDP 可用，**不降级** TCP + TLS | 传输层是否降级 TCP + TLS |
 | Slint IME / SAF 验证结论 | T1 结束 | M7 / M8 的 UI 方案 |
-| 默认同步模式 | M6 结束 | 用户首启体验 |
+| 默认同步模式 | 已定（2026-12-04）：**宽松**（`mappings.default_mode = 0`） | 用户首启体验；严格模式需显式 `--mode strict` / 映射默认值 |
 | Slint 许可 | M7 前 | 发布合规 |
 
 ## 七、风险与缓冲
@@ -300,5 +330,6 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 - **映射删除的推断风险**：创建端数据库回滚会让对端在连续两次完整列表后删除镜像映射（基线可重建，不涉及文件删除）；若真实环境出现误删事故，再改为显式墓碑消息；
 - 关键路径上最可能失控的是 **M4（差异引擎）** 与 **M8（Android）**，各自预留独立缓冲；
 - **M4 未通过不进入 M5**：差异引擎的错误会污染传输与 UI 的判断；
+- **M6 的方向互斥没有引入协议消息**：租约是进程内状态，依赖 `ManifestOpen` / `FileOpen` 作为反向活动信号；若将来需要多会话并发或跨进程租约，再评估 `SyncClaim` 类消息；
 - **T1 失败不阻塞引擎期**，但必须早于 M7 决定 UI 方案；
 - 每个里程碑的退出标准即验收标准，不达标不进入下一里程碑，避免问题后移。

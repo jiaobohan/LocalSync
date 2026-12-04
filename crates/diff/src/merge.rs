@@ -185,9 +185,16 @@ pub fn plan_mapping(
         });
     }
 
-    mapping_plan
-        .items
-        .sort_by(|a, b| phase(a).cmp(&phase(b)).then_with(|| a.key.cmp(&b.key)));
+    mapping_plan.items.sort_by(|a, b| {
+        phase(a)
+            .cmp(&phase(b))
+            // 删除目录必须从深到浅，否则先移走父目录会让子目录条目直接消失。
+            .then_with(|| match phase(a) {
+                PHASE_TRASH_DIR => depth(&b.key).cmp(&depth(&a.key)),
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.key.cmp(&b.key))
+    });
     mapping_plan.collisions.sort_by(|a, b| a.key.cmp(&b.key));
     mapping_plan
 }
@@ -205,8 +212,12 @@ pub const PHASE_NONE: u8 = 4;
 
 /// 执行阶段：创建目录 → 拉取文件 → 删除文件 → 清理目录 → 无副作用。
 fn phase(item: &PlannedItem) -> u8 {
+    let remote_is_dir = item.remote.as_ref().is_some_and(ManifestEntry::is_dir);
     match item.action {
-        Action::Pull if item.remote.as_ref().is_some_and(ManifestEntry::is_dir) => PHASE_CREATE_DIR,
+        // 类型变化（本机文件 → 源端目录）必须在子项拉取前腾出位置。
+        Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal if remote_is_dir => {
+            PHASE_CREATE_DIR
+        }
         Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal => PHASE_PULL_FILE,
         Action::TrashLocal => {
             if item.local.as_ref().is_some_and(ManifestEntry::is_dir) {
@@ -221,6 +232,10 @@ fn phase(item: &PlannedItem) -> u8 {
         | Action::MarkPending
         | Action::SkipCollision => PHASE_NONE,
     }
+}
+
+fn depth(key: &PathKey) -> usize {
+    key.as_bytes().iter().filter(|byte| **byte == b'/').count() + 1
 }
 
 fn group_by_key(
@@ -340,6 +355,28 @@ mod tests {
         );
         let actions: Vec<_> = plan.effects().map(|item| item.action).collect();
         assert_eq!(actions, [Action::Pull, Action::TrashLocal]);
+    }
+
+    #[test]
+    fn type_change_to_directory_is_created_before_child_pulls() {
+        let plan = plan_mapping(
+            &[file("node", 8, 1)],
+            &[dir("node"), file("node/child.txt", 5, 2)],
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Strict,
+            |_| Some(ConflictChoice::KeepRemote),
+        );
+        let order: Vec<String> = plan
+            .effects()
+            .map(|item| {
+                item.remote
+                    .as_ref()
+                    .map(|entry| entry.path.display_lossy())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(order, ["node", "node/child.txt"]);
     }
 
     #[test]

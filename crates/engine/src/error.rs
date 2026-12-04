@@ -79,6 +79,12 @@ pub enum EngineError {
     #[error("本地目录与已有映射 {existing} 重叠")]
     MappingRootConflict { existing: MappingId },
 
+    #[error("映射 {mapping_id} 已有活动的严格同步方向")]
+    StrictBusy { mapping_id: MappingId },
+
+    #[error("用户取消了严格模式的删除")]
+    SyncCancelled,
+
     #[error("系统随机源不可用")]
     Random,
 }

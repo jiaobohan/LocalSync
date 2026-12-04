@@ -215,7 +215,8 @@ async fn pull_creates_files_directories_mtime_and_baselines() {
     assert_eq!(summary.pulled_files, 3);
     assert_eq!(summary.created_dirs, 1);
     assert_eq!(summary.pulled_bytes, 11 + 4096);
-    assert_eq!(summary.deferred_trashes, 0);
+    assert_eq!(summary.deleted_files, 0);
+    assert_eq!(summary.deleted_dirs, 0);
     assert!(seen > 0);
 
     assert_eq!(b_root.read("hello.txt"), b"hello world");

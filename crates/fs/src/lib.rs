@@ -1,4 +1,4 @@
-//! 文件系统层：全量扫描、内容哈希、清单摘要。
+//! 文件系统层：全量扫描、内容哈希、清单摘要、拉取落盘与回收站。
 //!
 //! 规格：`doc/Design.md`「变更检测」、`doc/StateMachine.md` 第一节、
 //! `doc/Protocol.md`「清单摘要」。边界：
@@ -15,8 +15,10 @@
 mod digest;
 mod scan;
 mod transfer;
+mod trash;
 
 pub use digest::{ManifestDigest, digest_entries};
+pub use scan::EXCLUDED_DIR;
 pub use scan::{
     CachedHash, FileStamp, FsError, HashCache, HashStats, ScanCollision, ScanIssue, ScanIssueKind,
     ScanOptions, ScanReport, file_stamp, scan,
@@ -24,4 +26,8 @@ pub use scan::{
 pub use transfer::{
     FileSink, MAX_FILE_BYTES, PullReceipt, PullTarget, STALE_TEMP_AGE, TEMP_DIR, TEMP_SUFFIX,
     cleanup_stale_temps, ensure_directory,
+};
+pub use trash::{
+    CONFLICT_DIR, MovedEntry, TRASH_DIR, archive_conflict, move_to_trash, remove_trash,
+    restore_from_trash, trash_exists,
 };

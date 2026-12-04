@@ -130,6 +130,34 @@ impl Store {
         Ok(())
     }
 
+    /// 写入 / 更新一条待定基线。
+    ///
+    /// 待定条目没有可靠的"双方一致版本"，因此哈希只用于占位；分类时
+    /// `Baseline.pending` 会让它保持冲突，直到用户重新选择并成功拉取。
+    pub fn put_pending(
+        &mut self,
+        mapping_id: MappingId,
+        path_key: &[u8],
+        size: u64,
+        mtime_ns: i64,
+        hash: Digest,
+        now_ms: i64,
+    ) -> Result<()> {
+        upsert_baseline(
+            &self.connection,
+            mapping_id,
+            path_key,
+            &BaselineRecord {
+                size,
+                mtime_ns,
+                hash,
+                synced_at: now_ms,
+                status: BaselineStatus::Pending,
+                pending_since: Some(now_ms),
+            },
+        )
+    }
+
     /// 标记为待定（冲突选择"保留本地"）：不写哈希，保持旧基线。
     pub fn mark_pending(
         &mut self,

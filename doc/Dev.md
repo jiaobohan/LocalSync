@@ -89,6 +89,14 @@ cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocap
                                                                    # 1 GiB 中断两次验收
 ```
 
+M6 的针对性回归：
+
+```bash
+cargo test -p localsync-engine --test m6_modes --offline   # 严格 / 宽松 / 回收站 / 冲突 / G2 / G3 / 校验
+cargo test -p localsync-fs --offline trash                 # 回收站移动 / 归档 / 恢复 / 清理原语
+cargo test -p localsync-store --offline trash              # 索引事务 / 待定基线 / 过期查询
+```
+
 `--offline` 只是避免解析时回源，依赖已在缓存时更快；去掉同样可行（代理问题见第七节）。
 
 ## 四、依赖与理由
@@ -467,14 +475,45 @@ cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocap
 
 ### 3. 已知限制
 
-- M5 只执行安全的 `Pull`（源端有、本机无）；覆盖、严格删除、冲突三选项需要回收站，归 M6，
-  CLI 会打印 `deferred_overwrites` / `deferred_trashes` / `pending`，不会静默覆盖；
-- 文件传输串行执行（单文件一条流）；任务队列与有限并发归 M6 会话调度；
+- M5 只执行安全的 `Pull`（源端有、本机无）；覆盖、严格删除、冲突三选项由 M6 接管（见第十三节）；
+- 文件传输串行执行（单文件一条流）；任务队列与有限并发仍未实现；
 - `pull_mapping` 在清单暂存校验完成后把条目一次性交出给 `diff`；百万条清单会占用相应内存，
-  按批从暂存表取归 M6；
+  按批从暂存表取仍是后续性能项；
 - 临时文件固定放在 `.localsync/tmp`，与目标跨卷时原子替换会失败（目标保持旧内容、临时文件保留）；
   跨卷场景不在 v1 范围；
 - 目录条目不保留 mtime（只创建目录 / 拉取文件）；文件 mtime 按源端值设置；
 - 真实强杀是手工 CLI 验收；自动化测试用断开连接模拟同一磁盘状态（目标未创建、临时文件保留）；
-- 启动补记（`sync_log.status = 0 → 3 / interrupted`）由 CLI 每次打开数据库时执行；同一数据目录不支持并发 CLI 进程，
-  M6 多会话调度时需要把恢复动作收敛到进程启动一次。
+- 启动补记（`sync_log.status = 0 → 3 / interrupted`）由 CLI 每次打开数据库时执行；同一数据目录不支持并发 CLI 进程。
+  M6 仍未把恢复动作收敛到进程启动一次，见第十三节。
+
+## 十三、M6 门禁记录
+
+2026-12-04：
+
+```bash
+cargo fmt --all -- --check                                   通过
+cargo clippy --workspace --all-targets --offline -D warnings  通过
+cargo test --workspace --offline                              通过（269 passed / 0 failed / 1 ignored；M6 新增 18 个 m6_modes 用例）
+cargo build --workspace --all-targets --offline               通过
+cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs   通过
+```
+
+M6 交付分布：
+
+- `fs/src/trash.rs`：回收站 / 冲突归档 / 恢复 / 过期清理；
+- `store/src/trash.rs`：`trash_index` 事务、待定基线、严格同步成功查询；
+- `diff`：`Baseline.pending`、删除目录深度倒序；
+- `engine/src/transfer.rs`：`sync_mapping`、`DeletePreview`、`SyncTerminal`、G1–G4、`verify_mapping`；
+- `cli`：`pull --conflict/--yes`、待删清单确认、`Busy` 退让、`trash list/restore`。
+
+M6 退出门槛证据：`doc/Roadmap.md` M6 进度节（18 个集成用例 + 回收站 / 存储单测）。
+
+已知限制：
+
+- G2 没有新增协议消息，租约只在本进程内；两端同时 `pull` 时败方由 CLI 转入服务模式；
+- `verify_diff` 只按路径 / 大小 / 哈希计数，mtime 不参与；差异 > 0 记为 `Failed`；
+- 类型冲突的目录→文件覆盖在宽松模式下也会把整个旧目录移入回收站 / conflicts（用户显式选择）；
+- `trash_index.trash_path` 存平台编码的相对路径，没有独立编码列；
+- 过期清理只处理有索引行的回收站内容，孤儿文件不自动清扫；
+- `pull_mapping` 跳过 G3，CLI 必须用 `sync_mapping`；
+- 文件传输仍串行，清单仍一次性交给 `diff`。

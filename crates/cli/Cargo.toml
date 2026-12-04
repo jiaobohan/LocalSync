@@ -11,8 +11,10 @@ name = "localsync"
 path = "src/main.rs"
 
 [dependencies]
+localsync-diff = { path = "../diff" }
 localsync-discovery = { path = "../discovery" }
 localsync-engine = { path = "../engine" }
+localsync-fs = { path = "../fs" }
 localsync-identity = { path = "../identity" }
 localsync-pairing = { path = "../pairing" }
 localsync-platform = { path = "../platform" }

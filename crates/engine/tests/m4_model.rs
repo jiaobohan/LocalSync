@@ -224,6 +224,7 @@ impl Harness {
                         size: bytes.len() as u64,
                         mtime_ns: 0,
                         hash: Digest::from_bytes(*blake3::hash(bytes).as_bytes()),
+                        pending: false,
                     },
                 ))
             })

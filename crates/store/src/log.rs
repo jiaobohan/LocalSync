@@ -161,6 +161,37 @@ impl Store {
         Ok(())
     }
 
+    /// 累加冲突 / 待定计数。只允许写进行中的会话。
+    pub fn add_sync_totals(
+        &mut self,
+        log_id: SyncLogId,
+        conflicted: u64,
+        pending: u64,
+    ) -> Result<()> {
+        let conflicted =
+            i64::try_from(conflicted).map_err(|_| StoreError::InvalidMappingField {
+                field: "sync_log.conflicted_items",
+                detail: "超出 SQLite INTEGER 范围".to_owned(),
+            })?;
+        let pending = i64::try_from(pending).map_err(|_| StoreError::InvalidMappingField {
+            field: "sync_log.pending_items",
+            detail: "超出 SQLite INTEGER 范围".to_owned(),
+        })?;
+        let changed = self.connection.execute(
+            "UPDATE sync_log
+                SET conflicted_items = conflicted_items + ?2,
+                    pending_items = pending_items + ?3
+              WHERE log_id = ?1 AND status = 0",
+            params![log_id.get(), conflicted, pending],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::UnknownSyncLog {
+                log_id: log_id.get(),
+            });
+        }
+        Ok(())
+    }
+
     /// 启动恢复：把所有进行中的会话补记为 `Failed / interrupted`。
     pub fn interrupt_in_progress(&mut self, now_ms: i64) -> Result<usize> {
         Ok(self.connection.execute(

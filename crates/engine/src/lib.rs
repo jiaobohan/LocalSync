@@ -1,6 +1,6 @@
 //! 编排层：映射对账、清单交换、扫描编排与差异计划。
 //!
-//! 范围（`doc/Roadmap.md` M3 / M4）：
+//! 范围（`doc/Roadmap.md` M3–M6）：
 //! - 映射创建 / 接受 / 删除与双端镜像（`store` 负责事务）、本地根重叠预检；
 //! - `MappingsGet` / `MappingsListing` 对账；
 //! - `ManifestOpen` / `ManifestNotModified` / `ManifestBegin` / `ManifestChunk` /
@@ -10,7 +10,10 @@
 //! - 扫描编排（[`Engine::refresh_local`]）、代数推进、哈希缓存写回、监听与脏路径；
 //! - 基线读取与 `diff::plan_mapping` 计划（[`Engine::plan`]）。
 //!
-//! 不实现：文件传输、回收站执行、严格 / 宽松会话终局（M5 / M6）。
+//! - 文件传输与断点续传（M5，`transfer`）；
+//! - 严格 / 宽松会话执行、回收站、冲突三选项、G1–G4 与同步后一致性校验（M6，`transfer`）。
+//!
+//! 不实现：UI 与平台胶水（M7 / M8）。
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -30,4 +33,4 @@ pub use manifest::{
     SnapshotStream,
 };
 pub use receiver::ManifestSummary;
-pub use transfer::{PullOutcome, PullProgress, PullSummary};
+pub use transfer::{DeletePreview, PullOutcome, PullProgress, PullSummary, SyncTerminal};

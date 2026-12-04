@@ -6,9 +6,10 @@
 //! - `serve`：广告 + 接收连接 + 信任校验 + 映射对账 / 清单服务；
 //! - `connect --to <ip:port | 16 位十六进制前缀>`：发现 / 直连 + 映射对账，
 //!   可 `--fetch` 拉取清单，断线后按指数退避自动重连；
-//! - `pull`：连接已配对设备，拉取一条映射（M5：安全的新增 / 续传）；
+//! - `pull`：连接已配对设备，执行一次严格 / 宽松同步；
 //! - `pair`：短码配对（`--to` 主动拨号，`--wait` 等待入站）；
-//! - `mapping`：本地映射管理（M3）。
+//! - `mapping`：本地映射管理（M3）；
+//! - `trash`：回收站列表与撤销（M6）。
 //!
 //! 这是边界层：只做参数解析、打印与用户确认，协议与传输逻辑在 `transport`，
 //! 短码派生在 `pairing`，信任库在 `store`，身份与数据目录在 `platform`。
@@ -17,6 +18,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod mapping;
+mod trash;
 
 use std::{
     net::SocketAddr,
@@ -26,10 +28,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use localsync_diff::ConflictChoice;
 use localsync_discovery::{
     DEVICE_ID_PREFIX_BYTES, DiscoveredPeer, Discovery, DiscoveryEvent, parse_device_id_prefix,
 };
-use localsync_engine::{Engine, ManifestSource};
+use localsync_engine::{DeletePreview, Engine, EngineError, ManifestSource, SyncTerminal};
 use localsync_identity::Identity;
 use localsync_pairing::{
     AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, derive_short_code,
@@ -49,6 +52,7 @@ LocalSync 联调 CLI
   localsync connect  --to <ip:port | 设备ID前16位> [--once] [--fetch 映射ID] [--scan]
                      [--fixture-entries N] [--fixture-generation G] [--timeout 秒] [--name 名称] [--data-dir 目录]
   localsync pull     --to <ip:port | 设备ID前16位> --mapping <映射ID> [--mode loose|strict]
+                     [--conflict keep-remote|keep-both|keep-local] [--yes]
                      [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync pair     [--to <ip:port | 设备ID前16位>] [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync mapping list [--data-dir 目录]
@@ -57,15 +61,20 @@ LocalSync 联调 CLI
   localsync mapping accept <映射ID> --root <目录> [--data-dir 目录]
   localsync mapping revoke <映射ID> [--data-dir 目录]
   localsync mapping delete <映射ID> [--data-dir 目录]
+  localsync trash list [--mapping <映射ID>] [--all] [--data-dir 目录]
+  localsync trash restore <回收站ID> [--data-dir 目录]
 
 说明：
   discover  广告本机并打印发现的设备（默认 10 秒）
   serve     广告并接受入站连接，只服务已配对设备；--timeout 到期退出
   connect   连到已配对设备并握手；默认断线后指数退避重连，--once 成功即退出
-  pull      拉取一条映射：全扫本机、强制取完整清单、执行安全的新增 / 续传；
-            覆盖与严格删除需要回收站，留给 M6（会打印未执行计数）
+  pull      执行一次同步：严格模式删除前展示待删清单并二次确认，覆盖 / 删除
+            一律先入回收站；--yes 跳过确认（自动化用）
   pair      短码配对：--to 主动拨号；不带 --to 时等待入站（默认 10 分钟）
   mapping   本地映射管理；scan 扫描本机目录、更新哈希缓存与代数
+  trash     回收站：list 查看、restore 撤销（目标已存在时拒绝覆盖）
+  --conflict 冲突默认选择；逐路径选择留给后续 UI
+  --yes     跳过严格模式删除确认（仍会先入回收站）
   --scan    用真实目录扫描提供清单（M4）；缺省时清单来自夹具或为空
   --force   mapping scan 时忽略哈希缓存强制重哈希
   --fixture-entries 为每条映射生成 N 条合成清单条目（未加 --scan 时生效）
@@ -173,6 +182,7 @@ async fn dispatch() -> Result<(), CliError> {
         "pull" => run_pull(&mut args).await,
         "pair" => run_pair(&mut args).await,
         "mapping" => mapping::run(&mut args).await,
+        "trash" => trash::run(&mut args).await,
         other => Err(CliError::Message(format!(
             "未知子命令 `{other}`\n\n{USAGE}"
         ))),
@@ -422,6 +432,8 @@ async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
         .opt_value_from_str("--mapping")?
         .ok_or_else(|| CliError::Message("pull 缺少 --mapping <映射ID>".to_owned()))?;
     let mode_override: Option<String> = args.opt_value_from_str("--mode")?;
+    let conflict = parse_conflict_choice(args.opt_value_from_str("--conflict")?)?;
+    let assume_yes = args.contains("--yes");
     let profile = profile(args)?;
     let name = peer_name(args)?;
     let timeout = duration_arg(args, "--timeout")?;
@@ -518,49 +530,124 @@ async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
             }
         };
 
+        let peer_name = info.peer_name.to_string();
+        let mut confirm = |preview: &DeletePreview| {
+            if assume_yes {
+                return true;
+            }
+            println!(
+                "严格模式：以对端 {peer_name} 为源，将把本机 {} / {} 个条目移入回收站{}",
+                preview.deletions.len(),
+                preview.total_entries,
+                if preview.first_strict_sync {
+                    "（首次严格同步）"
+                } else {
+                    ""
+                }
+            );
+            for path in preview.deletions.iter().take(20) {
+                println!("  - {}", path.display_lossy());
+            }
+            if preview.deletions.len() > 20 {
+                println!("  …… 共 {} 项", preview.deletions.len());
+            }
+            print!("确认执行？[y/N] ");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            read_confirmation_blocking()
+        };
+
         let result = engine
-            .pull_mapping(
+            .sync_mapping(
                 &session,
                 mapping_id,
                 mode,
                 &std::collections::HashMap::new(),
+                conflict,
                 Some(log_id),
+                &mut confirm,
                 &mut progress,
             )
             .await;
 
         match result {
             Ok(summary) => {
-                let status = if summary.pending > 0
-                    || summary.deferred_overwrites > 0
-                    || summary.deferred_trashes > 0
-                {
-                    SyncStatus::Pending
-                } else {
-                    SyncStatus::Consistent
+                let status = match summary.terminal {
+                    SyncTerminal::Consistent => SyncStatus::Consistent,
+                    SyncTerminal::Pending => SyncStatus::Pending,
+                    SyncTerminal::Inconsistent => SyncStatus::Failed,
                 };
-                engine
-                    .store_mut()
-                    .finish_sync(log_id, status, None, None, now_ms())?;
+                let reason = match summary.terminal {
+                    SyncTerminal::Inconsistent => {
+                        Some(format!("一致性校验仍有 {} 项差异", summary.verify_diff))
+                    }
+                    _ => None,
+                };
+                engine.store_mut().finish_sync(
+                    log_id,
+                    status,
+                    Some(summary.verify_diff),
+                    reason.as_deref(),
+                    now_ms(),
+                )?;
                 println!(
-                    "拉取完成：文件 {}（其中续传 {}）/ 传输 {} 字节 / 新建目录 {}",
+                    "同步完成：拉取文件 {}（续传 {}）/ {} 字节 / 新建目录 {}",
                     summary.pulled_files,
                     summary.resumed_files,
                     summary.pulled_bytes,
                     summary.created_dirs
                 );
                 println!(
-                    "未执行（M6）：覆盖 {} / 严格删除 {} / 待定 {} / 折叠碰撞 {} / 宽松保留 {}",
-                    summary.deferred_overwrites,
-                    summary.deferred_trashes,
+                    "删除：文件 {} / 目录 {} / {} 字节 / 冲突归档 {} / 冲突处理 {}",
+                    summary.deleted_files,
+                    summary.deleted_dirs,
+                    summary.deleted_bytes,
+                    summary.archived_conflicts,
+                    summary.conflicts_resolved
+                );
+                println!(
+                    "其他：待定 {} / 折叠碰撞 {} / 宽松保留 {} / 校验差异 {}",
                     summary.pending,
                     summary.collisions,
-                    summary.retained_local
+                    summary.retained_local,
+                    summary.verify_diff
                 );
-                if summary.deferred_overwrites > 0 || summary.deferred_trashes > 0 {
-                    println!("提示：本轮只执行安全新增；覆盖与删除需要回收站，将在 M6 接入");
+                match summary.terminal {
+                    SyncTerminal::Consistent => println!("结论：一致"),
+                    SyncTerminal::Pending => {
+                        println!(
+                            "结论：未完全一致（{} 项待定，可用 --conflict 重新选择）",
+                            summary.pending
+                        )
+                    }
+                    SyncTerminal::Inconsistent => println!(
+                        "结论：失败（同步后校验仍有 {} 项差异）",
+                        summary.verify_diff
+                    ),
                 }
                 finish_session(&session).await;
+                if summary.terminal == SyncTerminal::Inconsistent {
+                    Err(CliError::Message(
+                        "同步后一致性校验未通过；本机已写入的内容请按上面的差异清单复查".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) if is_busy(&error) => {
+                let _ = engine.store_mut().finish_sync(
+                    log_id,
+                    SyncStatus::Failed,
+                    None,
+                    Some("严格同步方向被占用（Busy）"),
+                    now_ms(),
+                );
+                println!("对端正在执行严格同步：本端退让，转入服务模式等待对端完成……");
+                match engine.serve(&session).await {
+                    Ok(()) => {}
+                    Err(error) if is_connection_closed(&error) => {}
+                    Err(error) => eprintln!("服务对端时出错：{error}"),
+                }
+                session.close();
                 Ok(())
             }
             Err(error) => {
@@ -1006,6 +1093,34 @@ async fn finish_session(session: &Session) {
         let _ = tokio::time::timeout(Duration::from_secs(2), session.recv_message()).await;
     }
     session.close();
+}
+
+/// 严格模式删除确认（在引擎回调里同步读取，回调本身不是 async）。
+fn read_confirmation_blocking() -> bool {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && is_affirmative(&line)
+}
+
+fn parse_conflict_choice(text: Option<String>) -> Result<Option<ConflictChoice>, CliError> {
+    match text.as_deref() {
+        None => Ok(None),
+        Some("keep-remote") => Ok(Some(ConflictChoice::KeepRemote)),
+        Some("keep-both") => Ok(Some(ConflictChoice::KeepBoth)),
+        Some("keep-local") => Ok(Some(ConflictChoice::KeepLocal)),
+        Some(other) => Err(CliError::Message(format!(
+            "--conflict 只接受 keep-remote / keep-both / keep-local，收到 `{other}`"
+        ))),
+    }
+}
+
+fn is_busy(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::PeerFault {
+            code: FaultCode::Busy,
+            ..
+        } | EngineError::StrictBusy { .. }
+    )
 }
 
 async fn read_confirmation() -> Result<bool, CliError> {

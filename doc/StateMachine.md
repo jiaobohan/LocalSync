@@ -73,7 +73,7 @@ match (local, remote):
 
 - 严格与宽松的差异 **只在"本机有、源端无"**：严格删除，宽松保留。其余动作完全相同。
 - `PullOverwrite` 覆盖前把本机旧版移入回收站（与冲突 `KeepRemote` 一致）。这是 `doc/Design.md`「保留对方（覆盖本机，旧版入回收站）」的统一化，避免"静默覆盖"出现不可撤销的数据丢失。
-- 目录动作先于文件动作排序：创建目录 → 拉取文件 → 删除本地项（严格）→ 清理空目录。条目排序以 `path_key` 为稳定序，保证两端与多次运行为同一顺序（可复现）。
+- 目录动作先于文件动作排序：创建目录 → 拉取文件 → 删除文件 → 删除目录（**按深度倒序**，避免先移走父目录导致子目录条目消失）。条目排序以 `path_key` 为稳定序，保证两端与多次运行为同一顺序（可复现）。
 - 单次同步的模式覆盖 **不写回** `mappings.default_mode`。
 
 ## 四、冲突三选项
@@ -103,7 +103,15 @@ match (local, remote):
 
 G2 仲裁规则与连接仲裁一致：双方同时发起时，设备 ID 较小的一方保留，另一方退让（`Busy`）。宽松模式无删除，两个方向可同时进行，结果收敛为并集，不仲裁。
 
-G3 的阈值只在严格模式生效；宽松模式没有待删清单，不需要确认。
+**M6 落地**：严格会话在 `engine` 内持有映射租约，阶段为 `Fetching → Planning → Executing → Verifying`。收到反向 `ManifestOpen` 时：
+
+- `Executing` / `Verifying`：一律回 `Fault { Busy }`（先发起者优先，不在删除 / 拉取期间交出方向）；
+- `Fetching` / `Planning`：本机设备 ID 较小则回 `Busy`（本机保留），较大则先服务对端（对端较小时对端保留）；
+- `FileOpen` 在 `Executing` / `Verifying` 回 `FileAbort { Busy }`。
+
+不新增协议消息；租约只存在于进程内。两端同时 `pull` 时，败方收到 `Busy` 后由 CLI 转为服务模式，继续响应赢家的清单 / 文件请求。
+
+G3 的阈值只在严格模式生效；宽松模式没有待删清单，不需要确认。首次严格同步即使待删条目为 0 也要确认方向；之后仅在待删条目 > 100 或 > 本机条目总数 10% 时再次确认。取消 → `Failed(Cancelled)`，不执行任何写操作。
 
 ## 六、会话状态机（`engine`）
 
@@ -140,6 +148,8 @@ Idle
 | `Consistent` | 严格：差异为零；宽松：源端有的本机都有且一致（仅本地项不计） | 1 |
 | `InconsistentPending(n)` | 存在 `n` 个 `KeepLocal` 待定项 | 2 |
 | `Failed(reason)` | 扫描失败、方向被占、用户取消、执行中断、校验不过 | 3 |
+
+**M6 校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
 
 失败与中断：
 

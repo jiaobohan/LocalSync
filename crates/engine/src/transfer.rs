@@ -9,8 +9,9 @@
 //! - 本模块只编排 `FileOpen/Accept/Done/Abort`、续传协商、剩余空间检查，
 //!   并把成功结果写入 `sync_state`（与 `sync_log` 计数同事务）。
 //!
-//! M5 只执行安全的 `Pull`（源端有、本机无）。覆盖 / 删除 / 冲突终局需要回收站，
-//! 归 M6；`pull_mapping` 会把它们计入 `deferred_*`，不会静默覆盖本机文件。
+//! M6 起本模块还执行严格 / 宽松的完整会话：覆盖前入回收站、严格删除、
+//! 冲突三选项、类型变化、G2 方向互斥、G3 删除确认与同步后一致性校验。
+//! `pull_mapping` 是 M5 兼容入口（跳过 G3）；CLI 使用 [`Engine::sync_mapping`]。
 
 use std::{
     collections::HashMap,
@@ -19,19 +20,23 @@ use std::{
     path::Path,
 };
 
+use localsync_diff::{Action, ChangeSide, ConflictChoice, DiffClass, PlannedItem};
 use localsync_fs::{
-    FileSink, FsError, MAX_FILE_BYTES, PullTarget, cleanup_stale_temps, ensure_directory,
-    file_stamp,
+    FileSink, FsError, MAX_FILE_BYTES, PullTarget, archive_conflict, cleanup_stale_temps,
+    ensure_directory, file_stamp, move_to_trash, remove_trash, restore_from_trash,
 };
 use localsync_platform as platform;
 use localsync_proto::{
     Capabilities, Digest, Fault, FaultCode, FileAbort, FileAccept, FileDone, FileOpen,
     MAX_FILE_CHUNK_BYTES, ManifestEntry, MappingId, Msg, PathBytes, PathKey, SyncMode,
 };
-use localsync_store::{BaselineRecord, BaselineStatus, SyncLogId};
+use localsync_store::{BaselineRecord, BaselineStatus, NewTrashEntry, SyncLogId};
 use localsync_transport::Session;
 
-use crate::{Engine, EngineError, Result, engine::truncate_detail};
+use crate::{
+    Engine, EngineError, Result,
+    engine::{StrictPhase, truncate_detail},
+};
 
 /// 单次拉取进度。每收到一块回调一次；路径是协议原始字节。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +66,33 @@ pub struct PullOutcome {
     pub digest: Digest,
 }
 
-/// 一次 `pull_mapping` 的汇总。
+/// 严格模式删除确认所需的信息（G3）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletePreview {
+    /// 映射。
+    pub mapping_id: MappingId,
+    /// 本次将被移入回收站的路径（按执行顺序）。
+    pub deletions: Vec<PathBytes>,
+    /// 本机条目总数，用于 10% 阈值展示。
+    pub total_entries: usize,
+    /// 是否是该映射的首次严格同步。
+    pub first_strict_sync: bool,
+}
+
+/// 会话终局（`doc/StateMachine.md` 第六节）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SyncTerminal {
+    /// 严格：差异为零；宽松：源端有的本机都有且一致。
+    #[default]
+    Consistent,
+    /// 存在 `KeepLocal` / 未决策冲突留下的待定项。
+    Pending,
+    /// 同步后一致性校验仍有差异。
+    Inconsistent,
+}
+
+/// 一次同步的汇总。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullSummary {
     /// 拉取的文件数。
     pub pulled_files: u64,
@@ -74,14 +104,24 @@ pub struct PullSummary {
     pub created_dirs: u64,
     /// 宽松模式保留的本机独有条目数。
     pub retained_local: u64,
-    /// 需要覆盖但 M5 尚未执行（等 M6 回收站）的条目数。
-    pub deferred_overwrites: u64,
-    /// 严格模式待删除条目数（M6）。
-    pub deferred_trashes: u64,
+    /// 移入回收站的文件数。
+    pub deleted_files: u64,
+    /// 移入回收站的目录数。
+    pub deleted_dirs: u64,
+    /// 移入回收站的总字节数。
+    pub deleted_bytes: u64,
+    /// 归档到 `.localsync/conflicts/` 的条目数（`KeepBoth`）。
+    pub archived_conflicts: u64,
+    /// 已处理的冲突数（`KeepRemote` / `KeepBoth` / `KeepLocal`）。
+    pub conflicts_resolved: u64,
     /// 未决策冲突 / 待定条目数。
     pub pending: u64,
     /// 折叠碰撞条目数。
     pub collisions: u64,
+    /// 同步后一致性校验的差异数（不含待定项）。
+    pub verify_diff: u64,
+    /// 会话终局。
+    pub terminal: SyncTerminal,
 }
 
 enum PullAttempt {
@@ -354,73 +394,229 @@ impl Engine {
         }))
     }
 
-    /// 拉取整条映射：全扫本机 → 强制拉取完整清单 → `diff` 计划 → 执行安全的 `Pull`。
+    /// 执行一次同步会话：全扫本机 → 强制拉取完整清单 → `diff` 计划 → 执行 → 校验。
     ///
-    /// 当前只执行"源端有、本机无"的条目；覆盖、严格删除与冲突终局需要回收站，
-    /// 由 M6 接管并计入 `deferred_*`。本方法返回的计数只代表本轮真正执行的动作。
+    /// `confirm` 是 G3 的用户确认回调；严格模式首次同步或待删条目超过阈值时调用，
+    /// 返回 `false` 即取消（不做任何写操作）。`choices` 只对冲突生效；未提供选择的
+    /// 冲突会落为待定，绝不默认覆盖。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_mapping(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
+        log_id: Option<SyncLogId>,
+        confirm: &mut dyn FnMut(&DeletePreview) -> bool,
+        progress: &mut dyn FnMut(PullProgress),
+    ) -> Result<PullSummary> {
+        if mode == SyncMode::Strict {
+            self.begin_strict(session, mapping_id)?;
+        }
+        let result = self
+            .sync_mapping_inner(
+                session,
+                mapping_id,
+                mode,
+                choices,
+                default_choice,
+                log_id,
+                confirm,
+                progress,
+            )
+            .await;
+        if mode == SyncMode::Strict {
+            self.end_strict(mapping_id);
+        }
+        result
+    }
+
+    /// M5 兼容入口：不做 G3 交互，严格模式会直接执行删除。
+    ///
+    /// CLI 必须使用 [`Engine::sync_mapping`] 并接入确认回调；这个方法只供已自行
+    /// 取得用户确认的调用方与测试使用。
     pub async fn pull_mapping(
         &mut self,
         session: &Session,
         mapping_id: MappingId,
         mode: SyncMode,
-        choices: &HashMap<PathKey, localsync_diff::ConflictChoice>,
+        choices: &HashMap<PathKey, ConflictChoice>,
         log_id: Option<SyncLogId>,
+        progress: &mut dyn FnMut(PullProgress),
+    ) -> Result<PullSummary> {
+        let mut confirm = |_preview: &DeletePreview| true;
+        self.sync_mapping(
+            session,
+            mapping_id,
+            mode,
+            choices,
+            None,
+            log_id,
+            &mut confirm,
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_mapping_inner(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
+        log_id: Option<SyncLogId>,
+        confirm: &mut dyn FnMut(&DeletePreview) -> bool,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
         let mapping = self.authorize_mapping(session, mapping_id)?;
         let root = platform::root_from_bytes(&mapping.local_root)?;
         let _ = cleanup_stale_temps(&root);
+        self.cleanup_expired_trash(mapping_id, &root)?;
 
-        self.refresh_local(mapping_id)?;
+        // G1：扫描不完整时 refresh_local 直接失败，绝不基于残缺视图删除。
+        let snapshot = self.refresh_local(mapping_id)?;
         let (_, entries) = self
             .fetch_manifest_with_entries(session, mapping_id)
             .await?;
-        let plan = self.plan(mapping_id, &entries, mode, choices)?;
-        let mut baselines = self.baselines(mapping_id)?;
+        self.set_strict_phase(mapping_id, StrictPhase::Planning);
+        let plan = self.plan_with_default(mapping_id, &entries, mode, choices, default_choice)?;
 
+        if mode == SyncMode::Strict {
+            // G3：首次严格同步即使没有待删条目也要确认方向；之后只在待删条目
+            // 超过 100 或本机条目总数的 10% 时再次确认。
+            let first_strict_sync = !self.store().has_successful_strict_sync(mapping_id)?;
+            let deletions: Vec<PathBytes> = plan
+                .items
+                .iter()
+                .filter(|item| item.action == Action::TrashLocal)
+                .filter_map(|item| item.local.as_ref().map(|local| local.path.clone()))
+                .collect();
+            let need_confirm = first_strict_sync
+                || deletions.len() > 100
+                || deletions.len().saturating_mul(10) > snapshot.entries.len();
+            if need_confirm {
+                let preview = DeletePreview {
+                    mapping_id,
+                    deletions,
+                    total_entries: snapshot.entries.len(),
+                    first_strict_sync,
+                };
+                if !confirm(&preview) {
+                    return Err(EngineError::SyncCancelled);
+                }
+            }
+        }
+
+        self.set_strict_phase(mapping_id, StrictPhase::Executing);
+        let mut baselines = self.baselines(mapping_id)?;
         let mut summary = PullSummary::default();
-        for item in plan.items {
+        // 被保留 / 未决策 / 碰撞的目录，其子树不得单独执行：否则严格模式会在
+        // 父目录待定的同时还把里面的文件删掉。子树在 `Verify` 里按前缀排除。
+        let blocked: Vec<Vec<u8>> = plan
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.action,
+                    Action::Conflict | Action::MarkPending | Action::SkipCollision
+                )
+            })
+            .map(|item| item.key.as_bytes().to_vec())
+            .collect();
+        for index in 0..plan.items.len() {
+            let item = plan.items[index].clone();
+            if is_blocked_descendant(item.key.as_bytes(), &blocked) {
+                continue;
+            }
             match item.action {
-                localsync_diff::Action::Pull => {
-                    let Some(remote) = item.remote.as_ref() else {
-                        return Err(EngineError::TransferState {
-                            detail: "Pull 条目缺少源端数据".to_owned(),
-                        });
-                    };
-                    if remote.is_dir() {
-                        ensure_directory(&root, &remote.path)?;
-                        summary.created_dirs += 1;
-                    } else {
-                        let outcome = self
-                            .pull_file(session, mapping_id, remote, log_id, progress)
-                            .await?;
-                        summary.pulled_files += 1;
-                        summary.pulled_bytes =
-                            summary.pulled_bytes.saturating_add(outcome.transferred);
-                        if outcome.resumed_from > 0 {
-                            summary.resumed_files += 1;
+                Action::Pull => {
+                    let remote =
+                        item.remote
+                            .as_ref()
+                            .ok_or_else(|| EngineError::TransferState {
+                                detail: "Pull 条目缺少源端数据".to_owned(),
+                            })?;
+                    self.pull_remote(
+                        session,
+                        mapping_id,
+                        &root,
+                        remote,
+                        log_id,
+                        progress,
+                        &mut summary,
+                    )
+                    .await?;
+                }
+                Action::PullOverwrite | Action::PullAfterArchivingLocal => {
+                    let remote =
+                        item.remote
+                            .as_ref()
+                            .ok_or_else(|| EngineError::TransferState {
+                                detail: "覆盖条目缺少源端数据".to_owned(),
+                            })?;
+                    if let Some(local) = item.local.as_ref() {
+                        if item.action == Action::PullAfterArchivingLocal {
+                            self.archive_local(&root, local, &mut summary)?;
+                        } else {
+                            self.trash_local(mapping_id, &root, local, log_id, &mut summary)?;
                         }
                     }
+                    self.pull_remote(
+                        session,
+                        mapping_id,
+                        &root,
+                        remote,
+                        log_id,
+                        progress,
+                        &mut summary,
+                    )
+                    .await?;
+                    if matches!(item.class, DiffClass::Different(ChangeSide::Both)) {
+                        summary.conflicts_resolved += 1;
+                    }
                 }
-                localsync_diff::Action::PullOverwrite
-                | localsync_diff::Action::PullAfterArchivingLocal => {
-                    summary.deferred_overwrites += 1;
+                Action::TrashLocal => {
+                    let local = item
+                        .local
+                        .as_ref()
+                        .ok_or_else(|| EngineError::TransferState {
+                            detail: "删除条目缺少本机数据".to_owned(),
+                        })?;
+                    self.trash_local(mapping_id, &root, local, log_id, &mut summary)?;
                 }
-                localsync_diff::Action::TrashLocal => summary.deferred_trashes += 1,
-                localsync_diff::Action::KeepLocal => summary.retained_local += 1,
-                localsync_diff::Action::Conflict | localsync_diff::Action::MarkPending => {
+                Action::KeepLocal => {
+                    // 宽松模式保留本机独有项。若它曾因冲突处于待定，源端已经
+                    // 不存在该路径，待定状态自然消解；删除旧基线，避免源端将来
+                    // 重新出现时按"单方修改"静默覆盖本机。
+                    if baselines
+                        .get(&item.key)
+                        .is_some_and(|baseline| baseline.pending)
+                    {
+                        self.store_mut()
+                            .delete_baseline(mapping_id, item.key.as_bytes())?;
+                    }
+                    summary.retained_local += 1;
+                }
+                Action::Conflict | Action::MarkPending => {
+                    self.mark_pending_item(mapping_id, &item)?;
                     summary.pending += 1;
+                    if item.action == Action::MarkPending {
+                        summary.conflicts_resolved += 1;
+                    }
                 }
-                localsync_diff::Action::SkipCollision => summary.collisions += 1,
-                localsync_diff::Action::Skip => {
-                    // 内容已一致但基线缺失 / 过期时补写基线：崩溃恢复后下一轮
-                    // 仍能正确判断"单方修改 / 双方修改"，且不会重复拉取。
-                    if item.class == localsync_diff::DiffClass::Same
+                Action::SkipCollision => summary.collisions += 1,
+                Action::Skip => {
+                    // 内容已一致但基线缺失 / 过期 / 处于待定时补写：崩溃恢复后下一轮
+                    // 仍能正确判断"单方修改 / 双方修改"，待定条目也会在这里自动清除。
+                    if item.class == DiffClass::Same
                         && let Some(local) = item.local.as_ref()
                         && let Some(hash) = local.hash
                         && baselines
                             .get(&item.key)
-                            .is_none_or(|baseline| baseline.hash != hash)
+                            .is_none_or(|baseline| baseline.hash != hash || baseline.pending)
                     {
                         let record = BaselineRecord {
                             size: local.size,
@@ -438,13 +634,192 @@ impl Engine {
                                 size: local.size,
                                 mtime_ns: local.mtime_ns,
                                 hash,
+                                pending: false,
                             },
                         );
                     }
                 }
             }
         }
+
+        self.set_strict_phase(mapping_id, StrictPhase::Verifying);
+        summary.verify_diff = self.verify_mapping(session, mapping_id, mode).await?;
+        summary.terminal = if summary.verify_diff > 0 {
+            SyncTerminal::Inconsistent
+        } else if summary.pending > 0 {
+            SyncTerminal::Pending
+        } else {
+            SyncTerminal::Consistent
+        };
+
+        if let Some(log_id) = log_id {
+            self.store_mut().add_sync_totals(
+                log_id,
+                summary.conflicts_resolved,
+                summary.pending,
+            )?;
+        }
         Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pull_remote(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        root: &Path,
+        remote: &ManifestEntry,
+        log_id: Option<SyncLogId>,
+        progress: &mut dyn FnMut(PullProgress),
+        summary: &mut PullSummary,
+    ) -> Result<()> {
+        if remote.is_dir() {
+            ensure_directory(root, &remote.path)?;
+            summary.created_dirs += 1;
+            return Ok(());
+        }
+        let outcome = self
+            .pull_file(session, mapping_id, remote, log_id, progress)
+            .await?;
+        summary.pulled_files += 1;
+        summary.pulled_bytes = summary.pulled_bytes.saturating_add(outcome.transferred);
+        if outcome.resumed_from > 0 {
+            summary.resumed_files += 1;
+        }
+        Ok(())
+    }
+
+    /// 把本机条目移入回收站并写索引；条目已不在磁盘上时视为已完成。
+    fn trash_local(
+        &mut self,
+        mapping_id: MappingId,
+        root: &Path,
+        local: &ManifestEntry,
+        log_id: Option<SyncLogId>,
+        summary: &mut PullSummary,
+    ) -> Result<()> {
+        let relative = platform::decode_relative_path(&local.path)?;
+        if !entry_exists(&root.join(&relative))? {
+            return Ok(());
+        }
+
+        let moved = move_to_trash(root, &local.path, now_ms())?;
+        let original_path = platform::encode_path(&moved.original_relative)?;
+        let trash_path = platform::encode_path(&moved.trash_relative)?;
+        let style = self.path_style()?;
+        let path_key = local.path.key(style);
+        let entry = NewTrashEntry {
+            mapping_id,
+            original_path: &original_path,
+            path_key: path_key.as_bytes(),
+            kind: moved.kind,
+            size: moved.size,
+            hash: local.hash,
+            trash_path: &trash_path,
+            deleted_at: now_ms(),
+        };
+        if let Err(error) = self.store_mut().record_trash(&entry, log_id) {
+            // 索引写失败时尽力把文件移回，避免留下无法撤销的孤儿。
+            let _ = restore_from_trash(root, &moved.original_relative, &moved.trash_relative);
+            return Err(error.into());
+        }
+
+        match moved.kind {
+            localsync_proto::EntryKind::File => summary.deleted_files += 1,
+            localsync_proto::EntryKind::Dir => summary.deleted_dirs += 1,
+        }
+        summary.deleted_bytes = summary.deleted_bytes.saturating_add(moved.size);
+        Ok(())
+    }
+
+    /// 把本机版本归档到 `.localsync/conflicts/`（`KeepBoth`）。
+    fn archive_local(
+        &mut self,
+        root: &Path,
+        local: &ManifestEntry,
+        summary: &mut PullSummary,
+    ) -> Result<()> {
+        let relative = platform::decode_relative_path(&local.path)?;
+        if !entry_exists(&root.join(&relative))? {
+            return Ok(());
+        }
+        archive_conflict(root, &local.path, now_ms())?;
+        summary.archived_conflicts += 1;
+        Ok(())
+    }
+
+    /// 把冲突 / 未决策条目落为待定基线。
+    ///
+    /// 目录没有哈希，用全零摘要占位；`Baseline.pending` 会让分类继续按冲突处理，
+    /// 因此占位值不会参与任何一致性判定。
+    fn mark_pending_item(&mut self, mapping_id: MappingId, item: &PlannedItem) -> Result<()> {
+        let Some(local) = item.local.as_ref() else {
+            return Ok(());
+        };
+        let hash = local.hash.unwrap_or_else(|| Digest::from_bytes([0_u8; 32]));
+        self.store_mut().put_pending(
+            mapping_id,
+            item.key.as_bytes(),
+            local.size,
+            local.mtime_ns,
+            hash,
+            now_ms(),
+        )?;
+        Ok(())
+    }
+
+    /// 同步后一致性校验：重扫本机、重新取源端清单，逐项比对。
+    ///
+    /// 待定条目（`sync_state.status = 1`）是显式例外，不计入差异；严格模式要求
+    /// 差异为零，宽松模式只忽略"仅本机"。
+    async fn verify_mapping(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+    ) -> Result<u64> {
+        self.refresh_local(mapping_id)?;
+        let (_, entries) = self
+            .fetch_manifest_with_entries(session, mapping_id)
+            .await?;
+        let plan = self.plan(mapping_id, &entries, mode, &HashMap::new())?;
+        let pending: std::collections::HashSet<Vec<u8>> =
+            self.store().pending_keys(mapping_id)?.into_iter().collect();
+
+        let mut diff = 0_u64;
+        for item in &plan.items {
+            if pending.contains(item.key.as_bytes())
+                || pending
+                    .iter()
+                    .any(|ancestor| is_descendant(item.key.as_bytes(), ancestor))
+            {
+                continue;
+            }
+            let counted = match mode {
+                SyncMode::Strict => !matches!(item.class, DiffClass::Same),
+                SyncMode::Loose => matches!(
+                    item.class,
+                    DiffClass::RemoteOnly | DiffClass::Different(_) | DiffClass::PathCollision
+                ),
+            };
+            if counted {
+                diff = diff.saturating_add(1);
+            }
+        }
+        Ok(diff)
+    }
+
+    /// 清理过期回收站：先删文件，再删索引行；单条失败不影响本轮同步。
+    fn cleanup_expired_trash(&mut self, mapping_id: MappingId, root: &Path) -> Result<()> {
+        for entry in self.store().expired_trash(mapping_id, now_ms())? {
+            let Ok(trash_relative) = platform::decode_path(&entry.trash_path) else {
+                continue;
+            };
+            if remove_trash(root, &trash_relative).is_ok() {
+                let _ = self.store_mut().delete_trash_row(entry.trash_id);
+            }
+        }
+        Ok(())
     }
 
     /// 服务一个 `FileOpen`：校验授权 / 快照 / 路径 / 文件戳，发送数据流并等待 `FileDone`。
@@ -465,6 +840,14 @@ impl Engine {
                 session,
                 FaultCode::Unauthorized,
                 &format!("映射 {mapping_id} 不属于当前对端"),
+            )
+            .await;
+        }
+        if self.strict_rejects_inbound(mapping_id, session.peer_device_id()) {
+            return send_file_abort(
+                session,
+                FaultCode::Busy,
+                &format!("映射 {mapping_id} 的严格同步方向已被占用"),
             )
             .await;
         }
@@ -731,6 +1114,28 @@ async fn send_fault(session: &Session, code: FaultCode, detail: &str) -> Result<
         }))
         .await?;
     Ok(())
+}
+
+/// `key` 是否是 `ancestor` 的严格子路径（按 `/` 分段）。
+fn is_descendant(key: &[u8], ancestor: &[u8]) -> bool {
+    key.len() > ancestor.len()
+        && key.starts_with(ancestor)
+        && key.get(ancestor.len()) == Some(&b'/')
+}
+
+fn is_blocked_descendant(key: &[u8], blocked: &[Vec<u8>]) -> bool {
+    blocked.iter().any(|ancestor| is_descendant(key, ancestor))
+}
+
+fn entry_exists(path: &Path) -> Result<bool, FsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(FsError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
 }
 
 fn now_ms() -> i64 {
