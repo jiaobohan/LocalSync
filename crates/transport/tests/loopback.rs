@@ -7,7 +7,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use localsync_identity::Identity;
-use localsync_proto::{Capabilities, DeviceId, PeerName};
+use localsync_proto::{Bye, ByeReason, Capabilities, DeviceId, Digest, Msg, PairConfirm, PeerName};
 use localsync_transport::{PeerEndpoint, Side, TransportError, keep_connection};
 
 fn capabilities() -> Capabilities {
@@ -195,4 +195,72 @@ async fn handshake_fails_on_capability_echo_mismatch() {
             localsync_proto::ProtoError::MissingCapability { .. }
         ))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_stream_survives_handshake_and_exporter_matches() {
+    let a = Arc::new(peer("a"));
+    let b = Arc::new(peer("b"));
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+
+    let (dialed, accepted) = tokio::join!(a.dial(loopback(&b), Some(b_id)), b.accept());
+    let (a_session, b_session) = (dialed.unwrap(), accepted.unwrap());
+
+    // 握手前不能使用控制流。
+    assert!(matches!(
+        a_session
+            .send_message(&Msg::Bye(Bye {
+                reason: ByeReason::SessionEnd
+            }))
+            .await,
+        Err(TransportError::ControlChannelUnavailable)
+    ));
+
+    let (info_a, info_b) = tokio::join!(
+        a_session.establish(Some(b_id)),
+        b_session.establish(Some(a_id))
+    );
+    let (info_a, info_b) = (info_a.unwrap(), info_b.unwrap());
+    assert_eq!(info_a.peer_public_key, b_session.local_public_key());
+    assert_eq!(info_b.peer_public_key, a_session.local_public_key());
+    assert_eq!(a_session.peer_public_key(), b_session.local_public_key());
+
+    // 重复握手必须被拒绝，而不是在已有控制流上再开一条。
+    assert!(matches!(
+        a_session.establish(Some(b_id)).await,
+        Err(TransportError::AlreadyEstablished)
+    ));
+
+    // TLS exporter：两端同 label / context / 长度必须得到相同字节。
+    let mut exporter_a = [0_u8; 32];
+    let mut exporter_b = [0_u8; 32];
+    a_session
+        .export_keying_material(b"localsync pairing v1", b"", &mut exporter_a)
+        .unwrap();
+    b_session
+        .export_keying_material(b"localsync pairing v1", b"", &mut exporter_b)
+        .unwrap();
+    assert_eq!(exporter_a, exporter_b);
+    assert_ne!(exporter_a, [0_u8; 32]);
+
+    // 两端先各写后各读：握手后控制流保持打开，不会因 finish 而读到 EOF。
+    let from_a = Msg::PairConfirm(PairConfirm {
+        code_hash: Digest::from_bytes([0x11; 32]),
+    });
+    let from_b = Msg::PairConfirm(PairConfirm {
+        code_hash: Digest::from_bytes([0x22; 32]),
+    });
+    let (sent_a, sent_b) = tokio::join!(
+        a_session.send_message(&from_a),
+        b_session.send_message(&from_b)
+    );
+    sent_a.unwrap();
+    sent_b.unwrap();
+
+    let (recv_a, recv_b) = tokio::join!(a_session.recv_message(), b_session.recv_message());
+    assert_eq!(recv_a.unwrap(), from_b);
+    assert_eq!(recv_b.unwrap(), from_a);
+
+    a_session.close();
+    b_session.close();
 }

@@ -78,22 +78,52 @@ const COLUMNS: &str = "device_id, public_key, display_name, trust_state, paired_
 impl Store {
     /// 插入或更新设备。已存在的设备只刷新公钥与展示名，**不覆盖**信任状态与配对时间。
     pub fn upsert_device(&mut self, device: &NewDevice) -> Result<()> {
-        validate(&device.public_key, &device.display_name)?;
+        upsert(&self.connection, device)
+    }
 
-        self.connection.execute(
-            "INSERT INTO devices (device_id, public_key, display_name, trust_state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(device_id) DO UPDATE SET
-                 public_key = excluded.public_key,
-                 display_name = excluded.display_name",
-            rusqlite::params![
-                device.device_id.as_bytes().to_vec(),
-                device.public_key,
-                device.display_name,
-                device.trust_state.as_int(),
-                device.now_ms,
-            ],
+    /// 记录一次连接：设备不存在则以 `Pending` 入库，刷新名称 / 公钥 / 最近连接，
+    /// 返回**现有**信任状态（不会被本次连接改写）。
+    ///
+    /// 客户端与服务端都在握手成功后调用：待配对设备因此能出现在信任库里，
+    /// 后续 `pair` 只需把状态改成 `Trusted`。
+    pub fn note_connection(
+        &mut self,
+        device: &NewDevice,
+        addr: &str,
+        now_ms: i64,
+    ) -> Result<TrustState> {
+        let tx = self.connection.transaction()?;
+        upsert(&tx, device)?;
+        tx.execute(
+            "UPDATE devices SET last_seen_at = ?2, last_addr = ?3 WHERE device_id = ?1",
+            rusqlite::params![device.device_id.as_bytes().to_vec(), now_ms, addr],
         )?;
+        let trust_state: i64 = tx.query_row(
+            "SELECT trust_state FROM devices WHERE device_id = ?1",
+            [device.device_id.as_bytes().to_vec()],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        TrustState::from_int(trust_state)
+    }
+
+    /// 配对成功：入库并以同一事务转为 `Trusted`（写 `paired_at`）。
+    pub fn pair_device(&mut self, device: &NewDevice, now_ms: i64) -> Result<()> {
+        let tx = self.connection.transaction()?;
+        upsert(&tx, device)?;
+        let changed = tx.execute(
+            "UPDATE devices
+                SET trust_state = 1,
+                    paired_at = COALESCE(paired_at, ?2)
+              WHERE device_id = ?1",
+            rusqlite::params![device.device_id.as_bytes().to_vec(), now_ms],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::UnknownDevice {
+                device_id: device.device_id.to_hex(),
+            });
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -162,6 +192,26 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn upsert(connection: &rusqlite::Connection, device: &NewDevice) -> Result<()> {
+    validate(&device.public_key, &device.display_name)?;
+
+    connection.execute(
+        "INSERT INTO devices (device_id, public_key, display_name, trust_state, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(device_id) DO UPDATE SET
+             public_key = excluded.public_key,
+             display_name = excluded.display_name",
+        rusqlite::params![
+            device.device_id.as_bytes().to_vec(),
+            device.public_key,
+            device.display_name,
+            device.trust_state.as_int(),
+            device.now_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 fn validate(public_key: &[u8], display_name: &str) -> Result<()> {
@@ -347,5 +397,46 @@ mod tests {
         store.remove_device(device(7)).unwrap();
         assert!(store.device(device(7)).unwrap().is_none());
         assert!(store.devices().unwrap().is_empty());
+    }
+
+    #[test]
+    fn note_connection_registers_pending_device_and_keeps_trust() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        let state = store
+            .note_connection(&new_device(8, "未配对"), "10.0.0.8:9000", 100)
+            .unwrap();
+        assert_eq!(state, TrustState::Pending);
+        let record = store.device(device(8)).unwrap().unwrap();
+        assert_eq!(record.last_addr.as_deref(), Some("10.0.0.8:9000"));
+        assert_eq!(record.last_seen_at, Some(100));
+
+        store.pair_device(&new_device(8, "未配对"), 200).unwrap();
+
+        let state = store
+            .note_connection(&new_device(8, "改名"), "10.0.0.9:9000", 300)
+            .unwrap();
+        assert_eq!(state, TrustState::Trusted, "再次连接不得改变信任状态");
+        let record = store.device(device(8)).unwrap().unwrap();
+        assert_eq!(record.display_name, "改名");
+        assert_eq!(record.paired_at, Some(200));
+        assert_eq!(record.last_addr.as_deref(), Some("10.0.0.9:9000"));
+    }
+
+    #[test]
+    fn pair_device_sets_trust_and_pairing_time_once() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        store.pair_device(&new_device(9, "新设备"), 1_000).unwrap();
+        let record = store.device(device(9)).unwrap().unwrap();
+        assert_eq!(record.trust_state, TrustState::Trusted);
+        assert_eq!(record.paired_at, Some(1_000));
+
+        // 已配对设备再次配对：保留最早的配对时间。
+        store.pair_device(&new_device(9, "新设备"), 2_000).unwrap();
+        assert_eq!(
+            store.device(device(9)).unwrap().unwrap().paired_at,
+            Some(1_000)
+        );
     }
 }

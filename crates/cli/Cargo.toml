@@ -13,7 +13,10 @@ path = "src/main.rs"
 [dependencies]
 localsync-discovery = { path = "../discovery" }
 localsync-identity = { path = "../identity" }
+localsync-pairing = { path = "../pairing" }
+localsync-platform = { path = "../platform" }
 localsync-proto = { path = "../proto" }
+localsync-store = { path = "../store" }
 localsync-transport = { path = "../transport" }
 pico-args = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }

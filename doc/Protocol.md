@@ -71,6 +71,31 @@ A: 读 HelloAck     B: 读 HelloAck
 - 对端声明 `FILE_ID` 但本端未声明时，本端接收的清单中 `file_id` 必须为 `None`，否则 `Fault { code: PathRejected }`；
 - 能力位不参与分帧与解码，缺能力只影响是否使用对应消息。
 
+### 配对（M2）
+
+短码由 TLS 会话密钥导出，用于人眼核对；中间人终结两条独立 TLS 连接，两端 exporter 不同，短码必然不同。
+
+| 项 | 规定 |
+| --- | --- |
+| exporter | `export_keying_material(label = "localsync pairing v1", context = 空, 32 字节)` |
+| 派生 | `HKDF-SHA256(salt = "localsync pairing hkdf v1", ikm = exporter, info = "localsync short-code v1" ‖ u16(公钥A长) ‖ 公钥A ‖ u16(公钥B长) ‖ 公钥B)`；公钥按字节序排序，双端一致 |
+| 短码 | 取派生结果前 8 字节按大端解释后 `mod 10^6`，展示为 6 位十进制（含前导零） |
+| 上线值 | `PairConfirm.code_hash = BLAKE3("localsync/short-code/v1" ‖ 6 位短码文本)`；短码本身不上线 |
+| 限速 | 每设备独立：连续 5 次失败进入冷却；冷却 30 秒起按 2 倍递增，封顶 15 分钟；成功即清零；计数在内存中 |
+
+流程（两端对称，禁止等待对方先确认）：
+
+1. 握手成功后两端各自派生短码并展示（不写入日志、不落库）；
+2. 用户在**两端**分别确认后，各自发送 `PairConfirm`；
+3. 各自读对端 `PairConfirm`，与本端 `code_hash` 比对：
+   - 相同 → 本机信任库写入 `Trusted`（同时记 `paired_at`），回 `Bye` 正常结束；
+   - 不同 → 回 `Fault { code: Unauthorized }` 后 `Bye`，并计入失败次数；
+4. 任一端取消 → `Fault { code: Aborted }` 后 `Bye`，不修改信任库。
+
+信任闸门：未配对（`Pending` / `Revoked`）设备除配对流程外只能收到 `Fault { code: Unauthorized }` 后 `Bye`，不得访问映射与清单。
+
+短码、exporter 与私钥 **不落库、不入日志**；信任库只保存设备 ID、公钥、展示名与配对时间。
+
 ## 三、消息表
 
 变体编号 = 在 `Msg` 枚举中的声明顺序，从 0 开始，只追加。
@@ -93,6 +118,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 13 | `FileDone` | 事件 | `received_bytes: u64` | M5 |
 | 14 | `FileAbort` | 事件 | `code: FaultCode`、`detail: String` | M5 |
 | 15 | `ChangesHint` | 事件 | `mapping_id`、`generation: u64`、`paths: Vec<PathBytes>`（≤1024 条） | M4 |
+| 16 | `PairConfirm` | 事件 | `code_hash: Digest`（短码的 BLAKE3，不是短码本身） | M2 |
 
 `MappingInfo`：
 
@@ -227,6 +253,7 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 | --- | --- |
 | M0 | 全部消息表、路径编码、版本与能力位、分块上限、错误码 |
 | M1 | 握手与 `Fault`/`Bye` 落地（`transport` 引用本文件） |
+| M2 | `PairConfirm` 与配对派生规则（`pairing` + `transport` 引用本文件） |
 | M3 | 映射列表与清单流式交换 |
 | M4 | `ChangesHint` |
 | M5 | 数据面帧、`FileOpen/Accept/Done/Abort` |

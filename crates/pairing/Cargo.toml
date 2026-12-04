@@ -1,0 +1,16 @@
+[package]
+name = "localsync-pairing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "LocalSync 配对：TLS exporter 短码派生与失败限速"
+publish = false
+
+[dependencies]
+localsync-proto = { path = "../proto" }
+blake3 = { workspace = true }
+ring = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

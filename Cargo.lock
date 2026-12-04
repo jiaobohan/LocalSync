@@ -289,7 +289,10 @@ version = "0.1.0"
 dependencies = [
  "localsync-discovery",
  "localsync-identity",
+ "localsync-pairing",
+ "localsync-platform",
  "localsync-proto",
+ "localsync-store",
  "localsync-transport",
  "pico-args",
  "thiserror",
@@ -313,6 +316,25 @@ dependencies = [
  "localsync-proto",
  "rcgen",
  "thiserror",
+]
+
+[[package]]
+name = "localsync-pairing"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "localsync-proto",
+ "ring",
+ "thiserror",
+]
+
+[[package]]
+name = "localsync-platform"
+version = "0.1.0"
+dependencies = [
+ "localsync-identity",
+ "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

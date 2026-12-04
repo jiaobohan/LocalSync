@@ -15,7 +15,7 @@
 |---|---|---|---|---|
 | M0 | 规格定稿 | 协议消息表、状态机、DB schema | S | 已完成（2026-12-03） |
 | M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 已完成（2026-12-04） |
-| M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 进行中（信任库完成） |
+| M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 已完成（2026-12-04） |
 | M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 未开始 |
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 未开始 |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 未开始 |
@@ -73,7 +73,7 @@
 
 - early data 在服务端确认对端身份之前抵达，可被重放，只能承载幂等请求，且需要应用层去重窗口；
 - 会话恢复（PSK）时服务端不再重新验证客户端证书，身份由票据背书，票据存储必须与信任库同等保护（M2 之后才有条件）；
-- 局域网 RTT < 1 ms，收益是亚毫秒级；而当前每次拨号都新建 TLS 配置、每次运行都是临时身份，连会话恢复本身都尚未启用；
+- 局域网 RTT < 1 ms，收益是亚毫秒级；而当时每次拨号都新建 TLS 配置、每次运行都是临时身份（M2 已改为持久身份），连会话恢复本身都尚未启用；
 - 因此顺序是：先在 M2 之后做会话恢复（PSK，1-RTT，省掉证书交换），确实出现高延迟弱网需求时再评估 early data，且只对只读消息启用。
 
 ### M2 配对与信任（S）
@@ -84,10 +84,25 @@
 
 **退出标准**：首次配对成功；重启后免配对；模拟中间人时双端短码不一致；错误短码触发限速。
 
-**进度（2026-12-04，进行中）**：
+**进度（2026-12-04，已完成）**：
 
-- 已完成：`crates/store` —— `doc/Database.md` 七张表 DDL 落地、PRAGMA 与迁移（`user_version` 幂等、拒绝高版本库）、信任库读写（`upsert_device` / `device` / `devices` / `set_trust` / `mark_seen` / `remove_device`），14 单测；
-- 待完成：配对短码（`HKDF(TLS exporter ‖ 双方公钥)`）、私钥安全存储（Windows DPAPI 优先）、未配对设备的限速与冷却、CLI `pair` 子命令。
+- 交付落地：
+  - `crates/proto`：只追加 tag 16 `PairConfirm { code_hash: Digest }`，`proto_version = 1` 不变；
+  - `crates/pairing`：`derive_short_code`（HKDF-SHA256：exporter + 排序后的双方 SPKI，取 8 字节 `mod 10^6` → 6 位短码）、`ShortCode::to_digest`（BLAKE3 域分隔）、`AttemptGate`（连续 5 次失败进冷却，30 秒起指数增长、封顶 15 分钟，成功清零）；
+  - `crates/identity`：`Identity::from_key_der` 从 PKCS#8 重建身份；`Debug` 隐藏私钥（`<redacted>`），修掉 M1 的密钥泄漏隐患；
+  - `crates/platform`：数据目录（`LOCALSYNC_DATA_DIR` → `%LOCALAPPDATA%\LocalSync` / `XDG_DATA_HOME` / `~/.local/share/localsync`）、`IdentityStore`（Windows DPAPI 当前用户；Unix `0700` 目录 + `0600` 文件）、损坏密钥拒绝静默重建；
+  - `crates/transport`：握手后控制流保持打开（`send_message` / `recv_message`）、`export_keying_material`、`SessionInfo.peer_public_key`、重复握手拒绝；
+  - `crates/store`：`note_connection`（未配对设备先入库，刷新最近连接，不改写信任）、`pair_device`（同一事务写 `Trusted` + `paired_at`）；
+  - `crates/cli`：`pair --to`（拨号）与 `pair`（等待入站）两种模式、短码展示 + 双端 y/N 确认、互发 `PairConfirm` 与 `Bye` 收尾；`serve` / `connect` 对未配对设备回 `Fault{Unauthorized}` + `Bye`；`--data-dir` 隔离测试实例。
+- 退出标准证据（2026-12-04，本机双进程 + 127.0.0.1 真实 QUIC）：
+  - 首次配对成功：`pair --wait`（ls-a）与 `pair --to 127.0.0.1:47001`（ls-b）双端显示同一短码 `127275`，两端都打印“配对成功”；一端取消时对端收到 `Fault{Aborted}`、不写信任库；
+  - 重启后免配对：同一 `--data-dir` 重启设备 ID 不变（`4d6f0556…`），`connect` 直连 `serve` 打印“已连接：waiter”；
+  - 信任闸门：未配对设备（ls-c）连接同一 `serve` 收到“设备尚未配对”，`serve` 侧打印“拒绝未配对设备 fbe53ae0…”；
+  - 中间人短码不一致：单测 `different_exporter_yields_different_code`（两条独立 TLS 连接 → 不同 exporter → 不同短码）；
+  - 错误短码限速：`AttemptGate` 单测覆盖阈值、冷却递增 / 封顶、冷却内不叠加、成功清零、按设备隔离；CLI 在 `PairConfirm` 不匹配时记失败并回 `Fault{Unauthorized}`；
+  - 私钥落盘：Windows 上 `identity.key` 为 310 字节 DPAPI 密文（非 PKCS#8 明文），解保护后才能重建身份；
+  - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace` / `build --all-targets` 全绿；`cargo check -p localsync-platform --target x86_64-pc-windows-msvc` 通过。
+- **已知限制**：Debian 私钥目前是 `0700` 目录 + `0600` 文件，尚未接入 Secret Service（见第七节风险）。
 
 ### M3 映射与清单（M）
 
@@ -199,6 +214,7 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 ## 七、风险与缓冲
 
 - **v1 只支持 IPv4 局域网**：发现层过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号）；IPv6-only 网络不支持，二期再评估；
+- **Debian 私钥保护**：当前仅 `0700` 目录 + `0600` 文件，未接 Secret Service；接入前不得对外宣称“系统级安全存储”，M7 前必须定案；
 - 关键路径上最可能失控的是 **M4（差异引擎）** 与 **M8（Android）**，各自预留独立缓冲；
 - **M4 未通过不进入 M5**：差异引擎的错误会污染传输与 UI 的判断；
 - **T1 失败不阻塞引擎期**，但必须早于 M7 决定 UI 方案；

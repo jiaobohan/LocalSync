@@ -315,6 +315,16 @@ pub struct ChangesHint {
     pub paths: Vec<PathBytes>,
 }
 
+/// 配对确认：声明"本端看到的短码派生值"。
+///
+/// 短码本身不上线、不落库：只传 `BLAKE3(短码)`，两端各自复算后比对。
+/// 派生规则见 `doc/Protocol.md`「配对」节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairConfirm {
+    /// 短码派生值（BLAKE3），不是短码本身。
+    pub code_hash: Digest,
+}
+
 /// 控制面消息。变体顺序即线上 tag，只追加。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Msg {
@@ -350,6 +360,8 @@ pub enum Msg {
     FileAbort(FileAbort),
     /// tag 15：增量变更告知。
     ChangesHint(ChangesHint),
+    /// tag 16：配对确认。
+    PairConfirm(PairConfirm),
 }
 
 impl Msg {
@@ -373,6 +385,7 @@ impl Msg {
             Self::FileDone(_) => "FileDone",
             Self::FileAbort(_) => "FileAbort",
             Self::ChangesHint(_) => "ChangesHint",
+            Self::PairConfirm(_) => "PairConfirm",
         }
     }
 
@@ -497,5 +510,18 @@ mod tests {
         });
         assert_eq!(hello.kind(), "Hello");
         assert!(hello.validate().is_ok());
+    }
+
+    #[test]
+    fn pair_confirm_roundtrips() {
+        let confirm = Msg::PairConfirm(PairConfirm {
+            code_hash: Digest::from_bytes([0x5a; 32]),
+        });
+        assert_eq!(confirm.kind(), "PairConfirm");
+        assert!(confirm.validate().is_ok());
+        assert_eq!(
+            crate::decode_body(&crate::encode_body(&confirm).unwrap()).unwrap(),
+            confirm
+        );
     }
 }

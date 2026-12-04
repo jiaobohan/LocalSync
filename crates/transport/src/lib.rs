@@ -6,10 +6,12 @@
 //! - 双栈端点（同一 UDP 端口既能发起也能接收入站连接）；
 //! - TLS 双向认证 + SPKI 固定（见 [`tls`]）；
 //! - 控制流上的对称握手（`Hello` / `HelloAck`，设备 ID 必须与证书一致）；
+//!   握手后控制流继续用于配对等消息（[`Session::send_message`] / [`Session::recv_message`]）；
+//! - TLS exporter 导出（配对短码的输入，[`Session::export_keying_material`]）；
 //! - 连接仲裁的纯判定（[`keep_connection`]）。
 //!
-//! 不负责：发现（`discovery`）、信任库（`store`，M2）、会话编排（`engine`）。
-//! 自动重连与 0-RTT 在 M1 后续切片接入。
+//! 不负责：发现（`discovery`）、短码派生与限速（`pairing`）、信任判定（`engine` / CLI）。
+//! 自动重连由调用方（CLI）用 [`Backoff`] 编排；0-RTT 在 v1 不启用。
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -26,7 +28,7 @@ use localsync_proto::{
     Capabilities, DeviceId, FRAME_HEADER_BYTES, Hello, HelloAck, MAX_CONTROL_FRAME_BYTES, Msg,
     PROTO_VERSION, PeerName, decode_body, encode_frame, negotiate, verify_agreement,
 };
-use quinn::{Connection, Endpoint, RecvStream, Side as QuinnSide, TokioRuntime};
+use quinn::{Connection, Endpoint, RecvStream, SendStream, Side as QuinnSide, TokioRuntime};
 use rustls_pki_types::CertificateDer;
 
 /// UDP 收发缓冲（Windows 默认约 64 KB，会卡吞吐）。
@@ -82,6 +84,15 @@ pub enum TransportError {
 
     #[error("帧过大：{size} 字节 > 上限 {max} 字节")]
     FrameTooLarge { size: usize, max: usize },
+
+    #[error("会话未握手或控制流已关闭")]
+    ControlChannelUnavailable,
+
+    #[error("会话已握手，不能重复建立")]
+    AlreadyEstablished,
+
+    #[error("导出 TLS 密钥材料失败")]
+    ExportKeyingMaterial,
 }
 
 pub type Result<T, E = TransportError> = std::result::Result<T, E>;
@@ -140,6 +151,8 @@ pub struct SessionInfo {
     pub peer_device_id: DeviceId,
     /// 对端展示名。
     pub peer_name: PeerName,
+    /// 对端公钥（SubjectPublicKeyInfo 字节），用于配对短码派生。
+    pub peer_public_key: Vec<u8>,
     /// 双方能力位交集。
     pub capabilities: Capabilities,
     /// 本条连接上本端的 QUIC 角色。
@@ -210,6 +223,7 @@ impl PeerEndpoint {
             connection,
             self.identity.device_id(),
             self.display_name.clone(),
+            self.identity.spki().to_vec(),
             self.capabilities,
         )
     }
@@ -226,6 +240,7 @@ impl PeerEndpoint {
             connection,
             self.identity.device_id(),
             self.display_name.clone(),
+            self.identity.spki().to_vec(),
             self.capabilities,
         )
     }
@@ -237,13 +252,29 @@ impl PeerEndpoint {
 }
 
 /// 一条已建立的 QUIC 连接。
-#[derive(Debug)]
+///
+/// 控制流的收发保持打开：握手之后还可以继续交换消息（如配对确认）。
+/// 收发各用一把锁，发送不会阻断正在进行的接收。
 pub struct Session {
     connection: Connection,
     local_device_id: DeviceId,
     local_name: PeerName,
+    local_public_key: Vec<u8>,
     capabilities: Capabilities,
     peer_device_id: DeviceId,
+    peer_public_key: Vec<u8>,
+    send: tokio::sync::Mutex<Option<SendStream>>,
+    recv: tokio::sync::Mutex<Option<RecvStream>>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("local_device_id", &self.local_device_id)
+            .field("peer_device_id", &self.peer_device_id)
+            .field("local_side", &self.local_side())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -251,15 +282,20 @@ impl Session {
         connection: Connection,
         local_device_id: DeviceId,
         local_name: PeerName,
+        local_public_key: Vec<u8>,
         capabilities: Capabilities,
     ) -> Result<Self> {
-        let peer_device_id = peer_device_id(&connection)?;
+        let (peer_device_id, peer_public_key) = peer_public_key(&connection)?;
         Ok(Self {
             connection,
             local_device_id,
             local_name,
+            local_public_key,
             capabilities,
             peer_device_id,
+            peer_public_key,
+            send: tokio::sync::Mutex::new(None),
+            recv: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -273,6 +309,51 @@ impl Session {
     #[must_use]
     pub fn local_device_id(&self) -> DeviceId {
         self.local_device_id
+    }
+
+    /// 本端公钥（SubjectPublicKeyInfo 字节），配对短码派生的输入。
+    #[must_use]
+    pub fn local_public_key(&self) -> &[u8] {
+        &self.local_public_key
+    }
+
+    /// 对端公钥（来自证书 SPKI），配对短码派生的输入。
+    #[must_use]
+    pub fn peer_public_key(&self) -> &[u8] {
+        &self.peer_public_key
+    }
+
+    /// 从 TLS 会话导出密钥材料（RFC 5705）。
+    ///
+    /// 两端用相同 `label` / `context` / 输出长度调用，得到相同字节。
+    pub fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        out: &mut [u8],
+    ) -> Result<()> {
+        self.connection
+            .export_keying_material(out, label, context)
+            .map_err(|_| TransportError::ExportKeyingMaterial)
+    }
+
+    /// 在控制流上发送一条消息（握手完成后可用）。
+    pub async fn send_message(&self, msg: &Msg) -> Result<()> {
+        let frame = encode_frame(msg)?;
+        let mut slot = self.send.lock().await;
+        let send = slot
+            .as_mut()
+            .ok_or(TransportError::ControlChannelUnavailable)?;
+        send.write_all(&frame).await.map_err(TransportError::write)
+    }
+
+    /// 在控制流上接收一条消息（握手完成后可用）。
+    pub async fn recv_message(&self) -> Result<Msg> {
+        let mut slot = self.recv.lock().await;
+        let recv = slot
+            .as_mut()
+            .ok_or(TransportError::ControlChannelUnavailable)?;
+        read_message(recv).await
     }
 
     /// 本端在这条连接上的角色（发起方 / 接收方）。
@@ -307,6 +388,9 @@ impl Session {
     /// 双方顺序完全一致：各自先写 `Hello`，再读对端 `Hello`，再写 `HelloAck`，
     /// 最后读对端 `HelloAck`。小帧写入不会填满流控窗口，因此不会互相阻塞。
     pub async fn establish(&self, expected_peer: Option<DeviceId>) -> Result<SessionInfo> {
+        if self.send.lock().await.is_some() {
+            return Err(TransportError::AlreadyEstablished);
+        }
         if let Some(expected) = expected_peer
             && expected != self.peer_device_id
         {
@@ -366,7 +450,6 @@ impl Session {
         send.write_all(&encode_frame(&ack)?)
             .await
             .map_err(TransportError::write)?;
-        let _ = send.finish();
 
         let peer_ack = match read_message(&mut recv).await? {
             Msg::HelloAck(ack) => ack,
@@ -387,9 +470,14 @@ impl Session {
             });
         }
 
+        // 握手完成后控制流保持打开：配对等后续消息继续复用同一条双向流。
+        *self.send.lock().await = Some(send);
+        *self.recv.lock().await = Some(recv);
+
         Ok(SessionInfo {
             peer_device_id: self.peer_device_id,
             peer_name: peer_hello.device_name,
+            peer_public_key: self.peer_public_key.clone(),
             capabilities: agreed,
             local_side: self.local_side(),
         })
@@ -425,7 +513,7 @@ fn bind_udp(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
-fn peer_device_id(connection: &Connection) -> Result<DeviceId> {
+fn peer_public_key(connection: &Connection) -> Result<(DeviceId, Vec<u8>)> {
     let identity = connection
         .peer_identity()
         .ok_or(TransportError::MissingPeerIdentity)?;
@@ -436,7 +524,8 @@ fn peer_device_id(connection: &Connection) -> Result<DeviceId> {
         .first()
         .ok_or(TransportError::MissingPeerIdentity)?;
     let spki = localsync_identity::spki_from_certificate(end_entity.as_ref())?;
-    Ok(localsync_identity::device_id_from_spki(&spki))
+    let device_id = localsync_identity::device_id_from_spki(&spki);
+    Ok((device_id, spki))
 }
 
 async fn read_message(recv: &mut RecvStream) -> Result<Msg> {

@@ -18,6 +18,7 @@ pub use spki::{device_id_from_spki, ed25519_spki, spki_from_certificate};
 
 use localsync_proto::DeviceId;
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
+use std::fmt;
 
 /// 身份层错误。
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +32,9 @@ pub enum IdentityError {
     #[error("生成密钥或证书失败：{0}")]
     Rcgen(#[from] rcgen::Error),
 
+    #[error("私钥不是 Ed25519（PKCS#8），拒绝使用")]
+    UnsupportedKeyAlgorithm,
+
     #[error("公钥长度不符：期望 {expected} 字节，实际 {actual} 字节")]
     PublicKeyLength { expected: usize, actual: usize },
 }
@@ -38,7 +42,9 @@ pub enum IdentityError {
 pub type Result<T, E = IdentityError> = std::result::Result<T, E>;
 
 /// 本机身份：密钥对、自签证书、SPKI 与设备 ID。
-#[derive(Debug)]
+///
+/// `Debug` 刻意隐藏私钥：本类型会随 `PeerEndpoint` 一起出现在日志 / 错误信息里，
+/// 私钥不得进入日志（`AGENTS.md` 第 6 节）。
 pub struct Identity {
     key_pair: KeyPair,
     cert_der: Vec<u8>,
@@ -50,10 +56,23 @@ pub struct Identity {
 impl Identity {
     /// 生成全新的 Ed25519 身份（自签证书，CN = `localsync`）。
     ///
-    /// M1 每次启动生成一个临时身份；M2 改为从系统安全存储读取持久私钥。
+    /// CLI 不再直接调用：持久身份的创建与加载归 `platform` 的 `IdentityStore`。
     pub fn generate() -> Result<Self> {
-        let key_pair = KeyPair::generate_for(&PKCS_ED25519)?;
+        Self::from_key_pair(KeyPair::generate_for(&PKCS_ED25519)?)
+    }
 
+    /// 从 PKCS#8 私钥 DER 重建身份（`platform` 从安全存储取出密钥后调用）。
+    ///
+    /// 同一私钥必须得到同一设备 ID；证书每次重新自签，SPKI 不变。
+    pub fn from_key_der(key_der: &[u8]) -> Result<Self> {
+        let key_pair = KeyPair::try_from(key_der)?;
+        if key_pair.algorithm() != &PKCS_ED25519 {
+            return Err(IdentityError::UnsupportedKeyAlgorithm);
+        }
+        Self::from_key_pair(key_pair)
+    }
+
+    fn from_key_pair(key_pair: KeyPair) -> Result<Self> {
         let mut params = CertificateParams::new(Vec::new())?;
         params
             .distinguished_name
@@ -104,6 +123,16 @@ impl Identity {
     }
 }
 
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity")
+            .field("device_id", &self.device_id)
+            .field("spki_len", &self.spki.len())
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +154,39 @@ mod tests {
         let second = Identity::generate().unwrap();
         assert_ne!(first.device_id(), second.device_id());
         assert_ne!(first.cert_der(), second.cert_der());
+    }
+
+    #[test]
+    fn private_key_der_rebuilds_the_same_identity() {
+        let original = Identity::generate().unwrap();
+        let restored = Identity::from_key_der(original.key_der()).unwrap();
+
+        assert_eq!(restored.device_id(), original.device_id());
+        assert_eq!(restored.spki(), original.spki());
+        assert_eq!(restored.key_der(), original.key_der());
+        assert_eq!(
+            spki_from_certificate(restored.cert_der()).unwrap(),
+            restored.spki()
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_private_key() {
+        assert!(Identity::from_key_der(&[0_u8; 8]).is_err());
+        // 合法的 Ed25519 公钥 SPKI 不是私钥。
+        let identity = Identity::generate().unwrap();
+        assert!(Identity::from_key_der(identity.spki()).is_err());
+    }
+
+    #[test]
+    fn debug_output_never_contains_private_key() {
+        let identity = Identity::generate().unwrap();
+        let debug = format!("{identity:?}");
+        let key_debug = format!("{:?}", identity.key_der());
+
+        assert!(debug.contains("redacted"));
+        assert!(!debug.contains(&key_debug), "Debug 不得输出私钥字节");
+        assert!(debug.len() < 200, "Debug 应当只包含元信息");
     }
 
     #[test]

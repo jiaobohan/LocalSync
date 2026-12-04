@@ -8,14 +8,17 @@
 Cargo.toml              workspace（edition 2024，resolver 3）
 crates/
 ├── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
-├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID（M1）
-├── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁、重连退避（M1）
+├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID、私钥重建（M1/M2）
+├── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁、重连退避、
+│                       TLS exporter 导出（M1/M2）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
+├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
+├── platform/           数据目录、身份私钥安全存储（Windows DPAPI / Unix 0600）（M2）
 ├── store/              SQLite schema、迁移、信任库（M2）
-└── cli/                双 CLI 联调工具：discover / serve / connect（M1）
+└── cli/                双 CLI 联调工具：discover / serve / connect / pair（M1/M2）
 ```
 
-尚未开始的 crate（`fs` / `diff` / `store` / `engine` / `platform` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+尚未开始的 crate（`fs` / `diff` / `engine` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -53,6 +56,12 @@ cargo test --workspace --offline
 cargo build --workspace --all-targets --offline
 ```
 
+平台专属代码（如 `platform` 的 DPAPI）在非 Windows 主机上默认被 `cfg` 剪掉，修改后额外跑一次交叉检查，避免只在一边编译通过：
+
+```bash
+cargo check -p localsync-platform --target x86_64-pc-windows-msvc
+```
+
 `--offline` 只是避免解析时回源，依赖已在缓存时更快；去掉同样可行（代理问题见第七节）。
 
 ## 四、依赖与理由
@@ -64,8 +73,8 @@ cargo build --workspace --all-targets --offline
 | `serde` | 1.0.229 | `proto` | 消息与路径的结构化序列化；字段顺序即线上顺序 |
 | `bincode` | 2.0.1 | `proto` | 紧凑、稳定的 varint 编码；用 `bincode::serde` API，**关闭 `derive` 特性**（本地缓存无 `bincode_derive`） |
 | `thiserror` | 2.0.21 | 全部领域层 | 类型化错误，符合 `AGENTS.md` 第 6 节 |
-| `blake3` | 1.8.9 | `identity`（设备 ID 指纹） | 设备 ID = BLAKE3(SPKI)；文件内容哈希仍归 `fs`（M4） |
-| `rcgen` | 0.13.2 | `identity` | 生成 Ed25519 密钥对与自签证书 |
+| `blake3` | 1.8.9 | `identity`、`pairing` | 设备 ID = BLAKE3(SPKI)、短码派生值 = BLAKE3(短码文本)；文件内容哈希仍归 `fs`（M4） |
+| `rcgen` | 0.13.2 | `identity` | 生成 Ed25519 密钥对与自签证书；`from_key_der` 从持久私钥重建身份 |
 | `quinn` | 0.11.12 | `transport` | QUIC 传输；**必须关默认特性改用 `rustls-ring`**（见下） |
 | `rustls` | 0.23.47 | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
 | `rustls-pki-types` | 1.16.0 | `transport` | 证书 / 私钥 DER 类型（rustls 的公开类型层） |
@@ -74,18 +83,10 @@ cargo build --workspace --all-targets --offline
 | `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
+| `ring` | 0.17.14 | `pairing` | HKDF-SHA256 短码派生；与 `rustls` 的 ring 后端同版本，不新增编译树 |
+| `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI（`CryptProtectData` / `CryptUnprotectData`）；全仓库唯一 `unsafe` 边界 |
 
-已确定、尚未引入：
-
-| 依赖 | 引入里程碑 | 归属 |
-| --- | --- | --- |
-| `tokio`、`quinn`、`rustls`、`rcgen` | M1 | `transport` / `identity` |
-| `mdns-sd` | M1 | `discovery` |
-| `rusqlite`（bundled） | M2 / M3 | `store` |
-| `blake3` | M4 | `fs` |
-| `slint` | M7 | `ui` |
-
-`quinn` / `rcgen` / `blake3` 已引入并跑通（M1 传输层切片）；`mdns-sd 0.13`、`rusqlite 0.32`（bundled SQLite）已在本机临时工程实测可离线编译，待对应里程碑引入。
+尚未引入：`slint`（M7，`ui`）。`blake3` 已在 M1/M2 使用，M4 的 `fs` 复用同一版本。
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
 
@@ -289,3 +290,55 @@ sudo tcpdump -ni any 'udp port 5353 or udp port <localsync 端口>'
 | `--to <ip>:<port>` 也不通 | UDP 被拦，触发"降级 TCP + TLS"决策（传输层需抽接口） |
 
 注意：两台机器必须在同一子网；Wi-Fi 的 AP 隔离、部分企业网络会丢弃 5353 组播，这类环境只能用 `--to ip:port`。
+
+## 十、M2 门禁记录
+
+2026-12-04：
+
+```text
+cargo fmt --all -- --check                                   通过
+cargo clippy --workspace --all-targets --offline -D warnings  通过
+cargo test --workspace --offline                              通过（111 个测试）
+cargo build --workspace --all-targets --offline               通过
+cargo check -p localsync-platform --target x86_64-pc-windows-msvc  通过（DPAPI 分支）
+cargo ndk -t arm64-v8a --platform 30 build -p localsync-cli      通过（Unix 私钥分支）
+```
+
+### 1. 双实例配对实测（本机 127.0.0.1）
+
+同一台机器跑两个实例必须用不同的 `--data-dir`（否则设备 ID 相同、仲裁失效）：
+
+```bash
+# 终端 A：等待入站
+localsync pair --wait --listen 127.0.0.1:47001 --timeout 25 --name waiter --data-dir /tmp/ls-a
+
+# 终端 B：主动拨号
+localsync pair --to 127.0.0.1:47001 --timeout 10 --name dialer --listen 127.0.0.1:47002 --data-dir /tmp/ls-b
+```
+
+两端都打印同一短码（本次 `127275`），各自输入 `y` 后两端均打印"配对成功"。
+
+取消路径：拨号端输入 `n`，等待端收到 `Fault{Aborted}` 并打印"对端拒绝：用户在配对确认时取消"，继续等待；两端都不写信任库。
+
+### 2. 重启后免配对与信任闸门
+
+```bash
+# 已配对设备：直连成功
+localsync serve   --listen 127.0.0.1:47010 --timeout 20 --name waiter --data-dir /tmp/ls-a
+localsync connect --to 127.0.0.1:47010 --once --timeout 10 --name dialer --data-dir /tmp/ls-b
+
+# 未配对设备：被拒绝（两端都有提示）
+localsync connect --to 127.0.0.1:47010 --once --timeout 10 --name stranger --data-dir /tmp/ls-c
+```
+
+同一 `--data-dir` 重启后设备 ID 不变，信任库（`<data-dir>/localsync.db`）保留，`connect` 直接成功。
+
+### 3. 私钥落盘检查
+
+Windows 上 `<data-dir>/identity.key` 为 DPAPI 密文（本次 310 字节，头部不是 PKCS#8 结构），只有当前 Windows 用户能解保护；同目录另存 `localsync.db`。Debian 上文件为 `0600`、目录 `0700`。
+
+### 4. 已知限制
+
+- Debian 尚未接入 Secret Service，私钥只受文件权限保护（`doc/Roadmap.md` 风险节）；
+- 短码不一致（中间人）与冷却由单元测试覆盖，没有做端到端中间人注入夹具；
+- `AttemptGate` 计数在内存中，进程重启清零。
