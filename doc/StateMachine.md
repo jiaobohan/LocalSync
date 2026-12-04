@@ -190,6 +190,7 @@ Idle
 
 | 规格条目 | 实现位置 | 里程碑 |
 | --- | --- | --- |
+| 清单来源（代数 / 摘要 / 条目流） | `engine::ManifestSource`（M3 夹具，M4 由 `fs` 扫描实现） | M3 / M4 |
 | `classify` / `attribute` | `crates/diff` | M4 |
 | `plan` / 动作排序 | `crates/diff` | M4 |
 | 折叠碰撞检测 | `crates/diff`（键来自 `proto::path`） | M4 |
