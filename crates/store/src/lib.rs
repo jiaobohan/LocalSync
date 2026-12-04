@@ -1,0 +1,115 @@
+//! 持久化层：SQLite schema、迁移、信任库。
+//!
+//! 规格：`doc/Database.md`。本 crate 只做"存取"，不做业务判定：
+//! 会话状态归 `engine`，哈希归 `fs`，路径归一化键由 `proto::path` 生成后原样存取。
+//!
+//! 当前（M2）只实现 `devices` 的读写；`grants` / `mappings` 等表已按文档建好，
+//! 对应 API 随 M3 落地。
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod devices;
+mod schema;
+
+pub use devices::{DeviceRecord, NewDevice, TrustState};
+pub use schema::SCHEMA_VERSION;
+
+use std::path::Path;
+
+use rusqlite::Connection;
+
+/// 持久化层错误。
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("SQLite 错误：{0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("数据库 schema 版本 {found} 高于本程序支持的 {supported}，请升级程序")]
+    SchemaTooNew { found: u32, supported: u32 },
+
+    #[error("设备不存在：{device_id}")]
+    UnknownDevice { device_id: String },
+
+    #[error("字段 `{field}` 非法：{detail}")]
+    InvalidDeviceField { field: &'static str, detail: String },
+
+    #[error("数据库行损坏：列 `{column}`，{detail}")]
+    CorruptRow {
+        column: &'static str,
+        detail: String,
+    },
+}
+
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// 数据库句柄。每个进程一个，`engine` 内部串行使用（SQLite 连接不是 `Sync`）。
+#[derive(Debug)]
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    /// 打开（或创建）文件数据库，应用 PRAGMA 并执行迁移。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let connection = Connection::open(path)?;
+        Self::init(connection)
+    }
+
+    /// 内存数据库，供测试与临时会话使用。
+    pub fn open_in_memory() -> Result<Self> {
+        let connection = Connection::open_in_memory()?;
+        Self::init(connection)
+    }
+
+    fn init(connection: Connection) -> Result<Self> {
+        schema::apply_pragmas(&connection)?;
+        schema::migrate(&connection)?;
+        Ok(Self { connection })
+    }
+
+    /// 当前 schema 版本。
+    pub fn schema_version(&self) -> Result<u32> {
+        Ok(self
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_memory_is_migrated() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn reopening_a_file_database_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "localsync-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("localsync.db");
+
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        }
+        {
+            // 第二次打开不得重建表，也不得复制数据。
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

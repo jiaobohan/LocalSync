@@ -11,6 +11,7 @@ crates/
 ├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID（M1）
 ├── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁、重连退避（M1）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
+├── store/              SQLite schema、迁移、信任库（M2）
 └── cli/                双 CLI 联调工具：discover / serve / connect（M1）
 ```
 
@@ -72,6 +73,7 @@ cargo build --workspace --all-targets --offline
 | `tokio` | 1.54.1 | `transport`、`cli` 及后续 | 异步运行时；`macros` / `signal` 供 CLI 与测试使用 |
 | `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
+| `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
 
 已确定、尚未引入：
 
@@ -147,6 +149,20 @@ cargo test --workspace --offline       59 passed / 0 failed
 - `localsync-identity`：15 单测（DER 解析、SPKI 与证书一致性、设备 ID 稳定性）；
 - `localsync-transport`：2 单测 + 5 回环集成测试（双向握手、SPKI 固定拒绝、同时发起只保留一条连接、能力位不兼容透出）；
 - 集成测试全部走 127.0.0.1 的真实 QUIC，用时 0.32s，不依赖外网与 mDNS。
+
+### M2 信任库切片（2026-12-04）
+
+```text
+cargo test --workspace --offline       90 passed / 0 failed
+```
+
+- `crates/store`：14 单测。`doc/Database.md` 的七张表 DDL 逐字落地（`STRICT` + 外键 + 部分索引），
+  `PRAGMA journal_mode=WAL / synchronous=NORMAL / busy_timeout / foreign_keys` 生效，
+  `user_version` 迁移幂等且拒绝"版本高于程序"的库；
+- 信任库 API：`upsert_device`（重复入库只刷新公钥/展示名，不覆盖信任状态）、
+  `device` / `devices`、`set_trust`（转 Trusted 时补配对时间，撤销不清历史）、
+  `mark_seen`、`remove_device`（级联清理）；
+- 约束测试：32 字节设备 ID、`trust_state` 取值、字段长度都由 SQL 与代码双重把关。
 
 ### M1 发现与 CLI 切片（2026-12-03）
 

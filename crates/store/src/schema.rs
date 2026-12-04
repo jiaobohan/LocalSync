@@ -1,0 +1,246 @@
+//! SQLite schema 与迁移。
+//!
+//! 规格：`doc/Database.md`。DDL 与文档逐字对应，改动必须同步文档。
+//! 迁移规则：只增列 / 加表，递增 `PRAGMA user_version`，不删列、不改类型。
+
+use rusqlite::Connection;
+
+use crate::{Result, StoreError};
+
+/// 当前 schema 版本（`PRAGMA user_version`）。
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// 建表 DDL。与 `doc/Database.md` 第二节逐表对应。
+const DDL: &str = r#"
+CREATE TABLE devices (
+    device_id      BLOB    NOT NULL PRIMARY KEY CHECK (length(device_id) = 32),
+    public_key     BLOB    NOT NULL CHECK (length(public_key) BETWEEN 32 AND 128),
+    display_name   TEXT    NOT NULL DEFAULT '' CHECK (length(display_name) <= 64),
+    trust_state    INTEGER NOT NULL DEFAULT 0 CHECK (trust_state IN (0,1,2)),
+    paired_at      INTEGER,
+    last_seen_at   INTEGER,
+    last_addr      TEXT,
+    created_at     INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE grants (
+    grant_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    peer_device_id  BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+    root_path       BLOB    NOT NULL,
+    revoked_at      INTEGER,
+    created_at      INTEGER NOT NULL,
+    UNIQUE (peer_device_id, root_path)
+) STRICT;
+
+CREATE TABLE mappings (
+    mapping_id       BLOB    NOT NULL PRIMARY KEY CHECK (length(mapping_id) = 16),
+    peer_device_id   BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+    local_root       BLOB    NOT NULL,
+    grant_id         INTEGER REFERENCES grants(grant_id) ON DELETE SET NULL,
+    default_mode     INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
+    generation       INTEGER NOT NULL DEFAULT 0,
+    manifest_digest  BLOB    CHECK (manifest_digest IS NULL OR length(manifest_digest) = 32),
+    peer_generation  INTEGER NOT NULL DEFAULT 0,
+    peer_digest      BLOB    CHECK (peer_digest IS NULL OR length(peer_digest) = 32),
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
+
+CREATE TABLE hash_cache (
+    mapping_id  BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key    BLOB    NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime_ns    INTEGER NOT NULL,
+    hash        BLOB    NOT NULL CHECK (length(hash) = 32),
+    hashed_at   INTEGER NOT NULL,
+    PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE sync_state (
+    mapping_id     BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key       BLOB    NOT NULL,
+    size           INTEGER NOT NULL,
+    mtime_ns       INTEGER NOT NULL,
+    hash           BLOB    NOT NULL CHECK (length(hash) = 32),
+    synced_at      INTEGER NOT NULL,
+    status         INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0,1)),
+    pending_since  INTEGER,
+    PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX sync_state_pending ON sync_state(mapping_id) WHERE status = 1;
+
+CREATE TABLE sync_log (
+    log_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    mapping_id       BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    session_id       BLOB    NOT NULL CHECK (length(session_id) = 16),
+    peer_device_id   BLOB    NOT NULL,
+    mode             INTEGER NOT NULL CHECK (mode IN (0,1)),
+    started_at       INTEGER NOT NULL,
+    finished_at      INTEGER,
+    status           INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0,1,2,3)),
+    pulled_files     INTEGER NOT NULL DEFAULT 0,
+    pulled_bytes     INTEGER NOT NULL DEFAULT 0,
+    deleted_items    INTEGER NOT NULL DEFAULT 0,
+    conflicted_items INTEGER NOT NULL DEFAULT 0,
+    pending_items    INTEGER NOT NULL DEFAULT 0,
+    verify_diff      INTEGER,
+    abort_reason     TEXT
+) STRICT;
+
+CREATE UNIQUE INDEX sync_log_session ON sync_log(session_id);
+CREATE INDEX sync_log_by_mapping ON sync_log(mapping_id, started_at DESC);
+
+CREATE TABLE trash_index (
+    trash_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    mapping_id    BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    session_id    BLOB    CHECK (session_id IS NULL OR length(session_id) = 16),
+    original_path BLOB    NOT NULL,
+    path_key      BLOB    NOT NULL,
+    kind          INTEGER NOT NULL CHECK (kind IN (0,1)),
+    size          INTEGER NOT NULL DEFAULT 0,
+    hash          BLOB    CHECK (hash IS NULL OR length(hash) = 32),
+    trash_path    BLOB    NOT NULL,
+    deleted_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    restored_at   INTEGER,
+    UNIQUE (mapping_id, trash_path)
+) STRICT;
+
+CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored_at IS NULL;
+"#;
+
+/// 连接级 PRAGMA。`journal_mode` 在内存库上会退化为 `memory`，不影响测试。
+pub(crate) fn apply_pragmas(conn: &Connection) -> Result<()> {
+    // journal_mode 会返回一行结果，必须用查询形式执行。
+    let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "busy_timeout", 5_000)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
+}
+
+/// 读取并（必要时）升级 schema，返回当前版本。
+pub(crate) fn migrate(conn: &Connection) -> Result<u32> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+    match version {
+        0 => {
+            let transaction = conn.unchecked_transaction()?;
+            transaction.execute_batch(DDL)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(SCHEMA_VERSION)
+        }
+        version if version > SCHEMA_VERSION => Err(StoreError::SchemaTooNew {
+            found: version,
+            supported: SCHEMA_VERSION,
+        }),
+        version => Ok(version),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_pragmas(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn fresh_database_gets_current_version() {
+        let conn = connection();
+        assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION, "重复迁移必须幂等");
+    }
+
+    #[test]
+    fn all_tables_exist() {
+        let conn = connection();
+        migrate(&conn).unwrap();
+
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap();
+        let tables: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(
+            tables,
+            vec![
+                "devices",
+                "grants",
+                "hash_cache",
+                "mappings",
+                "sync_log",
+                "sync_state",
+                "trash_index",
+            ],
+            "七张表必须与 doc/Database.md 一致"
+        );
+    }
+
+    #[test]
+    fn newer_schema_is_rejected() {
+        let conn = connection();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 7)
+            .unwrap();
+
+        match migrate(&conn) {
+            Err(StoreError::SchemaTooNew { found, supported }) => {
+                assert_eq!(found, SCHEMA_VERSION + 7);
+                assert_eq!(supported, SCHEMA_VERSION);
+            }
+            other => panic!("期望 SchemaTooNew，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pragmas_are_applied() {
+        let conn = connection();
+        let foreign_keys: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+
+        let busy_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5_000);
+    }
+
+    #[test]
+    fn constraints_reject_bad_rows() {
+        let conn = connection();
+        migrate(&conn).unwrap();
+
+        // 设备 ID 必须 32 字节
+        assert!(
+            conn.execute(
+                "INSERT INTO devices (device_id, public_key, created_at) VALUES (?1, ?2, 0)",
+                rusqlite::params![vec![0_u8; 31], vec![1_u8; 44]],
+            )
+            .is_err()
+        );
+
+        // 非法 trust_state
+        assert!(
+            conn.execute(
+                "INSERT INTO devices (device_id, public_key, trust_state, created_at)
+                 VALUES (?1, ?2, 9, 0)",
+                rusqlite::params![vec![0_u8; 32], vec![1_u8; 44]],
+            )
+            .is_err()
+        );
+    }
+}
