@@ -240,7 +240,7 @@
   - 汇总：`cargo test --workspace --offline` 通过（269 passed / 0 failed / 1 ignored；M6 新增 18 个集成用例、`fs` 6 个回收站单测、`store` 4 个索引单测）。
 - 门禁：`cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets --offline -- -D warnings` / `cargo test --workspace --offline` / `cargo build --workspace --all-targets --offline` 全绿；`cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs` 通过（见 `doc/Dev.md` 第十三节）。
 - 已知边界：
-  - **G2 未新增协议消息**：严格会话在进程内持有映射租约；收到反向 `ManifestOpen` / `FileOpen` 时按阶段与设备 ID 仲裁，执行阶段一律回 `Busy`。两端同时 `pull` 时，败方由 CLI 自动转入 `serve` 继续服务赢家；赢家在自己的执行阶段不处理任意入站请求；
+  - **G2 未新增协议消息**：严格会话在进程内持有映射租约；收到反向 `ManifestOpen` / `FileOpen` 时按阶段与设备 ID 仲裁，执行阶段一律回 `Busy`。同时发起由 `m6_modes` 的引擎级测试覆盖；CLI 的 `pull` 不 accept 入站连接，两个 `pull` 进程不能直接互连，CLI 的 `Busy` 退让分支为后续全双工会话预留；
   - **待定语义**：`KeepLocal` / 未决策冲突写 `sync_state.status = 1`，分类时 `Baseline.pending` 一律按 `Different(Both)`，直到重新选择并成功拉取 / 归档；目录没有哈希，用全零摘要占位（不参与判定）；待定项不计入 `verify_diff`；
   - **校验终局**：`verify_diff > 0` 记为 `Failed / verify_diff=N`（`doc/StateMachine.md` 第六节“校验不过 → Failed”）；mtime 不参与差异计数；
   - **类型变化**：文件 ↔ 目录按 `Conflict` 处理；`KeepRemote` / `KeepBoth` 先按用户选择移走旧类型再落新类型，宽松模式的目录→文件同样会整体入回收站 / conflicts（显式选择，不是静默删除）；
