@@ -1,0 +1,70 @@
+# T1 前置验证用的一次性探针，**不属于** workspace，也不参与主门禁。
+#
+# 目的（doc/Roadmap.md「T1 Android 前置验证」）：
+# - Slint 最小应用能否在真机启动并显示中文；
+# - 中文 IME 能否输入；
+# - FUSE（/sdcard）上的 mtime 精度与 utimensat 是否生效；
+# - inotify 监听的可靠性与跨进程事件；
+# - .so 的 16 KB 页面对齐（构建后用 llvm-readelf 检查）。
+#
+# 验证结束后本目录可整体删除，不影响任何 crate。
+
+[package]
+name = "localsync-t1-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# 独立 workspace：不把 slint（MSRV 1.92）带进主 workspace 的依赖与门禁。
+[workspace]
+
+[lib]
+name = "localsync_t1_spike"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "t1-spike"
+path = "src/main.rs"
+
+[dependencies]
+localsync-platform = { path = "../../crates/platform" }
+
+[build-dependencies]
+slint-build = "=1.18.1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "=1.18.1", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "renderer-software",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.18.1", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-android-activity-06",
+] }
+
+[package.metadata.android]
+package = "dev.localsync.t1"
+apk_name = "localsync-t1"
+build_targets = ["aarch64-linux-android"]
+label = "LocalSync T1"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+
+[package.metadata.android.sdk]
+min_sdk_version = 30
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "LocalSync T1"
+debuggable = true
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+extract_native_libs = true

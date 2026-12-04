@@ -1,0 +1,63 @@
+// T1 探针界面：只验证「能不能用」，不是 M7 的正式界面。
+//
+// 检查项：
+// 1. 中文渲染（下面的标题与按钮文字本身就是样本）；
+// 2. 中文 IME（LineEdit 输入后点「保存报告」，报告里出现输入内容）；
+// 3. mtime / utimensat（按钮，结果写到 ScrollView 与报告文件）；
+// 4. inotify 监听（按钮，10 秒内记录事件，可同时用 adb shell 在外部制造变化）。
+
+import { VerticalBox, HorizontalBox, Button, LineEdit, ScrollView } from "std-widgets.slint";
+
+export component AppWindow inherits Window {
+    title: "LocalSync T1 探针";
+    in-out property <string> log-text: "点按钮开始探测。报告写入文件后可用 adb shell cat 查看。";
+    in-out property <string> ime-text;
+
+    callback probe-mtime();
+    callback probe-watch();
+    callback save-report();
+    callback ime-changed(string);
+
+    VerticalBox {
+        padding: 10px;
+        spacing: 8px;
+
+        Text {
+            text: "LocalSync T1 · 中文渲染 / IME / mtime / 监听";
+            font-size: 18px;
+            wrap: word-wrap;
+        }
+
+        LineEdit {
+            placeholder-text: "中文输入测试：输入后点「保存报告」";
+            text <=> root.ime-text;
+            edited(text) => { root.ime-changed(text); }
+        }
+
+        HorizontalBox {
+            spacing: 8px;
+            Button {
+                text: "mtime + 权限";
+                clicked => { root.probe-mtime(); }
+            }
+            Button {
+                text: "监听 10 秒";
+                clicked => { root.probe-watch(); }
+            }
+            Button {
+                text: "保存报告";
+                clicked => { root.save-report(); }
+            }
+        }
+
+        ScrollView {
+            VerticalBox {
+                Text {
+                    text: root.log-text;
+                    wrap: word-wrap;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}

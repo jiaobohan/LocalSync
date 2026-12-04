@@ -276,7 +276,7 @@
 
 ## 三、并行轨道
 
-### T1 Android 前置验证（M0 起，约 1 周）
+### T1 Android 前置验证（M0 起，已完成 2026-12-04）
 
 Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应用上真机；中文 IME、通知交互；全文件权限下的 `FileObserver` 事件可靠性与 watch 上限；fuse 层 mtime 精度与 `utimensat` 是否生效（决定能否保留源文件修改时间）。
 
@@ -284,9 +284,26 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 
 **工具链就绪（2026-12-04）**：SDK `platforms;android-35` + `build-tools;35.0.0` + `platform-tools` + `ndk;27.3.13750724`（r27d）、`cargo-ndk 4.1.2`、三个 Android target 均已装好；`cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli` 已产出可执行 ELF（见 `doc/Dev.md`）。**最低 API 30**（`getifaddrs` 与全文件权限均自 Android 11 起）。
 
-**待做**：真机验证 Slint 最小应用、中文 IME、通知交互、`FileObserver` 事件可靠性、fuse 层 mtime 精度与 `utimensat`、16 KB 页面对齐。
+**真机验证（2026-12-04，已完成）**：
 
-**产出**：UI 方案结论。不阻塞 M1–M6，但必须早于 M7 定案；若 Slint 不可行，仅 Android UI 层降级 Compose，核心与胶水边界不变。
+- 设备：vivo V2352A（PD2352），Android 16 / API 36 / arm64-v8a / 系统页大小 4096 / SELinux Enforcing；
+- 验证据：`tools/t1-spike`（Slint 探针，独立 workspace，不参与主门禁）与 `tools/t1-spike/notify-app`（Java 通知 / 前台服务探针，javac + d8 + aapt2 直接打包，不经 Gradle）；
+- 结果：
+  - **Slint 最小应用上真机**：APK 安装启动，窗口与日志正常，中文渲染无缺字；
+  - **中文 IME**：输入法正常弹出并获得输入连接，中文（`中文输入测试`）与 ASCII 均能回传 Rust，报告随输入落盘；
+  - **通知交互**：`POST_NOTIFICATIONS` 授予后通知正常展示，通知带 `contentIntent`，点击回到应用；
+  - **前台服务**：`dataSync` 类型 `startForegroundService` 成功（`isForeground=true`），常驻通知存在，45 秒后自行停止并移除通知；
+  - **mtime / `utimensat`**：`/sdcard/LocalSyncT1` 上整秒 / 毫秒 / 纳秒三个目标值全部 `0 ns` 差，FUSE **未截断**，源文件修改时间可保留；
+  - **全文件权限**：`MANAGE_EXTERNAL_STORAGE` 生效，应用直接写入 `/sdcard` 成功；
+  - **inotify（即 `platform::watch`）**：10 秒内捕获应用自身与 `adb shell` 跨进程的 create / rename / mkdir / delete 事件；1000 个子目录下三处深层写入仍全部命中，建立监听耗时 2452 ms；
+  - **16 KB 页面对齐**：`.so` 的 4 个 `LOAD` 段全部 `Align 0x4000`（APK 内产物已核对）；
+- 已知边界：
+  - 本机页大小 4 KB，**只验证了 ELF 对齐，未在 16 KB 页设备上运行**；
+  - inotify 的 `max_user_watches` 被 SELinux 挡住不可读，绝对上限未测；`platform::watch` 对子目录添加失败本就静默跳过，设计上以全扫兜底，结论不受影响；
+  - 通知 / 前台服务用 Java 验证系统行为，**Kotlin 胶水的实际接入留到 M8**；
+  - 复现步骤与构建坑见 `doc/Dev.md`「T1 真机验收」。
+
+**产出（2026-12-04）**：Slint 在 Android 真机可用（Windows 桌面已跑通，Debian 留到 M7 首轮构建验证），三端统一 Slint，不启用 Compose 降级；SAF 仍不在范围内。不阻塞 M1–M6，但必须早于 M7 定案——现已定案。
 
 ### T2 测试基建（M1 起，持续）
 
@@ -321,7 +338,7 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 |---|---|---|
 | Android 存储模型 | 已定（2026-12-03）：全文件权限 `MANAGE_EXTERNAL_STORAGE`，不上架 Google Play | 功能范围与分发渠道 |
 | UDP 实测是否可用 | 已定（2026-12-04）：Windows ↔ Debian 经 mDNS 发现后 QUIC 建连成功，UDP 可用，**不降级** TCP + TLS | 传输层是否降级 TCP + TLS |
-| Slint IME / SAF 验证结论 | T1 结束 | M7 / M8 的 UI 方案 |
+| Slint IME / SAF 验证结论 | 已定（2026-12-04）：Slint 在 Android 16 真机通过（IME / 通知 / 前台服务 / mtime / 监听）；SAF 仍不在范围内 | M7 / M8 的 UI 方案 |
 | 默认同步模式 | 已定（2026-12-04）：**宽松**（`mappings.default_mode = 0`） | 用户首启体验；严格模式需显式 `--mode strict` / 映射默认值 |
 | Slint 许可 | M7 前 | 发布合规 |
 | 双 CLI 手工验收时机 | 已定（2026-12-04）：延后到 M7，与 GUI 真实目录验收合并 | v0.1 / v0.2 发布门槛 |

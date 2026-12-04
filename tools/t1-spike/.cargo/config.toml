@@ -1,0 +1,9 @@
+# Android 16 KB 页面对齐（T1 验证项之一，也是 M9 的构建前提）。
+# NDK r27 默认仍是 4 KB，需要显式指定 max-page-size。
+# 注意：cargo-apk / ndk-build 会设置 CARGO_ENCODED_RUSTFLAGS，使这里的 rustflags 失效，
+# 用 cargo apk 时必须另设 RUSTFLAGS（见 README.md）。
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

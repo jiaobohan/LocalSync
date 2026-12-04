@@ -23,6 +23,8 @@ crates/
 ├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划、
 │                       文件拉取执行器与只读文件源（M3–M5）
 └── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
+
+tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
 ```
 
 尚未开始的 crate（`ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
@@ -51,6 +53,22 @@ cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli
 - **最低 API 30**：`mdns-sd` 依赖的 `if_addrs` 需要 bionic 的 `getifaddrs`（API 30 起提供）；这与存储模型选择 `MANAGE_EXTERNAL_STORAGE`（同样 API 30 起）一致；
 - `--platform` 不能写成 `-p`（`-p` 是 `--package`，cargo-ndk 会直接 panic）；
 - 需要 `ANDROID_HOME` 与 `ANDROID_NDK_HOME`，两者已写入用户环境变量。
+
+### T1 验证据（`tools/t1-spike`，一次性）
+
+Slint 走 Android 后端时必须带 Skia 预编译包（`i-slint-renderer-skia`）；本机直连 GitHub 下载会被重置，
+先用代理把对应 `skia-binaries-<key>.tar.gz` 取到本地，再用 `SKIA_BINARIES_URL` 指向本地 HTTP 服务即可，
+**不要**设 `FORCE_SKIA_BINARIES_DOWNLOAD`（它走 `git rev-parse` 分支，crates.io 源码包没有 `.git`，会退回全量编译 Skia）。
+
+```bash
+export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+export SKIA_BINARIES_URL='http://127.0.0.1:8765/{tag}/skia-binaries-{key}.tar.gz'
+export RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'   # NDK r27 默认 4 KB
+cargo apk build --lib    # → tools/t1-spike/target/debug/apk/localsync-t1.apk
+```
+
+`android-build` 在部分环境找不到 SDK 平台，需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`；
+`cargo apk` 已安装（0.10.0），设备侧辅助见 `tools/t1-spike/README.md`。
 
 ## 三、门禁命令
 
@@ -245,6 +263,44 @@ cargo ndk -t armeabi-v7a --platform 30 build -p localsync-cli
 
 - `sdkmanager` 走本机 7897 代理会报 `IO exception while downloading manifest` / `unknown archive`，**直连**（不带 `--proxy`）正常；
 - `cargo-ndk` 的 `-p` 是 `--package`，平台级别必须用 `--platform`。
+
+### T1 真机验收（2026-12-04）
+
+设备：vivo V2352A（PD2352），Android 16 / API 36 / arm64-v8a / 系统页大小 4096 / SELinux Enforcing。
+
+验证据：`tools/t1-spike`（Slint 探针）与 `tools/t1-spike/notify-app`（Java 通知 / 前台服务探针）。
+两者都是**独立工程**，不参与 `cargo test --workspace` 与主门禁。
+
+```bash
+# Slint 探针（首次构建需要 Skia 预编译包，见上一节）
+cd tools/t1-spike
+./run-on-device.sh install       # 安装、授权全文件访问、启动
+./run-on-device.sh report        # 读应用专属目录的 probe-report.txt
+./run-on-device.sh external      # 监听期间制造跨进程事件
+./run-on-device.sh screenshot    # 截图取证
+
+# 通知 / 前台服务探针（javac + d8 + aapt2 + apksigner，不经 Gradle）
+cd notify-app && ./build.sh      # → out/t1notify.apk
+adb install -r -t out/t1notify.apk
+adb shell pm grant dev.localsync.t1notify android.permission.POST_NOTIFICATIONS
+adb shell am start -n dev.localsync.t1notify/.MainActivity
+```
+
+结果：
+
+| 项 | 结果 |
+| --- | --- |
+| Slint 应用启动 / 中文渲染 | 通过；界面与日志中文无缺字 |
+| 中文 IME | 通过；输入法弹出、输入连接正常，中文与 ASCII 均回传 Rust |
+| mtime / `utimensat` | 通过；整秒 / 毫秒 / 纳秒三个目标值均 `0 ns` 差（FUSE 未截断） |
+| `MANAGE_EXTERNAL_STORAGE` | 通过；应用直接写入 `/sdcard/LocalSyncT1` |
+| inotify（`platform::watch`） | 通过；跨进程 create / rename / mkdir / delete 均上报；1000 子目录下深层写入全部命中，建立耗时 2452 ms |
+| 通知 + `contentIntent` | 通过；通知展示，点击回到应用 |
+| 前台服务（`dataSync`） | 通过；`isForeground=true`，常驻通知存在，45 秒后停止并移除 |
+| 16 KB 页面对齐 | 通过（仅 ELF）；`.so` 4 个 `LOAD` 段均为 `0x4000` |
+
+边界：设备页大小 4 KB，未在 16 KB 页真机运行；`max_user_watches` 不可读（SELinux），绝对上限未测，
+监听漏报依赖既有的全扫兜底；通知验证用 Java，Kotlin 胶水留到 M8。
 
 ## 九、局域网双机实测清单（M1）
 
