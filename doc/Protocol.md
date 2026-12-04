@@ -130,6 +130,27 @@ A: 读 HelloAck     B: 读 HelloAck
 | `digest` | `Option<Digest>` | 源端当前代数清单摘要；尚未扫描出清单时为 `None` |
 | `state` | `MappingState` | `Active = 0`、`GrantRevoked = 1`（降级显示） |
 
+### 映射发现与对账（M3）
+
+`MappingsListing` 是**创建方视角的完整集合**：只包含本端创建（`origin = 0`）的映射，一条响应即全量，不分页。
+
+方向与权威：
+
+- 每条映射由创建端生成 `mapping_id` 并拥有 `mode`；对端只拥有自己的 `local_root` 与是否接受；
+- `generation` / `digest` 是发送方本机目录（即源端）的当前值；非创建端的值通过 `ManifestOpen` 的响应获得，不在列表里；
+- `state` 是发送方对本对端的授权状态：授权撤销后映射仍出现在列表里并标为 `GrantRevoked`，**不得**靠“列表缺失”推断撤销；
+- 接收方只对“从对端学来的映射”（本机 `origin = 1`）对账：未知 `mapping_id` → 建待接受行；已知 → 更新 `mode` / `peer_generation` / `peer_digest`；
+- 完整列表里缺失的 `origin = 1` 行：`missing_listings += 1`，连续两次缺失才删除；再次出现则清零。待接受（`accepted = 0`）的行缺失可立即删除；
+- 列表必须在一次事务内读取；读取失败、连接中断或收到 `Fault` 时整轮作废，不做任何增删；
+- 非创建端不得单方删除映射：本地删掉对端创建的映射，只会在下一次对账时被重建为待接受。
+
+请求与响应：
+
+- 同一方向上同时最多一个未完成请求；`MappingsListing`、`Manifest*`、`FileAccept` 等响应必须与当前请求匹配；
+- `Fault` / `Bye` / `ChangesHint` / `PairConfirm` 是事件，可随时到达，不占用请求槽；
+- 收到不属于当前请求的响应视为协议错误，立即断连；
+- 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表。
+
 **协议里没有"写入对方目录"的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
 
 ## 四、清单

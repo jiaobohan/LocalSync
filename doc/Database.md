@@ -8,7 +8,7 @@
 | --- | --- |
 | 引擎 | SQLite 3（`rusqlite` bundled） |
 | PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
-| schema 版本 | `PRAGMA user_version`（当前 `1`），不额外建 meta 表 |
+| schema 版本 | `PRAGMA user_version`（当前 `1`；M3 映射对账引入 `2`，见第四节） |
 | 表选项 | `STRICT`（列类型受检）+ 主键单列的普通表；`WITHOUT ROWID` 用于纯键值缓存表 |
 | 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
 | 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
@@ -70,6 +70,14 @@ CREATE TABLE grants (
 
 授权是本地安全边界：**只在本机存在，不镜像到对端**。撤销后对端看到的映射降级为 `GrantRevoked`。
 
+**与映射的联动（M3）**：
+
+- 创建映射时，同事务为本端 `local_root` 创建或复用对目标对端的 `grant`（暴露该目录）；
+- 接受映射（`accepted` 0→1）时，同事务为本端所选 `local_root` 创建或复用对创建端的 `grant`，使创建端也能反向拉取；
+- 复用同 `(peer_device_id, root_path)` 的现有行；若已撤销，清 `revoked_at` 重新启用（M3 不保留同一目录的多次授予 / 撤销历史）；
+- 删除映射时，同事务把对应 `grant` 置 `revoked_at`（保留行做审计），不物理删除；
+- 撤销授权不删除映射，只让对端看到 `GrantRevoked`。
+
 ### 3. `mappings` — 映射（半镜像）
 
 ```sql
@@ -84,7 +92,11 @@ CREATE TABLE mappings (
     peer_generation  INTEGER NOT NULL DEFAULT 0,
     peer_digest      BLOB    CHECK (peer_digest IS NULL OR length(peer_digest) = 32),
     created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL
+    updated_at       INTEGER NOT NULL,
+    -- M3（schema v2）新增：只追加，迁移见第四节
+    origin           INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1)),
+    accepted         INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1)),
+    missing_listings INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
@@ -95,14 +107,24 @@ CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
 | `mapping_id` | 是 | 创建端随机生成，双端同值 |
 | `peer_device_id` | 是 | 对端设备 |
 | `default_mode` | 是 | `0 = 宽松`（默认）、`1 = 严格`；单次同步可临时覆盖，不写回 |
-| `local_root` | 否 | 本机目录绝对路径；对端看到的是它自己的本地路径 |
-| `grant_id` | 否 | 本机对端的授权；`NULL` = 授权已撤销 → 对端显示降级 |
+| `local_root` | 否 | 本机目录绝对路径；`accepted = 0` 时为空字节（尚未选择）；对端看到的是它自己的本地路径 |
+| `grant_id` | 否 | 本机对创建端的授权；待接受行为 `NULL`；撤销写 `grants.revoked_at`，不置 `NULL`（v1 遗留的 `NULL` 视为已撤销） |
 | `generation` | 否 | **本机目录**的代数，内容变更时递增 |
 | `manifest_digest` | 否 | **本机目录**当前代数的清单摘要 |
 | `peer_generation` | 缓存 | 对端上次报告的代数，仅用于"代数未变则跳过清单交换" |
 | `peer_digest` | 缓存 | 对端上次报告的摘要 |
+| `origin` | 否 | `0 = 本端创建`、`1 = 对端创建`；只有 `origin = 0` 的行进入 `MappingsListing` |
+| `accepted` | 否 | `0 = 待接受`（本地目录未选）、`1 = 已接受`；只有已接受的行参与扫描与同步 |
+| `missing_listings` | 否 | `origin = 1` 的行连续多少次完整列表缺失；`>= 2` 才删除，见到即清零 |
 
-镜像字段的冲突收敛在 M3 定案（同一次会话内由发起方提议、双方确认后写入，**不以设备时钟做 LWW**）。缓存列不具权威性：丢弃后只是多走一次清单交换。
+镜像字段的权威方是**创建端**（`origin = 0` 的那台）：
+
+- `default_mode` 只由创建端修改；对端收到列表后只读应用，不本地改写；
+- `generation` / `manifest_digest` 描述本机目录，永远属于本端，不从对端列表覆盖；
+- `peer_generation` / `peer_digest` 是缓存，来源是对端列表或 `ManifestOpen` 响应，丢弃只多走一次清单交换；
+- 不以设备时钟做 LWW。
+
+不变量（由 `store` 校验，DDL 无法表达跨列约束）：`accepted = 0 ⇒ local_root` 为空字节且 `grant_id` 为 `NULL`；`accepted = 1 ⇒ local_root` 非空。已接受行的 `grant_id` 为 `NULL` 时视为授权已撤销（仅兼容 v1 数据；新代码用 `revoked_at` 表达撤销）。
 
 ### 4. `hash_cache` — 哈希缓存
 
@@ -219,6 +241,10 @@ CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored
 | 拉取落盘 | 文件原子替换 → `sync_state` upsert → `sync_log` 计数更新，三者同事务 |
 | 删除入回收站 | 文件移动成功 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
 | 会话开始 / 结束 | 开始写 `status = 0` 行；结束写 `finished_at` 与 `status`、`verify_diff` |
+| 映射对账 | `mappings` 的增 / 删 / 镜像字段更新与 `missing_listings` 计数同事务；一轮完整列表一次提交 |
+| 创建映射 | `mappings` 插入与 `grants` 创建 / 启用、`grant_id` 回填，同事务 |
+| 接受映射 | `mappings.local_root` + `accepted = 1` + `grant_id` 与 `grants` 创建 / 启用，同事务 |
+| 删除映射 | `mappings` 删除与对应 `grants.revoked_at` 置位，同事务 |
 
 WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖上表的补记规则与原子写，不依赖日志模式。
 
@@ -228,6 +254,17 @@ WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢�
 - 只增列 / 加表，不删列、不改列类型；删除数据用标记列为宜（如 `revoked_at`）；
 - 迁移必须在单事务内完成，失败回滚且保留原 `user_version`；
 - `hash_cache` 与 `sync_state` 是可重建数据：结构不兼容时允许直接清空重建（代价是重扫重哈希），但 `devices`、`grants`、`mappings`、`trash_index` 必须保留。
+
+### v1 → v2（M3）
+
+```sql
+ALTER TABLE mappings ADD COLUMN origin INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1));
+ALTER TABLE mappings ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1));
+ALTER TABLE mappings ADD COLUMN missing_listings INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 2;
+```
+
+旧行按“本端创建、已接受、无缺失”回填（默认值即此意）；迁移在单事务内完成，失败回滚并保留 `user_version = 1`。
 
 ## 五、归属与边界
 
