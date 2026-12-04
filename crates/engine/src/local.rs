@@ -31,6 +31,8 @@ pub struct LocalSnapshot {
     pub digest: Digest,
     /// 条目（按路径字节升序，已剔除碰撞键）。
     pub entries: Arc<Vec<ManifestEntry>>,
+    /// 归一化键 → 条目下标，服务端按 `FileOpen.path` 定位用。
+    pub(crate) index: HashMap<PathKey, usize>,
     /// 文件总字节数。
     pub total_bytes: u64,
     /// 本机视图是否完整。
@@ -48,6 +50,14 @@ pub struct LocalSnapshot {
 }
 
 impl LocalSnapshot {
+    /// 按归一化键查条目。
+    #[must_use]
+    pub fn entry(&self, key: &PathKey) -> Option<&ManifestEntry> {
+        self.index
+            .get(key)
+            .and_then(|position| self.entries.get(*position))
+    }
+
     /// 清单头。
     #[must_use]
     pub fn header(&self) -> ManifestHeader {

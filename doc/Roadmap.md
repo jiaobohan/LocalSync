@@ -18,7 +18,7 @@
 | M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 已完成（2026-12-04） |
 | M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 已完成（2026-12-04） |
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 已完成（2026-12-04） |
-| M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 未开始 |
+| M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 已完成（2026-12-04） |
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 未开始 |
 | M7 | 桌面 UI | Slint 三平台构建与界面 | L | 未开始 |
 | M8 | Android | 胶水层、前台服务、存储模型 | L | 未开始 |
@@ -185,6 +185,32 @@
 **交付**：断点续传（流内 offset 协商）；跨平台原子替换（Windows 用 `ReplaceFileW` / `MoveFileExW`）；mtime 保留；进度事件；拉取侧七条输入校验；落盘前哈希校验。
 
 **退出标准**：1 GB 文件中断多次后内容完整；强制杀进程后无半文件；路径穿越与保留名 fuzz 全部拒绝。
+
+**进度（2026-12-04，已完成）**：
+
+- 交付落地：
+  - `crates/proto`：数据面帧常量与编解码（`u32` 大端、单帧 1 MiB、零长度与超限拒绝）；
+  - `crates/transport`：`DataStream`，每文件一条双向流，帧读写、FIN、帧边界 EOF 与截断检测；
+  - `crates/platform`：`atomic_replace`（Unix `rename`；Windows `ReplaceFileW`，失败退回 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`）、`set_mtime`、`available_space`（`statvfs` / `GetDiskFreeSpaceExW`）；
+  - `crates/fs`：`PullTarget` 路径校验与父目录链、`FileSink` 临时文件 / 续传前缀重哈希 / 落盘前 BLAKE3 / 原子替换 / mtime、过期临时文件清理、`file_stamp`；
+  - `crates/store`：`sync_log` 开始 / 计数 / 终局 / 启动补记，`commit_pull` 把基线 upsert 与日志计数放进同一事务；
+  - `crates/engine`：`pull_file` / `pull_mapping` / `serve_file`，`FileOpen/Accept/Done/Abort` 编排、续传协商、剩余空间检查、进度回调；成功拉取写基线，源端按快照与文件戳拒绝已变化文件；
+  - `crates/cli`：`pull` 子命令、`RESUME_OFFSET` 能力位、启动时把进行中会话补记为 `interrupted`。
+- 退出门槛证据：
+  - 1 GB 中断多次：`one_gib_interrupted_twice_then_completes` 在 64 MiB / 128 MiB 两次断开，第三次从临时文件续传至 1 GiB，`cmp` 与源文件一致；自动化用时 8.5s；
+  - 强制杀进程：双进程 CLI 实测，传输约 223 MiB 时 `kill -9` 拉取端 → 目标路径不存在，临时文件 225 MiB 保留 → 重启 `pull` 从该长度续传，`cmp` 通过；下次启动把上次 `sync_log` 补记为 `3 / interrupted`；
+  - 路径穿越与保留名：2000 条伪随机路径 + 结构非法路径 + 符号链接父目录 + Windows 保留名 / ADS / 尾随点 + 根级 `.localsync/`，全部拒绝或落在映射根内，无一逃逸；
+  - 数据面：帧顺序、1 MiB 帧、独立流、零长度 / 超限拒绝；
+  - 原子落盘：目标存在 / 不存在、哈希不符删除临时文件且保留旧目标、mtime 往返、续传前缀重哈希；
+  - 端到端：新增文件 / 空文件 / 目录 / mtime / 基线正确，第二轮零拉取；断线后目标无半文件、临时文件保留并续传成功。
+- 门禁：`cargo fmt --check` / `clippy --workspace --all-targets -D warnings` / `test --workspace`（240 passed / 1 ignored）/ `build --all-targets` 全绿。
+- 已知边界：
+  - M5 只执行安全的 `Pull`（源端有、本机无）；覆盖、严格删除、冲突三选项需要回收站，归 M6，CLI 打印 `deferred_*` / `pending`，不静默覆盖；
+  - 文件传输串行执行（单文件一条流）；任务队列与有限并发归 M6 会话调度；
+  - `pull_mapping` 在暂存校验后把条目一次性交给 `diff`（M6 改按批从暂存表取）；
+  - 临时文件固定放在 `.localsync/tmp`，与目标跨卷时替换失败（目标保持旧内容、临时文件保留）；
+  - 目录条目不保留 mtime，只保证文件 mtime；
+  - 真实强杀是手工 CLI 验收，自动化测试用断开连接模拟同一磁盘状态。
 
 ### M6 同步模式（M）
 

@@ -6,6 +6,7 @@
 //! - `serve`：广告 + 接收连接 + 信任校验 + 映射对账 / 清单服务；
 //! - `connect --to <ip:port | 16 位十六进制前缀>`：发现 / 直连 + 映射对账，
 //!   可 `--fetch` 拉取清单，断线后按指数退避自动重连；
+//! - `pull`：连接已配对设备，拉取一条映射（M5：安全的新增 / 续传）；
 //! - `pair`：短码配对（`--to` 主动拨号，`--wait` 等待入站）；
 //! - `mapping`：本地映射管理（M3）。
 //!
@@ -35,7 +36,7 @@ use localsync_pairing::{
 };
 use localsync_platform::IdentityStore;
 use localsync_proto::{Bye, ByeReason, Capabilities, Fault, FaultCode, Msg, PairConfirm, PeerName};
-use localsync_store::{NewDevice, Store, TrustState};
+use localsync_store::{NewDevice, Store, SyncStatus, TrustState};
 use localsync_transport::{Backoff, PeerEndpoint, Session, SessionInfo};
 use pico_args::Arguments;
 
@@ -47,6 +48,8 @@ LocalSync 联调 CLI
   localsync serve    [--timeout 秒] [--scan] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync connect  --to <ip:port | 设备ID前16位> [--once] [--fetch 映射ID] [--scan]
                      [--fixture-entries N] [--fixture-generation G] [--timeout 秒] [--name 名称] [--data-dir 目录]
+  localsync pull     --to <ip:port | 设备ID前16位> --mapping <映射ID> [--mode loose|strict]
+                     [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync pair     [--to <ip:port | 设备ID前16位>] [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync mapping list [--data-dir 目录]
   localsync mapping scan <映射ID> [--force] [--data-dir 目录]
@@ -59,6 +62,8 @@ LocalSync 联调 CLI
   discover  广告本机并打印发现的设备（默认 10 秒）
   serve     广告并接受入站连接，只服务已配对设备；--timeout 到期退出
   connect   连到已配对设备并握手；默认断线后指数退避重连，--once 成功即退出
+  pull      拉取一条映射：全扫本机、强制取完整清单、执行安全的新增 / 续传；
+            覆盖与严格删除需要回收站，留给 M6（会打印未执行计数）
   pair      短码配对：--to 主动拨号；不带 --to 时等待入站（默认 10 分钟）
   mapping   本地映射管理；scan 扫描本机目录、更新哈希缓存与代数
   --scan    用真实目录扫描提供清单（M4）；缺省时清单来自夹具或为空
@@ -72,6 +77,7 @@ LocalSync 联调 CLI
 fn capabilities() -> Capabilities {
     Capabilities::STREAMING_MANIFEST
         .union(Capabilities::MANIFEST_SKIP)
+        .union(Capabilities::RESUME_OFFSET)
         .union(Capabilities::DIRTY_HINTS)
 }
 
@@ -164,6 +170,7 @@ async fn dispatch() -> Result<(), CliError> {
         "discover" => run_discover(&mut args).await,
         "serve" => run_serve(&mut args).await,
         "connect" => run_connect(&mut args).await,
+        "pull" => run_pull(&mut args).await,
         "pair" => run_pair(&mut args).await,
         "mapping" => mapping::run(&mut args).await,
         other => Err(CliError::Message(format!(
@@ -405,6 +412,174 @@ fn is_connection_closed(error: &localsync_engine::EngineError) -> bool {
                 | localsync_transport::TransportError::ConnectionLost { .. }
         )
     )
+}
+
+async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
+    let target_text: String = args
+        .opt_value_from_str("--to")?
+        .ok_or_else(|| CliError::Message("pull 缺少 --to <ip:port | 设备ID前16位>".to_owned()))?;
+    let mapping_text: String = args
+        .opt_value_from_str("--mapping")?
+        .ok_or_else(|| CliError::Message("pull 缺少 --mapping <映射ID>".to_owned()))?;
+    let mode_override: Option<String> = args.opt_value_from_str("--mode")?;
+    let profile = profile(args)?;
+    let name = peer_name(args)?;
+    let timeout = duration_arg(args, "--timeout")?;
+    let endpoint = Arc::new(PeerEndpoint::bind(
+        load_identity(&profile)?,
+        name,
+        capabilities(),
+        listen_addr(args)?,
+    )?);
+
+    let port = endpoint.local_addr()?.port();
+    let mut discovery = Discovery::start(endpoint.device_id(), port)?;
+    println!("数据目录：{}", profile.data_dir.display());
+
+    let result = async {
+        let (addr, expected_prefix) = resolve_target(&mut discovery, &target_text, timeout).await?;
+        let (session, info) = connect_once(&endpoint, addr).await?;
+        if let Some(prefix) = expected_prefix
+            && session.peer_device_id().as_bytes()[..DEVICE_ID_PREFIX_BYTES] != prefix
+        {
+            return Err(CliError::Message(format!(
+                "对端设备 ID 前缀不符：发现 {prefix:02x?}，握手得到 {}",
+                session.peer_device_id()
+            )));
+        }
+
+        match record_connection(&profile, &session, &info)? {
+            TrustState::Trusted => {}
+            _ => {
+                let hint = "设备尚未配对：请先在两端运行 localsync pair";
+                reject_unauthorized(&session, hint).await;
+                return Err(CliError::Message(hint.to_owned()));
+            }
+        }
+        println!(
+            "已连接：{}（{}），能力 {:?}",
+            info.peer_name, info.peer_device_id, info.capabilities
+        );
+
+        let mapping_id = mapping::parse_mapping_id(&mapping_text)?;
+        let mut engine = Engine::with_scanning(
+            open_store(&profile)?,
+            info.capabilities,
+            localsync_platform::path_style(),
+        );
+        engine.reconcile(&session).await?;
+        let record = engine
+            .mapping(mapping_id)?
+            .ok_or_else(|| CliError::Message(format!("映射 {mapping_id} 不存在")))?;
+        if record.peer_device_id != session.peer_device_id() {
+            return Err(CliError::Message(format!(
+                "映射 {mapping_id} 属于设备 {}，与当前连接 {} 不符",
+                record.peer_device_id,
+                session.peer_device_id()
+            )));
+        }
+        let mode = match mode_override {
+            Some(text) => mapping::parse_mode(Some(text))?,
+            None => record.default_mode,
+        };
+
+        let log_id = engine.store_mut().begin_sync(
+            mapping_id,
+            localsync_engine::generate_session_id()?,
+            *session.peer_device_id().as_bytes(),
+            mode,
+            now_ms(),
+        )?;
+
+        let mut last: Option<(localsync_proto::PathBytes, u64)> = None;
+        let mut progress = |update: localsync_engine::PullProgress| {
+            let percent = update
+                .received
+                .saturating_mul(100)
+                .checked_div(update.total)
+                .unwrap_or(100);
+            let bucket = percent / 10;
+            let changed = last
+                .as_ref()
+                .is_none_or(|(path, seen)| path != &update.path || *seen != bucket);
+            if changed {
+                println!(
+                    "拉取 {}：{percent}%（{}/{}）{}",
+                    update.path.display_lossy(),
+                    update.received,
+                    update.total,
+                    if update.resumed_from > 0 {
+                        format!("，从 {} 续传", update.resumed_from)
+                    } else {
+                        String::new()
+                    }
+                );
+                last = Some((update.path.clone(), bucket));
+            }
+        };
+
+        let result = engine
+            .pull_mapping(
+                &session,
+                mapping_id,
+                mode,
+                &std::collections::HashMap::new(),
+                Some(log_id),
+                &mut progress,
+            )
+            .await;
+
+        match result {
+            Ok(summary) => {
+                let status = if summary.pending > 0
+                    || summary.deferred_overwrites > 0
+                    || summary.deferred_trashes > 0
+                {
+                    SyncStatus::Pending
+                } else {
+                    SyncStatus::Consistent
+                };
+                engine
+                    .store_mut()
+                    .finish_sync(log_id, status, None, None, now_ms())?;
+                println!(
+                    "拉取完成：文件 {}（其中续传 {}）/ 传输 {} 字节 / 新建目录 {}",
+                    summary.pulled_files,
+                    summary.resumed_files,
+                    summary.pulled_bytes,
+                    summary.created_dirs
+                );
+                println!(
+                    "未执行（M6）：覆盖 {} / 严格删除 {} / 待定 {} / 折叠碰撞 {} / 宽松保留 {}",
+                    summary.deferred_overwrites,
+                    summary.deferred_trashes,
+                    summary.pending,
+                    summary.collisions,
+                    summary.retained_local
+                );
+                if summary.deferred_overwrites > 0 || summary.deferred_trashes > 0 {
+                    println!("提示：本轮只执行安全新增；覆盖与删除需要回收站，将在 M6 接入");
+                }
+                finish_session(&session).await;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = engine.store_mut().finish_sync(
+                    log_id,
+                    SyncStatus::Failed,
+                    None,
+                    Some(&error.to_string()),
+                    now_ms(),
+                );
+                session.close();
+                Err(CliError::Engine(error))
+            }
+        }
+    }
+    .await;
+
+    discovery.stop();
+    result
 }
 
 async fn run_pair(args: &mut Arguments) -> Result<(), CliError> {
@@ -773,7 +948,11 @@ fn new_device(info: &SessionInfo) -> NewDevice {
 
 fn open_store(profile: &Profile) -> Result<Store, CliError> {
     std::fs::create_dir_all(&profile.data_dir)?;
-    Ok(Store::open(&profile.db_path)?)
+    let mut store = Store::open(&profile.db_path)?;
+    // 崩溃恢复：本进程启动时，上一次运行遗留的进行中会话一律补记为失败。
+    // 同一数据目录不支持多个并发 CLI 进程；引擎内部只打开一次 Store。
+    store.interrupt_in_progress(now_ms())?;
+    Ok(store)
 }
 
 fn load_identity(profile: &Profile) -> Result<Identity, CliError> {

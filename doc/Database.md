@@ -250,6 +250,13 @@ CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored
 
 WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖上表的补记规则与原子写，不依赖日志模式。
 
+**拉取落盘的实际顺序（M5）**：临时文件写完 → `sync_all` → 哈希校验 → 原子替换目标 → `sync_state` upsert 与 `sync_log.pulled_files/pulled_bytes` 更新在同一事务。
+
+- 替换前崩溃：目标保持旧内容，临时文件保留供续传；
+- 替换后、事务提交前崩溃：目标内容已是新版本，但基线仍是旧值；下一轮按哈希重新判定，不会误删；
+- 启动恢复：`sync_log.status = 0` 的行补记为 `3 / interrupted`，由 CLI 打开数据库时执行；
+- 拉取临时文件位于 `<映射根>/.localsync/tmp/<mapping_id>/`，不属于数据库；超过 30 天未更新的残留文件在下次拉取时清理。
+
 ## 四、迁移与演进
 
 - schema 变更递增 `user_version`，并附升级脚本；

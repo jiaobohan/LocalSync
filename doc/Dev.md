@@ -10,17 +10,19 @@ crates/
 ├── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
 ├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID、私钥重建（M1/M2）
 ├── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁、重连退避、
-│                       TLS exporter 导出（M1/M2）
+│                       TLS exporter 导出、每文件数据流与帧（M1/M2/M5）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
 ├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
 ├── platform/           数据目录、私钥安全存储、路径编解码、根路径归一化、mtime 容差、
-│                       文件监听（inotify / ReadDirectoryChangesW）（M2–M4）
+│                       文件监听（inotify / ReadDirectoryChangesW）、原子替换 / mtime / 剩余空间（M2–M5）
 ├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存、
-│                       哈希缓存与基线（M2–M4）
-├── fs/                 全量扫描、BLAKE3 哈希缓存、规范清单摘要、折叠碰撞（M4）
+│                       哈希缓存与基线、同步记录（M2–M5）
+├── fs/                 全量扫描、BLAKE3 哈希缓存、规范清单摘要、折叠碰撞、
+│                       拉取临时文件 / 原子落盘 / 落盘前校验（M4/M5）
 ├── diff/               四类差异分类、动作矩阵、计划合并与稳定排序（M4）
-├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划（M3/M4）
-└── cli/                双 CLI 联调工具：discover / serve / connect / pair / mapping（M1–M4）
+├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划、
+│                       文件拉取执行器与只读文件源（M3–M5）
+└── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
 ```
 
 尚未开始的 crate（`ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
@@ -72,9 +74,19 @@ M4 的针对性回归：
 
 ```bash
 cargo test -p localsync-diff --offline                       # 判定矩阵 + 计划
-cargo test -p localsync-fs --offline                         # 扫描 / 缓存 / 碰撞
+cargo test -p localsync-fs --offline                         # 扫描 / 缓存 / 碰撞 / 落盘原语
 cargo test -p localsync-engine --test m4_model --offline     # 模型对照 + 幂等 / 收敛
 cargo test -p localsync-engine --test m4_scanning --offline  # 代数 / 监听 / 真实清单
+```
+
+M5 的针对性回归：
+
+```bash
+cargo test -p localsync-transport --test file_stream --offline    # 数据流 / 帧 / 背压
+cargo test -p localsync-platform --offline                        # 原子替换 / mtime / 剩余空间
+cargo test -p localsync-engine --test m5_transfer --offline       # 端到端拉取 / 续传 / 断线
+cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocapture
+                                                                   # 1 GiB 中断两次验收
 ```
 
 `--offline` 只是避免解析时回源，依赖已在缓存时更快；去掉同样可行（代理问题见第七节）。
@@ -99,8 +111,8 @@ cargo test -p localsync-engine --test m4_scanning --offline  # 代数 / 监听 /
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
 | `ring` | 0.17.14 | `pairing`、`engine` | HKDF-SHA256 短码派生；`engine` 用 `SystemRandom` 生成 `mapping_id`；与 `rustls` 的 ring 后端同版本，不新增编译树 |
-| `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI；M4 起还提供 `ReadDirectoryChangesW` / `CancelIoEx` / `CreateEventW`（overlapped 监听）；全仓库唯一 `unsafe` 边界 |
-| `rustix` | 1.1.6（`fs` + `event`） | `platform`（`cfg(unix)`） | M4 的 inotify 监听；安全封装、无 `unsafe`，Linux / Android 同一实现 |
+| `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI；M4 起提供 `ReadDirectoryChangesW` / `CancelIoEx` / `CreateEventW`（overlapped 监听）；M5 起提供 `ReplaceFileW` / `MoveFileExW` / `GetDiskFreeSpaceExW`；全仓库唯一 `unsafe` 边界 |
+| `rustix` | 1.1.6（`fs` + `event`） | `platform`（`cfg(unix)`） | M4 的 inotify 监听；M5 的 `statvfs` 剩余空间探测；安全封装、无 `unsafe`，Linux / Android 同一实现 |
 
 尚未引入：`slint`（M7，`ui`）。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
 
@@ -411,3 +423,58 @@ localsync connect --to 127.0.0.1:47103 --once --fetch <mapping_id> --data-dir D:
 - 清单摘要由夹具提供，接收侧只校验 `Begin` / `End` 一致与计数；规范摘要重算随 M4 `fs` 接入；
 - 10 万条测试验证的是磁盘暂存路径与回环完成，没有做分配器峰值断言；
 - 远端 `GrantRevoked` 当轮可见并计入对账统计，但 schema 无远端状态列，不跨会话持久化。
+
+## 十二、M5 门禁记录
+
+2026-12-04：
+
+```text
+cargo fmt --all -- --check                                   通过
+cargo clippy --workspace --all-targets --offline -D warnings  通过
+cargo test --workspace --offline                              通过（240 passed / 0 failed / 1 ignored）
+cargo build --workspace --all-targets --offline               通过
+cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocapture
+                                                              通过（1 GiB，8.5s）
+```
+
+### 1. 交付分层
+
+- `proto`：数据面帧常量与编解码（`FILE_FRAME_HEADER_BYTES`、`MAX_FILE_CHUNK_BYTES`、零长度 / 超限拒绝）；
+- `transport`：`Session::open_data_stream` / `accept_data_stream`，每文件一条双向流，帧读写、FIN、截断检测；
+- `platform`：`atomic_replace`（Unix `rename`，Windows `ReplaceFileW` → `MoveFileExW` 回退）、`set_mtime`、`available_space`（`statvfs` / `GetDiskFreeSpaceExW`）；
+- `fs`：`PullTarget` 路径校验与父目录链创建、`FileSink` 临时文件 / 续传前缀重哈希 / 落盘前 BLAKE3 / 原子替换 / mtime、过期临时文件清理；
+- `store`：`sync_log` 开始 / 计数 / 终局 / 启动补记，`commit_pull` 把基线 upsert 与日志计数放进同一事务；
+- `engine`：`pull_file` / `pull_mapping` / `serve_file`，`FileOpen/Accept/Done/Abort` 编排、续传协商、剩余空间检查、进度回调；
+- `cli`：`pull` 子命令、`RESUME_OFFSET` 能力位、启动时补记中断会话。
+
+### 2. 退出标准证据
+
+- 1 GiB 中断多次后内容完整：`one_gib_interrupted_twice_then_completes`
+  真实 QUIC，先在第 64 MiB、第 128 MiB 处断开，目标路径始终不存在；第三次从临时文件续传至 1 GiB，
+  `cmp` 与源文件一致；
+- 强制杀进程后无半文件：双进程 CLI 实测，B 端 `pull` 传输 1 GiB 至约 223 MiB 时 `kill -9`；
+  目标 `one-gib.bin` 不存在，`.localsync/tmp/.../<hash>.part` 保留 225 MiB；重启 `pull` 从该长度续传，
+  `cmp` 通过；下一次启动把上次 `sync_log` 补记为 `status = 3 / interrupted`；
+- 路径穿越与保留名：`malicious_paths_never_escape_the_mapping_root`（结构非法路径解码拒绝 + 2000 条伪随机
+  路径，所有可接受路径的落点都在映射根内）、`prepare_rejects_a_symlinked_parent`、
+  `prepare_rejects_windows_reserved_names`（Windows 主机，覆盖 `CON` / `NUL` / `COM1` / ADS / 尾随点）、
+  `prepare_rejects_the_excluded_directory`（根级 `.localsync/` 保留区，含 Windows 大小写变体）；
+- 数据面：`file_stream.rs` 三例（顺序 / 背压 / 独立流 / 零长度与超限拒绝）；
+- 原子落盘与 mtime：`sink_writes_verifies_and_atomically_replaces`、`resume_rehashes_prefix_and_keeps_content`、
+  `hash_mismatch_deletes_temp_and_keeps_target`、`set_mtime_roundtrips_within_filesystem_precision`；
+- 端到端：`pull_creates_files_directories_mtime_and_baselines`（内容 / 空文件 / 目录 / mtime / 基线 / 第二轮零拉取）、
+  `resumed_pull_reuses_temp_prefix_and_verifies_full_hash`、`interrupted_pull_leaves_no_half_target_and_resumes`。
+
+### 3. 已知限制
+
+- M5 只执行安全的 `Pull`（源端有、本机无）；覆盖、严格删除、冲突三选项需要回收站，归 M6，
+  CLI 会打印 `deferred_overwrites` / `deferred_trashes` / `pending`，不会静默覆盖；
+- 文件传输串行执行（单文件一条流）；任务队列与有限并发归 M6 会话调度；
+- `pull_mapping` 在清单暂存校验完成后把条目一次性交出给 `diff`；百万条清单会占用相应内存，
+  按批从暂存表取归 M6；
+- 临时文件固定放在 `.localsync/tmp`，与目标跨卷时原子替换会失败（目标保持旧内容、临时文件保留）；
+  跨卷场景不在 v1 范围；
+- 目录条目不保留 mtime（只创建目录 / 拉取文件）；文件 mtime 按源端值设置；
+- 真实强杀是手工 CLI 验收；自动化测试用断开连接模拟同一磁盘状态（目标未创建、临时文件保留）；
+- 启动补记（`sync_log.status = 0 → 3 / interrupted`）由 CLI 每次打开数据库时执行；同一数据目录不支持并发 CLI 进程，
+  M6 多会话调度时需要把恢复动作收敛到进程启动一次。

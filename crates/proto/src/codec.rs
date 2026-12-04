@@ -16,6 +16,48 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// 长度前缀字节数。
 pub const FRAME_HEADER_BYTES: usize = 4;
 
+/// 文件数据帧头字节数（`u32` 大端长度前缀）。
+pub const FILE_FRAME_HEADER_BYTES: usize = FRAME_HEADER_BYTES;
+
+/// 文件数据帧载荷上限（1 MiB）。
+///
+/// 数据面与控制面分离：文件字节不经过 bincode，只由本长度前缀分帧
+/// （`doc/Protocol.md` 第六节）。上限同时是接收侧的单次分配上界。
+pub const MAX_FILE_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// 编码文件数据帧头。零长度与超过 [`MAX_FILE_CHUNK_BYTES`] 都拒绝。
+pub fn encode_file_frame_header(payload_len: usize) -> Result<[u8; FILE_FRAME_HEADER_BYTES]> {
+    if payload_len == 0 {
+        return Err(ProtoError::EmptyFileFrame);
+    }
+    if payload_len > MAX_FILE_CHUNK_BYTES {
+        return Err(ProtoError::FrameTooLarge {
+            size: payload_len,
+            max: MAX_FILE_CHUNK_BYTES,
+        });
+    }
+    let len = u32::try_from(payload_len).map_err(|_| ProtoError::FrameTooLarge {
+        size: payload_len,
+        max: MAX_FILE_CHUNK_BYTES,
+    })?;
+    Ok(len.to_be_bytes())
+}
+
+/// 解码文件数据帧头，返回载荷长度。
+pub fn decode_file_frame_header(header: [u8; FILE_FRAME_HEADER_BYTES]) -> Result<usize> {
+    let declared = u32::from_be_bytes(header) as usize;
+    if declared == 0 {
+        return Err(ProtoError::EmptyFileFrame);
+    }
+    if declared > MAX_FILE_CHUNK_BYTES {
+        return Err(ProtoError::FrameTooLarge {
+            size: declared,
+            max: MAX_FILE_CHUNK_BYTES,
+        });
+    }
+    Ok(declared)
+}
+
 /// 计算值编码后的字节长度（分块时用来累计块大小）。
 pub fn encoded_len<T: Serialize>(value: &T) -> Result<usize> {
     let bytes = bincode::serde::encode_to_vec(value, bincode::config::standard())?;
@@ -284,6 +326,32 @@ mod tests {
         assert!(matches!(
             decode_frame(&padded),
             Err(ProtoError::TrailingBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn file_frame_header_roundtrips_and_rejects_bad_lengths() {
+        let header = encode_file_frame_header(MAX_FILE_CHUNK_BYTES).unwrap();
+        assert_eq!(
+            decode_file_frame_header(header).unwrap(),
+            MAX_FILE_CHUNK_BYTES
+        );
+
+        assert!(matches!(
+            encode_file_frame_header(0),
+            Err(ProtoError::EmptyFileFrame)
+        ));
+        assert!(matches!(
+            encode_file_frame_header(MAX_FILE_CHUNK_BYTES + 1),
+            Err(ProtoError::FrameTooLarge { .. })
+        ));
+        assert!(matches!(
+            decode_file_frame_header([0, 0, 0, 0]),
+            Err(ProtoError::EmptyFileFrame)
+        ));
+        assert!(matches!(
+            decode_file_frame_header((MAX_FILE_CHUNK_BYTES as u32 + 1).to_be_bytes()),
+            Err(ProtoError::FrameTooLarge { .. })
         ));
     }
 

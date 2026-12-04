@@ -20,8 +20,9 @@ mod error;
 mod local;
 mod manifest;
 mod receiver;
+mod transfer;
 
-pub use engine::{Engine, ManifestOutcome, generate_mapping_id};
+pub use engine::{Engine, ManifestOutcome, generate_mapping_id, generate_session_id};
 pub use error::{EngineError, ManifestSourceError, Result};
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use manifest::{
@@ -29,3 +30,4 @@ pub use manifest::{
     SnapshotStream,
 };
 pub use receiver::ManifestSummary;
+pub use transfer::{PullOutcome, PullProgress, PullSummary};

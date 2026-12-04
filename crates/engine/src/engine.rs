@@ -25,9 +25,9 @@ use localsync_fs::{ScanOptions, ScanReport, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
     Capabilities, ChunkLimits, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
-    ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd, ManifestNotModified, ManifestOpen,
-    MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, PathKey, PathStyle,
-    SyncMode,
+    ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd, ManifestEntry, ManifestNotModified,
+    ManifestOpen, MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, PathKey,
+    PathStyle, SyncMode,
 };
 use localsync_store::{HashCacheEntry, MappingRecord, Store};
 use localsync_transport::Session;
@@ -122,6 +122,18 @@ impl Engine {
     #[must_use]
     pub fn scanning_enabled(&self) -> bool {
         self.scanning.is_some()
+    }
+
+    /// 协商后的能力位。
+    #[must_use]
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    /// 路径归一化风格；未启用扫描时返回 `None`。
+    #[must_use]
+    pub(crate) fn scanning_style(&self) -> Option<PathStyle> {
+        self.scanning.map(|config| config.style)
     }
 
     /// 强制下一次扫描忽略哈希缓存。
@@ -252,11 +264,18 @@ impl Engine {
         self.store
             .set_local_manifest(mapping_id, generation, report.digest, now_ms())?;
 
+        let index = report
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.path.key(config.style), position))
+            .collect();
         let snapshot = LocalSnapshot {
             mapping_id,
             generation,
             digest: report.digest,
             entries: Arc::new(report.entries),
+            index,
             total_bytes: report.total_bytes,
             complete: report.complete,
             collisions: report.collisions.len(),
@@ -567,6 +586,9 @@ impl Engine {
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
                 }
+                Msg::FileOpen(open) => {
+                    self.serve_file(session, open).await?;
+                }
                 Msg::Bye(_) => return Ok(()),
                 Msg::Fault(fault) => {
                     return Err(EngineError::PeerFault {
@@ -590,6 +612,40 @@ impl Engine {
         session: &Session,
         mapping_id: MappingId,
     ) -> Result<ManifestOutcome> {
+        let (outcome, _) = self
+            .fetch_manifest_inner(session, mapping_id, false, false)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// 强制拉取完整清单并保留条目，供 M5 的差异计划 / 拉取使用。
+    ///
+    /// 不使用 `MANIFEST_SKIP`：拉取必须拿到具体条目，不能拿上次摘要跳过。
+    /// 清单仍经磁盘暂存，条目在完整校验通过后一次性返回（`pull_mapping` 需要
+    /// 交给 `diff`；M6 会改为按批从暂存表取）。
+    pub async fn fetch_manifest_with_entries(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+    ) -> Result<(ManifestSummary, Vec<ManifestEntry>)> {
+        let (outcome, entries) = self
+            .fetch_manifest_inner(session, mapping_id, true, true)
+            .await?;
+        match outcome {
+            ManifestOutcome::Received(summary) => Ok((summary, entries)),
+            ManifestOutcome::NotModified { .. } => Err(EngineError::Protocol(
+                "请求完整清单却收到 ManifestNotModified".to_owned(),
+            )),
+        }
+    }
+
+    async fn fetch_manifest_inner(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        force_full: bool,
+        collect_entries: bool,
+    ) -> Result<(ManifestOutcome, Vec<ManifestEntry>)> {
         let mapping = self
             .store
             .mapping(mapping_id)?
@@ -605,10 +661,14 @@ impl Engine {
             return Err(EngineError::UnauthorizedMapping(mapping_id));
         }
 
-        let known = mapping
-            .peer_digest
-            .filter(|digest| self.received_manifests.get(&mapping_id) == Some(digest))
-            .map(|digest| (mapping.peer_generation, digest));
+        let known = if force_full {
+            None
+        } else {
+            mapping
+                .peer_digest
+                .filter(|digest| self.received_manifests.get(&mapping_id) == Some(digest))
+                .map(|digest| (mapping.peer_generation, digest))
+        };
         session
             .send_message(&Msg::ManifestOpen(ManifestOpen {
                 mapping_id,
@@ -636,10 +696,13 @@ impl Engine {
                         digest,
                         now_ms(),
                     )?;
-                    return Ok(ManifestOutcome::NotModified {
-                        generation: not_modified.generation,
-                        digest,
-                    });
+                    return Ok((
+                        ManifestOutcome::NotModified {
+                            generation: not_modified.generation,
+                            digest,
+                        },
+                        Vec::new(),
+                    ));
                 }
                 Msg::ManifestBegin(begin) => {
                     if begin.mapping_id != mapping_id {
@@ -649,7 +712,9 @@ impl Engine {
                         )));
                     }
                     let receiver = ManifestReceiver::begin(&begin)?;
-                    return self.receive_manifest(session, mapping_id, receiver).await;
+                    return self
+                        .receive_manifest(session, mapping_id, receiver, collect_entries)
+                        .await;
                 }
                 Msg::Fault(fault) => {
                     return Err(EngineError::PeerFault {
@@ -682,7 +747,8 @@ impl Engine {
         session: &Session,
         mapping_id: MappingId,
         mut receiver: ManifestReceiver,
-    ) -> Result<ManifestOutcome> {
+        collect_entries: bool,
+    ) -> Result<(ManifestOutcome, Vec<ManifestEntry>)> {
         loop {
             let message = session.recv_message().await?;
             match message {
@@ -690,7 +756,11 @@ impl Engine {
                     receiver.push(&chunk)?;
                 }
                 Msg::ManifestEnd(end) => {
-                    let summary = receiver.finish(&end)?;
+                    let (summary, entries) = if collect_entries {
+                        receiver.finish_with_entries(&end)?
+                    } else {
+                        (receiver.finish(&end)?, Vec::new())
+                    };
                     self.store.set_peer_manifest(
                         mapping_id,
                         summary.generation,
@@ -698,7 +768,7 @@ impl Engine {
                         now_ms(),
                     )?;
                     self.received_manifests.insert(mapping_id, summary.digest);
-                    return Ok(ManifestOutcome::Received(summary));
+                    return Ok((ManifestOutcome::Received(summary), entries));
                 }
                 Msg::Fault(fault) => {
                     return Err(EngineError::PeerFault {
@@ -726,7 +796,11 @@ impl Engine {
         }
     }
 
-    async fn serve_manifest(&mut self, session: &Session, open: ManifestOpen) -> Result<()> {
+    pub(crate) async fn serve_manifest(
+        &mut self,
+        session: &Session,
+        open: ManifestOpen,
+    ) -> Result<()> {
         let mapping_id = open.mapping_id;
         let Some(mapping) = self.store.mapping(mapping_id)? else {
             return send_fault(
@@ -883,12 +957,23 @@ async fn send_fault(session: &Session, code: FaultCode, detail: &str) -> Result<
 }
 
 pub fn generate_mapping_id() -> Result<MappingId> {
+    let mut bytes = [0_u8; 16];
+    random_bytes(&mut bytes)?;
+    Ok(MappingId::from_bytes(bytes))
+}
+
+/// 生成随机会话 ID（`sync_log.session_id`）。
+pub fn generate_session_id() -> Result<localsync_proto::SessionId> {
+    let mut bytes = [0_u8; 16];
+    random_bytes(&mut bytes)?;
+    Ok(localsync_proto::SessionId::from_bytes(bytes))
+}
+
+fn random_bytes(bytes: &mut [u8]) -> Result<()> {
     use ring::rand::SecureRandom as _;
 
     let random = ring::rand::SystemRandom::new();
-    let mut bytes = [0_u8; 16];
-    random.fill(&mut bytes).map_err(|_| EngineError::Random)?;
-    Ok(MappingId::from_bytes(bytes))
+    random.fill(bytes).map_err(|_| EngineError::Random)
 }
 
 fn now_ms() -> i64 {
@@ -898,7 +983,7 @@ fn now_ms() -> i64 {
     }
 }
 
-fn truncate_detail(detail: &str) -> String {
+pub(crate) fn truncate_detail(detail: &str) -> String {
     let mut end = 0;
     for (index, character) in detail.char_indices() {
         let next = index + character.len_utf8();

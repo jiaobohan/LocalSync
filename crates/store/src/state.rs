@@ -83,32 +83,50 @@ impl Store {
         path_key: &[u8],
         record: &BaselineRecord,
     ) -> Result<()> {
-        let status = match record.status {
-            BaselineStatus::Synced => 0_i64,
-            BaselineStatus::Pending => 1_i64,
-        };
-        self.connection.execute(
-            "INSERT INTO sync_state
-                 (mapping_id, path_key, size, mtime_ns, hash, synced_at, status, pending_since)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (mapping_id, path_key) DO UPDATE SET
-                 size = excluded.size,
-                 mtime_ns = excluded.mtime_ns,
-                 hash = excluded.hash,
-                 synced_at = excluded.synced_at,
-                 status = excluded.status,
-                 pending_since = excluded.pending_since",
-            params![
-                mapping_id.as_bytes().to_vec(),
-                path_key,
-                i64::try_from(record.size).map_err(|_| size_out_of_range())?,
-                record.mtime_ns,
-                record.hash.as_bytes().to_vec(),
-                record.synced_at,
-                status,
-                record.pending_since,
-            ],
-        )?;
+        upsert_baseline(&self.connection, mapping_id, path_key, record)
+    }
+
+    /// 拉取落盘事务：基线 upsert 与 `sync_log` 计数同事务。
+    ///
+    /// 调用前文件必须已经原子替换成功；本方法只持久化结果。`log_id` 非空时
+    /// 该行必须仍在进行中，否则整笔回滚（防止计数写到已结束的会话）。
+    pub fn commit_pull(
+        &mut self,
+        mapping_id: MappingId,
+        path_key: &[u8],
+        record: &BaselineRecord,
+        log_id: Option<crate::SyncLogId>,
+        transferred_bytes: u64,
+    ) -> Result<()> {
+        if record.status != BaselineStatus::Synced {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: "拉取落盘只能写入一致基线".to_owned(),
+            });
+        }
+
+        let tx = self.connection.transaction()?;
+        upsert_baseline(&tx, mapping_id, path_key, record)?;
+        if let Some(log_id) = log_id {
+            let bytes =
+                i64::try_from(transferred_bytes).map_err(|_| StoreError::InvalidMappingField {
+                    field: "sync_log.pulled_bytes",
+                    detail: "超出 SQLite INTEGER 范围".to_owned(),
+                })?;
+            let changed = tx.execute(
+                "UPDATE sync_log
+                    SET pulled_files = pulled_files + 1,
+                        pulled_bytes = pulled_bytes + ?2
+                  WHERE log_id = ?1 AND status = 0",
+                params![log_id.get(), bytes],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::UnknownSyncLog {
+                    log_id: log_id.get(),
+                });
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -160,6 +178,41 @@ impl Store {
             [mapping_id.as_bytes().to_vec()],
         )?)
     }
+}
+
+fn upsert_baseline(
+    connection: &rusqlite::Connection,
+    mapping_id: MappingId,
+    path_key: &[u8],
+    record: &BaselineRecord,
+) -> Result<()> {
+    let status = match record.status {
+        BaselineStatus::Synced => 0_i64,
+        BaselineStatus::Pending => 1_i64,
+    };
+    connection.execute(
+        "INSERT INTO sync_state
+             (mapping_id, path_key, size, mtime_ns, hash, synced_at, status, pending_since)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (mapping_id, path_key) DO UPDATE SET
+             size = excluded.size,
+             mtime_ns = excluded.mtime_ns,
+             hash = excluded.hash,
+             synced_at = excluded.synced_at,
+             status = excluded.status,
+             pending_since = excluded.pending_since",
+        params![
+            mapping_id.as_bytes().to_vec(),
+            path_key,
+            i64::try_from(record.size).map_err(|_| size_out_of_range())?,
+            record.mtime_ns,
+            record.hash.as_bytes().to_vec(),
+            record.synced_at,
+            status,
+            record.pending_since,
+        ],
+    )?;
+    Ok(())
 }
 
 fn map_record(row: &Row<'_>, base: usize) -> rusqlite::Result<BaselineRecord> {

@@ -18,6 +18,7 @@ mod path;
 mod roots;
 mod secure;
 mod storage;
+mod transfer;
 mod watch;
 
 pub use path::{decode_path, decode_relative_path, encode_path, encode_relative_path};
@@ -26,6 +27,7 @@ pub use roots::{
     root_bytes, root_from_bytes, root_key, roots_overlap,
 };
 pub use storage::{IdentityStore, KEY_FILE_NAME};
+pub use transfer::{atomic_replace, available_space, requires_windows_compat, set_mtime};
 pub use watch::{WATCH_FALLBACK_INTERVAL, Watcher, watch};
 
 use std::path::PathBuf;
@@ -84,6 +86,9 @@ pub enum PlatformError {
 
     #[error("文件监听不可用：{detail}")]
     WatchUnavailable { detail: String },
+
+    #[error("时间戳超出可表示范围：{value}")]
+    InvalidTimestamp { value: i64 },
 
     #[error("协议路径：{0}")]
     Proto(#[from] localsync_proto::ProtoError),

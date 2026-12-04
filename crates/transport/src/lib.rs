@@ -17,7 +17,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod backoff;
+mod file;
 pub mod tls;
+
+pub use file::DataStream;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -84,6 +87,12 @@ pub enum TransportError {
 
     #[error("帧过大：{size} 字节 > 上限 {max} 字节")]
     FrameTooLarge { size: usize, max: usize },
+
+    #[error("文件数据帧不完整：需要 {expected} 字节，实际 {actual} 字节")]
+    TruncatedFileFrame { expected: usize, actual: usize },
+
+    #[error("数据流已关闭")]
+    StreamClosed,
 
     #[error("会话未握手或控制流已关闭")]
     ControlChannelUnavailable,
@@ -366,6 +375,26 @@ impl Session {
     #[must_use]
     pub fn remote_address(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+
+    /// 打开一条文件数据流（源端发送文件字节）。
+    pub async fn open_data_stream(&self) -> Result<DataStream> {
+        let (send, recv) = self
+            .connection
+            .open_bi()
+            .await
+            .map_err(TransportError::connection_lost)?;
+        Ok(DataStream::new(send, recv))
+    }
+
+    /// 接受对端打开的文件数据流（拉取方接收文件字节）。
+    pub async fn accept_data_stream(&self) -> Result<DataStream> {
+        let (send, recv) = self
+            .connection
+            .accept_bi()
+            .await
+            .map_err(TransportError::connection_lost)?;
+        Ok(DataStream::new(send, recv))
     }
 
     /// 等待连接关闭（正常断开、超时或对端主动关闭都返回）。

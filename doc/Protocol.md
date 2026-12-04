@@ -247,16 +247,43 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 | 5. 大小上限与剩余空间 | `engine` | M5 落盘前 |
 | 6. 条目数与总字节上限 | `proto`（分块）+ `engine`（总量） | 第四节分块上限表、第四节 `ManifestBegin` 字段 |
 | 7. 落盘前哈希校验 | `fs` | M5 |
+| 根级 `.localsync/` 不得作为拉取目标 | `fs` | `PullTarget`，按平台路径风格拒绝 |
 
-## 六、数据面帧（M5 定义）
+## 六、数据面（M5）
 
-以下内容在 M0 只做规格预留，不在 `proto` 实现：
+### 流与帧
 
-- 每条文件流的前 4 字节为 `u32` 大端 `payload_len`，随后是文件字节；
-- `FileOpen` 协商后由源端先发 `FileAccept`，`offset` 表示从文件第几字节开始发；
-- 有 `RESUME_OFFSET` 时拉取方按已有临时文件长度请求续传，无该能力时 `offset` 恒为 0；
-- 流结束由 `FileDone` 标记，字节数与 `FileAccept.total_size - offset` 不符即失败；
-- 任何中止都先发 `FileAbort` 再关流。
+- 每文件一条双向流：源端（发送方）打开，拉取方接受；控制流只交换 `FileOpen/Accept/Done/Abort`；
+- 每条流由连续帧组成：前 4 字节为 `u32` 大端 `payload_len`，随后是 `payload_len` 字节文件内容；
+- `payload_len ∈ [1, 1 MiB]`（`proto::MAX_FILE_CHUNK_BYTES`）。0 或超限即协议错误；
+- 帧头或载荷中途 EOF 即传输错误，不得当作文件结束；
+- 所有帧写完后发送 QUIC FIN（流边界）；FIN 只能出现在帧边界；
+- 文件字节不经过 bincode，控制流上的资产字段不包含文件内容。
+
+### 时序
+
+1. 拉取方发 `FileOpen { mapping_id, path, known_size }`；
+2. 源端校验授权、路径、清单条目与文件元数据（大小 / mtime）；失败回 `FileAbort`（授权问题可用 `Fault`）；
+3. 源端先打开源文件与数据流，再回 `FileAccept { offset, total_size, mtime_ns, digest }`；
+4. 源端从 `offset` 开始发送数据帧，最后发 FIN；
+5. 拉取方读到 EOF 后校验总长与**整文件** BLAKE3（续传时必须重读临时文件前缀），通过后原子替换目标，再发 `FileDone { received_bytes }`；
+6. 任意失败先发 `FileAbort`，再关数据流。`FileAbort` 可出现在 `FileAccept` 之前或数据流期间。
+
+### 续传
+
+- 拉取方仅在双方协商出 `RESUME_OFFSET` 且本端存在临时文件时，才把 `known_size = 临时文件长度` 发给源端；否则 `None`；
+- 源端只能回 `offset = known_size` 或 `offset = 0`（从头开始），且 `offset <= total_size`；
+- 拉取方收到 0 必须截断临时文件；收到非零 `offset` 必须确认临时文件长度等于 `offset`，并把该前缀重读进整文件哈希；
+- `FileAccept.digest` 是整文件哈希，不是剩余部分；
+- 续传前缀与源端内容不符由整文件哈希发现：拉取方删除临时文件，并在同一会话内从头重试一次；仍失败则本文件失败；
+- 临时文件位置、命名与过期清理是**本机实现**（见 `doc/Design.md` / `doc/Database.md`），协议不定义。
+
+### 确认与中止
+
+- `FileDone` 由**拉取方**在哈希校验通过且目标已原子替换后发送，`received_bytes = total_size - offset`；源端校验该值，不符即协议错误；
+- `FileAbort` 可由任一端发送；接收方结束当前文件，但**不结束会话**（只有控制级 `Fault` / `Bye` 结束会话）；
+- 控制流同一方向仍最多一个未完成请求：未收到 `FileAccept` / `FileAbort` 前不得再发下一条 `FileOpen`；
+- 连接中断时，拉取方保留临时文件供下次续传，目标路径不会出现半文件。
 
 ## 七、错误码
 

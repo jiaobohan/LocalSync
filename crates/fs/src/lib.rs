@@ -14,9 +14,14 @@
 
 mod digest;
 mod scan;
+mod transfer;
 
 pub use digest::{ManifestDigest, digest_entries};
 pub use scan::{
-    CachedHash, FsError, HashCache, HashStats, ScanCollision, ScanIssue, ScanIssueKind,
-    ScanOptions, ScanReport, scan,
+    CachedHash, FileStamp, FsError, HashCache, HashStats, ScanCollision, ScanIssue, ScanIssueKind,
+    ScanOptions, ScanReport, file_stamp, scan,
+};
+pub use transfer::{
+    FileSink, MAX_FILE_BYTES, PullReceipt, PullTarget, STALE_TEMP_AGE, TEMP_DIR, TEMP_SUFFIX,
+    cleanup_stale_temps, ensure_directory,
 };

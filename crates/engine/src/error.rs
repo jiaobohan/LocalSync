@@ -25,6 +25,9 @@ pub enum EngineError {
     #[error("平台：{0}")]
     Platform(#[from] localsync_platform::PlatformError),
 
+    #[error("IO 错误：{0}")]
+    Io(#[from] std::io::Error),
+
     #[error("清单暂存：{0}")]
     Stage(#[from] StageError),
 
@@ -45,6 +48,18 @@ pub enum EngineError {
 
     #[error("对端返回 {code:?}：{detail}")]
     PeerFault { code: FaultCode, detail: String },
+
+    #[error("对端中止文件传输 {code:?}：{detail}")]
+    PeerFileAbort { code: FaultCode, detail: String },
+
+    #[error("剩余空间不足：需要 {needed} 字节，可用 {available} 字节")]
+    NotEnoughSpace { needed: u64, available: u64 },
+
+    #[error("文件过大：{size} 字节 > 上限 {max} 字节")]
+    FileTooLarge { size: u64, max: u64 },
+
+    #[error("传输状态非法：{detail}")]
+    TransferState { detail: String },
 
     #[error("对端断开：{reason:?}")]
     PeerBye { reason: ByeReason },

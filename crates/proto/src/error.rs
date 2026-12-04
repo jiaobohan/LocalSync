@@ -26,6 +26,9 @@ pub enum ProtoError {
     #[error("帧过大：{size} 字节 > 上限 {max} 字节")]
     FrameTooLarge { size: usize, max: usize },
 
+    #[error("文件数据帧长度为 0")]
+    EmptyFileFrame,
+
     #[error("载荷尾部有多余字节：已解析 {consumed}，总长 {total}")]
     TrailingBytes { consumed: usize, total: usize },
 

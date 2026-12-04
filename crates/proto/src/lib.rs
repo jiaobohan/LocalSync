@@ -19,8 +19,9 @@ pub mod path;
 pub mod version;
 
 pub use codec::{
-    FRAME_HEADER_BYTES, FrameBuffer, MAX_CONTROL_FRAME_BYTES, decode_body, decode_frame,
-    encode_body, encode_frame,
+    FILE_FRAME_HEADER_BYTES, FRAME_HEADER_BYTES, FrameBuffer, MAX_CONTROL_FRAME_BYTES,
+    MAX_FILE_CHUNK_BYTES, decode_body, decode_file_frame_header, decode_frame, encode_body,
+    encode_file_frame_header, encode_frame,
 };
 pub use error::{PathError, ProtoError, Result};
 pub use id::{DeviceId, Digest, MappingId, SessionId};

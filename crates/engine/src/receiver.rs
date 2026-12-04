@@ -9,7 +9,7 @@
 
 use localsync_proto::{
     Digest, MAX_CHUNK_BYTES, MAX_ENTRIES_PER_CHUNK, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES,
-    ManifestBegin, ManifestChunk, ManifestEnd, MappingId, codec::encoded_len,
+    ManifestBegin, ManifestChunk, ManifestEnd, ManifestEntry, MappingId, codec::encoded_len,
 };
 use localsync_store::ManifestStage;
 
@@ -143,6 +143,24 @@ impl ManifestReceiver {
 
     /// 处理 `ManifestEnd`：所有计数、摘要、块数必须与声明一致。
     pub(crate) fn finish(self, end: &ManifestEnd) -> Result<ManifestSummary> {
+        self.finish_inner(end, false).map(|(summary, _)| summary)
+    }
+
+    /// 与 [`Self::finish`] 相同，但额外返回按规范顺序排列的条目。
+    ///
+    /// 只有 `pull` 需要条目；`fetch_manifest` 仍只保留摘要，避免大清单常驻内存。
+    pub(crate) fn finish_with_entries(
+        self,
+        end: &ManifestEnd,
+    ) -> Result<(ManifestSummary, Vec<ManifestEntry>)> {
+        self.finish_inner(end, true)
+    }
+
+    fn finish_inner(
+        self,
+        end: &ManifestEnd,
+        collect_entries: bool,
+    ) -> Result<(ManifestSummary, Vec<ManifestEntry>)> {
         if end.mapping_id != self.mapping_id {
             return Err(inconsistent("End.mapping_id 与 Begin 不一致"));
         }
@@ -179,8 +197,16 @@ impl ManifestReceiver {
 
         // 规范摘要重算：顺序、编码与发送端完全一致（路径字节升序 + 域分隔）。
         let mut hasher = localsync_fs::ManifestDigest::new();
+        let mut collected = if collect_entries {
+            Vec::with_capacity(usize::try_from(self.entry_count).unwrap_or(0))
+        } else {
+            Vec::new()
+        };
         let recomputed_entries = self.stage.for_each_ordered(|entry| {
             hasher.update(&entry);
+            if collect_entries {
+                collected.push(entry);
+            }
             Ok(())
         })?;
         if recomputed_entries != self.entry_count {
@@ -191,13 +217,16 @@ impl ManifestReceiver {
             return Err(inconsistent("清单摘要与内容不符"));
         }
 
-        Ok(ManifestSummary {
-            mapping_id: self.mapping_id,
-            generation: self.generation,
-            digest: self.digest,
-            entry_count: self.entry_count,
-            total_bytes: self.total_bytes,
-        })
+        Ok((
+            ManifestSummary {
+                mapping_id: self.mapping_id,
+                generation: self.generation,
+                digest: self.digest,
+                entry_count: self.entry_count,
+                total_bytes: self.total_bytes,
+            },
+            collected,
+        ))
     }
 }
 

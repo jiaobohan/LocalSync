@@ -187,7 +187,7 @@ fn absolute_path(text: &str) -> Result<&Path, CliError> {
     Ok(path)
 }
 
-fn parse_mode(mode: Option<String>) -> Result<SyncMode, CliError> {
+pub(crate) fn parse_mode(mode: Option<String>) -> Result<SyncMode, CliError> {
     match mode.as_deref() {
         None | Some("loose") => Ok(SyncMode::Loose),
         Some("strict") => Ok(SyncMode::Strict),

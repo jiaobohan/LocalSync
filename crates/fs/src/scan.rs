@@ -48,6 +48,22 @@ pub enum FsError {
     #[error("映射根不是目录：{path}")]
     NotADirectory { path: String },
 
+    #[error("不是普通文件：{path}")]
+    NotAFile { path: String },
+
+    #[error("路径被拒绝（{path}）：{detail}")]
+    PathRejected { path: String, detail: String },
+
+    #[error("落盘前哈希校验失败：{path}")]
+    DigestMismatch { path: String },
+
+    #[error("字节数与声明不符（{path}）：期望 {expected}，实际 {actual}")]
+    SizeMismatch {
+        path: String,
+        expected: u64,
+        actual: u64,
+    },
+
     #[error("清单条目数超过上限 {limit}（映射根 {path}）")]
     TooManyEntries { path: String, limit: u64 },
 
@@ -167,6 +183,29 @@ pub struct HashStats {
 
 /// 哈希结果：(条目下标, (内容哈希, 读取字节数))。
 type HashResult = (usize, (Digest, u64));
+
+/// 文件元数据戳：大小与修改时间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    /// 文件字节数。
+    pub size: u64,
+    /// Unix 纪元纳秒。
+    pub mtime_ns: i64,
+}
+
+/// 读取普通文件的大小与 mtime；符号链接与其他类型一律拒绝。
+pub fn file_stamp(path: &Path) -> Result<FileStamp, FsError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(FsError::NotAFile {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(FileStamp {
+        size: metadata.len(),
+        mtime_ns: mtime_ns(path, &metadata)?,
+    })
+}
 
 /// 一次扫描的结果。
 #[derive(Debug, Clone)]

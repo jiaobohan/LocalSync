@@ -8,6 +8,7 @@
 
 mod cache;
 mod devices;
+mod log;
 mod mappings;
 mod schema;
 mod stage;
@@ -15,6 +16,7 @@ mod state;
 
 pub use cache::HashCacheEntry;
 pub use devices::{DeviceRecord, NewDevice, TrustState};
+pub use log::{SyncLogId, SyncLogRecord, SyncStatus};
 pub use mappings::{ListingChange, MappingOrigin, MappingRecord};
 pub use schema::SCHEMA_VERSION;
 pub use stage::{ManifestStage, StageError};
@@ -56,6 +58,9 @@ pub enum StoreError {
 
     #[error("清单暂存错误：{0}")]
     Stage(#[from] StageError),
+
+    #[error("同步记录不存在或已结束：{log_id}")]
+    UnknownSyncLog { log_id: i64 },
 
     #[error("协议值非法：{0}")]
     Proto(#[from] localsync_proto::ProtoError),
