@@ -188,3 +188,84 @@ cargo ndk -t armeabi-v7a --platform 30 build -p localsync-cli
 
 - `sdkmanager` 走本机 7897 代理会报 `IO exception while downloading manifest` / `unknown archive`，**直连**（不带 `--proxy`）正常；
 - `cargo-ndk` 的 `-p` 是 `--package`，平台级别必须用 `--platform`。
+
+## 九、局域网双机实测清单（M1）
+
+目标：两台主机在同一网段自动发现、建连、握手，并记录耗时与防火墙行为。这是 M1 退出标准与"UDP 是否可用"决策节点的唯一证据来源。
+
+### 1. 把代码送到 Debian（Windows 侧执行）
+
+```bash
+git bundle create localsync.bundle --all     # 约 109 KB，含完整提交历史
+scp localsync.bundle <user>@<debian>:/tmp/
+```
+
+Debian 侧：
+
+```bash
+git clone /tmp/localsync.bundle localsync && cd localsync
+```
+
+不要在 Windows 侧交叉编译：仓库只保证 host 目标，Linux 二进制在 Debian 上原生构建最省事。
+
+### 2. Debian 构建环境（一次性）
+
+```bash
+sudo apt update && sudo apt install -y build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+source "$HOME/.cargo/env"
+rustc --version          # 必须 >= 1.85（edition 2024）；Debian apt 自带的多半过旧
+cargo build --release -p localsync-cli
+```
+
+说明：`rustls` + `ring` 不需要系统 OpenSSL；`blake3` 需要 C 编译器（`build-essential` 已含）。若机器不能联外网，先在 Windows 执行 `cargo vendor` 并连同 `.cargo/config.toml` 一起拷过去。
+
+### 3. 放行 UDP
+
+Debian（启用 ufw 时）：
+
+```bash
+sudo ufw status
+sudo ufw allow 5353/udp                       # mDNS
+sudo ufw allow <localsync 端口>/udp           # serve 启动后会打印
+# 或测试期间临时：sudo ufw disable（测完立即恢复）
+```
+
+Windows：首次运行 `serve` 时在防火墙弹窗勾选"专用网络"；若误点取消，需到"允许应用通过防火墙"里补一条。
+
+### 4. 跑两个方向
+
+```bash
+# Debian 作服务端
+./target/release/localsync serve --name debian
+
+# Windows 作客户端（前缀来自 Debian 打印的设备 ID）
+.\target\debug\localsync.exe connect --to <前16位> --once --timeout 20
+```
+
+然后反向再来一次（Windows `serve`、Debian `connect`），确认不是单向偶然成功。
+
+### 5. 记录与诊断
+
+| 记录项 | 取值 |
+| --- | --- |
+| 发现耗时 | `connect` 启动到打印"发现" |
+| 建连 + 握手耗时 | 到打印"已连接" |
+| 防火墙拦截 | 有无弹窗 / 是否需要放行 |
+| 双向是否一致 | 两个方向都成功？ |
+
+失败时的抓包：
+
+```bash
+sudo tcpdump -ni any 'udp port 5353 or udp port <localsync 端口>'
+```
+
+### 6. 判定规则
+
+| 现象 | 结论 |
+| --- | --- |
+| 自动发现且数秒内建连 | UDP 可用；M1 决策节点关闭，M1 可标完成 |
+| mDNS 不通但 `--to <ip>:<port>` 连得上 | 组播 / 防火墙问题，不是 QUIC；记录后把手动 IP 提为默认兜底并排查 AP 隔离 |
+| `--to <ip>:<port>` 也不通 | UDP 被拦，触发"降级 TCP + TLS"决策（传输层需抽接口） |
+
+注意：两台机器必须在同一子网；Wi-Fi 的 AP 隔离、部分企业网络会丢弃 5353 组播，这类环境只能用 `--to ip:port`。
