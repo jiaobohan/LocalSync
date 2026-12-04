@@ -14,7 +14,7 @@
 | 里程碑 | 主题 | 关键交付 | 规模（参考） | 状态 |
 |---|---|---|---|---|
 | M0 | 规格定稿 | 协议消息表、状态机、DB schema | S | 已完成（2026-12-03） |
-| M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 进行中（传输层切片完成） |
+| M1 | 协议与发现 | quinn 建连、mDNS 发现、仲裁 | M | 进行中（局域网实测通过，反向待验） |
 | M2 | 配对与信任 | 短码配对、安全存储、信任库 | S | 未开始 |
 | M3 | 映射与清单 | 映射镜像、代数、流式清单 | M | 未开始 |
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 未开始 |
@@ -63,7 +63,8 @@
   - `crates/discovery`：`_localsync._udp.local.` 注册与浏览，TXT 只含协议版本 / 设备 ID 前缀 / 端口，TXT 不合规即拒绝，接口地址增删由 `DaemonEvent::IpAdd/IpDel` 观测并支持显式重注册；
   - `crates/cli`：`discover` / `serve` / `connect` 三个子命令，支持 mDNS 前缀发现与 `ip:port` 手动兜底，断线按指数退避自动重连；
 - 已验证（本机双进程 + 127.0.0.1 真实 QUIC）：两端握手交换设备名与能力交集；期望 SPKI 不符时**建连即失败**；双方同时发起时两端各保留同一条连接；mDNS 前缀发现后建连；对端退出后自动重连；
-- 待完成：**局域网双机实测**（含 Windows 防火墙放行 UDP），用于关闭本里程碑的"UDP 是否可用"决策节点。
+- **局域网实测（2026-12-04，Windows → Debian）**：`connect --to <前缀>` 通过 mDNS 自动发现 Debian，QUIC 建连 + 双向 TLS 握手成功；对端设备名为 `debian`，证书推导出的完整设备 ID 与发现到的前缀一致，能力交集为 `STREAMING_MANIFEST / MANIFEST_SKIP / DIRTY_HINTS`。该方向未记录耗时。
+- 待完成：反向方向（Debian → Windows，验 Windows 入站防火墙）与耗时记录；反向通过后本里程碑关闭。
 
 **0-RTT early data 评估结论（2026-12-04）：v1 不启用。**
 
@@ -182,7 +183,7 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 | 决策 | 截止 | 影响 |
 |---|---|---|
 | Android 存储模型 | 已定（2026-12-03）：全文件权限 `MANAGE_EXTERNAL_STORAGE`，不上架 Google Play | 功能范围与分发渠道 |
-| UDP 实测是否可用 | M1 结束 | 传输层是否降级 TCP + TLS |
+| UDP 实测是否可用 | 已定（2026-12-04）：Windows ↔ Debian 经 mDNS 发现后 QUIC 建连成功，UDP 可用，**不降级** TCP + TLS | 传输层是否降级 TCP + TLS |
 | Slint IME / SAF 验证结论 | T1 结束 | M7 / M8 的 UI 方案 |
 | 默认同步模式 | M6 结束 | 用户首启体验 |
 | Slint 许可 | M7 前 | 发布合规 |
