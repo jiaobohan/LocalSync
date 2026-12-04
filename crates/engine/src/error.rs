@@ -19,6 +19,12 @@ pub enum EngineError {
     #[error("清单源：{0}")]
     Manifest(#[from] ManifestSourceError),
 
+    #[error("文件系统：{0}")]
+    Fs(#[from] localsync_fs::FsError),
+
+    #[error("平台：{0}")]
+    Platform(#[from] localsync_platform::PlatformError),
+
     #[error("清单暂存：{0}")]
     Stage(#[from] StageError),
 
@@ -48,6 +54,15 @@ pub enum EngineError {
 
     #[error("映射数量超过上限：{detail}")]
     TooManyMappings { detail: String },
+
+    #[error("引擎未启用目录扫描")]
+    ScanningDisabled,
+
+    #[error("映射 {mapping_id} 扫描不完整（{issues} 个问题），拒绝发布清单")]
+    ScanIncomplete { mapping_id: MappingId, issues: u64 },
+
+    #[error("本地目录与已有映射 {existing} 重叠")]
+    MappingRootConflict { existing: MappingId },
 
     #[error("系统随机源不可用")]
     Random,

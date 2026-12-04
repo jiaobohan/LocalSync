@@ -44,11 +44,12 @@ LocalSync 联调 CLI
 
 用法：
   localsync discover [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
-  localsync serve    [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
-  localsync connect  --to <ip:port | 设备ID前16位> [--once] [--fetch 映射ID] [--fixture-entries N]
-                     [--fixture-generation G] [--timeout 秒] [--name 名称] [--data-dir 目录]
+  localsync serve    [--timeout 秒] [--scan] [--name 名称] [--listen ip:port] [--data-dir 目录]
+  localsync connect  --to <ip:port | 设备ID前16位> [--once] [--fetch 映射ID] [--scan]
+                     [--fixture-entries N] [--fixture-generation G] [--timeout 秒] [--name 名称] [--data-dir 目录]
   localsync pair     [--to <ip:port | 设备ID前16位>] [--timeout 秒] [--name 名称] [--listen ip:port] [--data-dir 目录]
   localsync mapping list [--data-dir 目录]
+  localsync mapping scan <映射ID> [--force] [--data-dir 目录]
   localsync mapping create --peer <设备ID或前缀> --root <目录> [--mode loose|strict] [--data-dir 目录]
   localsync mapping accept <映射ID> --root <目录> [--data-dir 目录]
   localsync mapping revoke <映射ID> [--data-dir 目录]
@@ -59,8 +60,10 @@ LocalSync 联调 CLI
   serve     广告并接受入站连接，只服务已配对设备；--timeout 到期退出
   connect   连到已配对设备并握手；默认断线后指数退避重连，--once 成功即退出
   pair      短码配对：--to 主动拨号；不带 --to 时等待入站（默认 10 分钟）
-  mapping   本地映射管理（M3 不扫描目录；清单用 --fixture-entries 夹具验证交换）
-  --fixture-entries 为每条映射生成 N 条合成清单条目；缺省时不提供清单
+  mapping   本地映射管理；scan 扫描本机目录、更新哈希缓存与代数
+  --scan    用真实目录扫描提供清单（M4）；缺省时清单来自夹具或为空
+  --force   mapping scan 时忽略哈希缓存强制重哈希
+  --fixture-entries 为每条映射生成 N 条合成清单条目（未加 --scan 时生效）
   --fixture-generation 夹具目录代数（默认 1）
   --data-dir 覆盖数据目录；默认取 LOCALSYNC_DATA_DIR 或平台默认目录
 ";
@@ -213,6 +216,7 @@ async fn run_serve(args: &mut Arguments) -> Result<(), CliError> {
     let profile = profile(args)?;
     let name = peer_name(args)?;
     let timeout = duration_arg(args, "--timeout")?;
+    let scan = args.contains("--scan");
     let source = mapping::fixture_source(args)?;
     let endpoint = Arc::new(PeerEndpoint::bind(
         load_identity(&profile)?,
@@ -234,7 +238,7 @@ async fn run_serve(args: &mut Arguments) -> Result<(), CliError> {
         Some(timeout) => {
             match tokio::time::timeout(
                 timeout,
-                serve_loop(&endpoint, &mut discovery, &profile, &source),
+                serve_loop(&endpoint, &mut discovery, &profile, &source, scan),
             )
             .await
             {
@@ -245,7 +249,7 @@ async fn run_serve(args: &mut Arguments) -> Result<(), CliError> {
                 }
             }
         }
-        None => serve_loop(&endpoint, &mut discovery, &profile, &source).await,
+        None => serve_loop(&endpoint, &mut discovery, &profile, &source, scan).await,
     };
     result?;
 
@@ -259,6 +263,7 @@ async fn run_connect(args: &mut Arguments) -> Result<(), CliError> {
         .ok_or_else(|| CliError::Message("缺少 --to <ip:port | 设备ID前16位>".to_owned()))?;
     let once = args.contains("--once");
     let fetch = args.opt_value_from_str::<_, String>("--fetch")?;
+    let scan = args.contains("--scan");
     let source = mapping::fixture_source(args)?;
     let profile = profile(args)?;
     let name = peer_name(args)?;
@@ -311,11 +316,7 @@ async fn run_connect(args: &mut Arguments) -> Result<(), CliError> {
                 backoff.reset();
 
                 if trust == TrustState::Trusted {
-                    let mut engine = Engine::new(
-                        open_store(&profile)?,
-                        Arc::clone(&source),
-                        info.capabilities,
-                    );
+                    let mut engine = mapping::engine(&profile, info.capabilities, scan, &source)?;
                     let result =
                         handle_trusted_session(&mut engine, &session, fetch.as_deref(), once).await;
                     if once {
@@ -646,6 +647,7 @@ async fn serve_loop(
     discovery: &mut Discovery,
     profile: &Profile,
     source: &Arc<dyn ManifestSource>,
+    scan: bool,
 ) -> Result<(), CliError> {
     loop {
         tokio::select! {
@@ -660,11 +662,23 @@ async fn serve_loop(
                                         "入站握手成功（已配对）：{}（{}），能力 {:?}",
                                         info.peer_name, info.peer_device_id, info.capabilities
                                     );
-                                    let store = open_store(profile)?;
                                     let source = Arc::clone(source);
                                     let capabilities = info.capabilities;
+                                    let profile = profile.clone();
                                     tokio::spawn(async move {
-                                        let mut engine = Engine::new(store, source, capabilities);
+                                        let mut engine = match mapping::engine(
+                                            &profile,
+                                            capabilities,
+                                            scan,
+                                            &source,
+                                        ) {
+                                            Ok(engine) => engine,
+                                            Err(error) => {
+                                                eprintln!("无法创建引擎：{error}");
+                                                session.close();
+                                                return;
+                                            }
+                                        };
                                         let change = match engine.reconcile(&session).await {
                                             Ok(change) => change,
                                             Err(error) => {

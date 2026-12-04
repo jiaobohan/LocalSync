@@ -1,0 +1,351 @@
+//! 把两侧条目合并成一份可执行计划：折叠碰撞、逐条判定、稳定排序。
+//!
+//! 规格：`doc/StateMachine.md` 第二、三节。
+//!
+//! 折叠碰撞的判定是**单点**的：同一归一化键下出现两条及以上条目（不论来自本机还是
+//! 源端，也不论两条路径是否字面相同）即整键标记 `PathCollision`，跳过本轮回合并
+//! 上报 `Fault`。绝不按"先到先得"合并。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use localsync_proto::{ManifestEntry, PathBytes, PathKey, PathStyle, SyncMode};
+
+use crate::{Action, Baseline, ConflictChoice, DiffClass, classify, plan as decide};
+
+/// 一处折叠碰撞：同一归一化键下的所有原始路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collision {
+    /// 冲突的归一化键。
+    pub key: PathKey,
+    /// 落在同一键下的路径，按字节序去重后排列。
+    pub paths: Vec<PathBytes>,
+}
+
+/// 计划中的一条。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedItem {
+    /// 归一化键（排序与去重的唯一依据）。
+    pub key: PathKey,
+    /// 差异类。
+    pub class: DiffClass,
+    /// 要执行的动作。
+    pub action: Action,
+    /// 本机条目（碰撞时为 `None`，避免调用方按单条误判）。
+    pub local: Option<ManifestEntry>,
+    /// 源端条目（碰撞时为 `None`）。
+    pub remote: Option<ManifestEntry>,
+}
+
+/// 计划统计。计数口径与 `sync_log` 的列对应。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanSummary {
+    /// 全部条目数（含 `Skip` 与碰撞）。
+    pub total: usize,
+    /// 一致条目数。
+    pub same: usize,
+    /// 仅源端有的条目数。
+    pub remote_only: usize,
+    /// 仅本机有的条目数。
+    pub local_only: usize,
+    /// 双方均有但不同的条目数（含冲突）。
+    pub different: usize,
+    /// 折叠碰撞键数。
+    pub collisions: usize,
+    /// 需要拉取（含覆盖）的条目数。
+    pub pulls: usize,
+    /// 覆盖前需要入回收站的条目数。
+    pub overwrites: usize,
+    /// 严格模式下需要删除的本机条目数。
+    pub trashes: usize,
+    /// 宽松模式下保留的本机条目数。
+    pub retains: usize,
+    /// 未决策的冲突数。
+    pub conflicts: usize,
+    /// 待定条目数（未决策冲突 + `KeepLocal`）。
+    pub pending: usize,
+}
+
+/// 一份映射的完整计划。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MappingPlan {
+    /// 按"动作阶段 → 归一化键"排序的条目。
+    pub items: Vec<PlannedItem>,
+    /// 折叠碰撞，按归一化键排序。
+    pub collisions: Vec<Collision>,
+    /// 统计。
+    pub summary: PlanSummary,
+}
+
+impl MappingPlan {
+    /// 需要访问文件系统的条目，已按执行顺序排列。
+    pub fn effects(&self) -> impl Iterator<Item = &PlannedItem> {
+        self.items.iter().filter(|item| item.action.is_effect())
+    }
+
+    /// 是否存在需要用户决策的冲突。
+    #[must_use]
+    pub fn has_unresolved_conflicts(&self) -> bool {
+        self.summary.conflicts > 0
+    }
+}
+
+/// 合并、分类并生成计划。
+///
+/// - `baseline` / `choices` 按归一化键查询，缺失即"无基线" / "未决策"；
+/// - `style` 决定归一化键，调用方从 `platform::path_style()` 取得；
+/// - 目录动作排在最前（创建目录 → 拉取 → 删除 → 清理），同阶段内按 `path_key` 升序。
+pub fn plan_mapping(
+    local: &[ManifestEntry],
+    remote: &[ManifestEntry],
+    baseline: impl Fn(&PathKey) -> Option<Baseline>,
+    style: PathStyle,
+    mode: SyncMode,
+    choices: impl Fn(&PathKey) -> Option<ConflictChoice>,
+) -> MappingPlan {
+    let local_index = group_by_key(local, style);
+    let remote_index = group_by_key(remote, style);
+
+    let mut keys = BTreeSet::new();
+    keys.extend(local_index.keys().cloned());
+    keys.extend(remote_index.keys().cloned());
+
+    let mut mapping_plan = MappingPlan::default();
+    for key in keys {
+        let locals = local_index.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let remotes = remote_index.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+
+        let mut paths: BTreeMap<Vec<u8>, PathBytes> = BTreeMap::new();
+        for entry in locals.iter().chain(remotes.iter()) {
+            paths
+                .entry(entry.path.as_bytes().to_vec())
+                .or_insert_with(|| entry.path.clone());
+        }
+        // 碰撞条件：同一键下出现两条及以上条目。两份相同的原始路径重复出现（损坏输入）
+        // 也按碰撞处理：宁可跳过，也不按"先到先得"合并。
+        if paths.len() > 1 || locals.len() > 1 || remotes.len() > 1 {
+            let collision = Collision {
+                key: key.clone(),
+                paths: paths.into_values().collect(),
+            };
+            mapping_plan.collisions.push(collision);
+            mapping_plan.items.push(PlannedItem {
+                key,
+                class: DiffClass::PathCollision,
+                action: Action::SkipCollision,
+                local: None,
+                remote: None,
+            });
+            mapping_plan.summary.total += 1;
+            mapping_plan.summary.collisions += 1;
+            continue;
+        }
+
+        let local_entry = locals.first().map(|entry| (*entry).clone());
+        let remote_entry = remotes.first().map(|entry| (*entry).clone());
+        let class = classify(
+            local_entry.as_ref(),
+            remote_entry.as_ref(),
+            baseline(&key).as_ref(),
+        );
+        let action = decide(class, mode, choices(&key));
+        mapping_plan.summary.total += 1;
+        match class {
+            DiffClass::Same => mapping_plan.summary.same += 1,
+            DiffClass::RemoteOnly => mapping_plan.summary.remote_only += 1,
+            DiffClass::LocalOnly => mapping_plan.summary.local_only += 1,
+            DiffClass::Different(_) => mapping_plan.summary.different += 1,
+            DiffClass::PathCollision => mapping_plan.summary.collisions += 1,
+        }
+        match action {
+            Action::Pull => mapping_plan.summary.pulls += 1,
+            Action::PullOverwrite => {
+                mapping_plan.summary.pulls += 1;
+                mapping_plan.summary.overwrites += 1;
+            }
+            Action::PullAfterArchivingLocal => {
+                mapping_plan.summary.pulls += 1;
+                mapping_plan.summary.overwrites += 1;
+            }
+            Action::TrashLocal => mapping_plan.summary.trashes += 1,
+            Action::KeepLocal => mapping_plan.summary.retains += 1,
+            Action::Conflict => {
+                mapping_plan.summary.conflicts += 1;
+                mapping_plan.summary.pending += 1;
+            }
+            Action::MarkPending => mapping_plan.summary.pending += 1,
+            Action::Skip | Action::SkipCollision => {}
+        }
+
+        mapping_plan.items.push(PlannedItem {
+            key,
+            class,
+            action,
+            local: local_entry,
+            remote: remote_entry,
+        });
+    }
+
+    mapping_plan
+        .items
+        .sort_by(|a, b| phase(a).cmp(&phase(b)).then_with(|| a.key.cmp(&b.key)));
+    mapping_plan.collisions.sort_by(|a, b| a.key.cmp(&b.key));
+    mapping_plan
+}
+
+/// 创建目录。
+pub const PHASE_CREATE_DIR: u8 = 0;
+/// 拉取文件。
+pub const PHASE_PULL_FILE: u8 = 1;
+/// 严格模式删除本机文件。
+pub const PHASE_TRASH_FILE: u8 = 2;
+/// 严格模式删除本机目录（按深度倒序）。
+pub const PHASE_TRASH_DIR: u8 = 3;
+/// 无副作用。
+pub const PHASE_NONE: u8 = 4;
+
+/// 执行阶段：创建目录 → 拉取文件 → 删除文件 → 清理目录 → 无副作用。
+fn phase(item: &PlannedItem) -> u8 {
+    match item.action {
+        Action::Pull if item.remote.as_ref().is_some_and(ManifestEntry::is_dir) => PHASE_CREATE_DIR,
+        Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal => PHASE_PULL_FILE,
+        Action::TrashLocal => {
+            if item.local.as_ref().is_some_and(ManifestEntry::is_dir) {
+                PHASE_TRASH_DIR
+            } else {
+                PHASE_TRASH_FILE
+            }
+        }
+        Action::Skip
+        | Action::KeepLocal
+        | Action::Conflict
+        | Action::MarkPending
+        | Action::SkipCollision => PHASE_NONE,
+    }
+}
+
+fn group_by_key(
+    entries: &[ManifestEntry],
+    style: PathStyle,
+) -> BTreeMap<PathKey, Vec<&ManifestEntry>> {
+    let mut index: BTreeMap<PathKey, Vec<&ManifestEntry>> = BTreeMap::new();
+    for entry in entries {
+        index.entry(entry.path.key(style)).or_default().push(entry);
+    }
+    index
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use localsync_proto::Digest;
+
+    fn file(name: &str, size: u64, seed: u8) -> ManifestEntry {
+        ManifestEntry::file(
+            PathBytes::from_utf8(name).unwrap(),
+            size,
+            0,
+            Digest::from_bytes([seed; 32]),
+        )
+    }
+
+    fn dir(name: &str) -> ManifestEntry {
+        ManifestEntry::dir(PathBytes::from_utf8(name).unwrap(), 0)
+    }
+
+    fn plan_for(local: &[ManifestEntry], remote: &[ManifestEntry]) -> MappingPlan {
+        plan_mapping(
+            local,
+            remote,
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Loose,
+            |_| None,
+        )
+    }
+
+    #[test]
+    fn collision_is_detected_and_never_merged() {
+        let plan = plan_mapping(
+            &[file("A.txt", 1, 1), file("a.txt", 2, 2)],
+            &[file("other", 3, 3)],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Loose,
+            |_| None,
+        );
+        assert_eq!(plan.collisions.len(), 1);
+        assert_eq!(plan.collisions[0].paths.len(), 2);
+        let item = plan
+            .items
+            .iter()
+            .find(|item| item.class == DiffClass::PathCollision)
+            .unwrap();
+        assert_eq!(item.action, Action::SkipCollision);
+        assert!(item.local.is_none());
+    }
+
+    #[test]
+    fn same_key_on_both_sides_is_a_collision_too() {
+        let plan = plan_mapping(
+            &[file("A.txt", 1, 1)],
+            &[file("a.txt", 1, 1)],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Loose,
+            |_| None,
+        );
+        assert_eq!(plan.collisions.len(), 1);
+    }
+
+    #[test]
+    fn collision_does_not_happen_when_case_sensitive() {
+        let plan = plan_for(&[file("A.txt", 1, 1), file("a.txt", 2, 2)], &[]);
+        assert!(plan.collisions.is_empty());
+        assert_eq!(plan.summary.local_only, 2);
+    }
+
+    #[test]
+    fn collision_happens_when_insensitive() {
+        let plan = plan_mapping(
+            &[file("A.txt", 1, 1), file("a.txt", 2, 2)],
+            &[],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Loose,
+            |_| None,
+        );
+        assert_eq!(plan.collisions.len(), 1);
+    }
+
+    #[test]
+    fn directory_pulls_come_before_file_pulls() {
+        let plan = plan_for(&[], &[file("a/b.txt", 1, 1), dir("a"), file("z.txt", 2, 2)]);
+        let order: Vec<_> = plan
+            .effects()
+            .map(|item| item.remote.as_ref().unwrap().path.display_lossy())
+            .collect();
+        assert_eq!(order, ["a", "a/b.txt", "z.txt"]);
+    }
+
+    #[test]
+    fn strict_delete_order_comes_after_pulls() {
+        let plan = plan_mapping(
+            &[file("old.txt", 1, 1)],
+            &[file("new.txt", 2, 2)],
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Strict,
+            |_| None,
+        );
+        let actions: Vec<_> = plan.effects().map(|item| item.action).collect();
+        assert_eq!(actions, [Action::Pull, Action::TrashLocal]);
+    }
+
+    #[test]
+    fn duplicate_identical_path_is_a_collision() {
+        let plan = plan_for(&[file("a", 1, 1), file("a", 1, 1)], &[]);
+        assert_eq!(plan.collisions.len(), 1);
+        assert_eq!(plan.collisions[0].paths.len(), 1);
+    }
+}

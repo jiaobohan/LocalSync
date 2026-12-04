@@ -1,0 +1,153 @@
+//! 本地清单来源：真实目录扫描的快照与哈希缓存适配。
+//!
+//! 规格：`doc/Roadmap.md` M4（`ManifestSource` 由 `fs` 扫描结果实现）、
+//! `doc/Database.md` 第三节（扫描并更新缓存、代数推进）。
+//!
+//! 分工：
+//!
+//! - [`LocalManifestSource`] 只保存"最近一次扫描的快照"，是 `ManifestSource` 的实现；
+//! - 扫描本身由 `engine` 编排（需要 `store` 的缓存与代数），见 `Engine::refresh_local`；
+//! - [`StoreHashCache`] 把 `store::hash_cache` 适配成 `fs::HashCache`，不做判定。
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
+
+use localsync_fs::{CachedHash, FsError, HashCache};
+use localsync_proto::{Digest, ManifestEntry, MappingId, PathKey};
+use localsync_store::{MappingRecord, Store};
+
+use crate::{ManifestHeader, ManifestSource, ManifestStream, manifest::SnapshotStream};
+
+/// 一次扫描后发布的本地清单快照。
+#[derive(Debug, Clone)]
+pub struct LocalSnapshot {
+    /// 映射。
+    pub mapping_id: MappingId,
+    /// 推进后的代数。
+    pub generation: u64,
+    /// 规范摘要。
+    pub digest: Digest,
+    /// 条目（按路径字节升序，已剔除碰撞键）。
+    pub entries: Arc<Vec<ManifestEntry>>,
+    /// 文件总字节数。
+    pub total_bytes: u64,
+    /// 本机视图是否完整。
+    pub complete: bool,
+    /// 折叠碰撞键数。
+    pub collisions: usize,
+    /// 本轮写回缓存的条数。
+    pub hashed: usize,
+    /// 扫描问题数（符号链接、不可读项等）。
+    pub issues: usize,
+    /// 复用缓存条数。
+    pub reused: u64,
+    /// 重算哈希条数。
+    pub computed: u64,
+}
+
+impl LocalSnapshot {
+    /// 清单头。
+    #[must_use]
+    pub fn header(&self) -> ManifestHeader {
+        ManifestHeader {
+            generation: self.generation,
+            digest: self.digest,
+            entry_count: u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
+/// 本地快照仓库。线程安全：清单流可以在持有读锁的独立线程里消费。
+#[derive(Debug, Default)]
+pub struct LocalManifestSource {
+    snapshots: RwLock<HashMap<MappingId, Arc<LocalSnapshot>>>,
+}
+
+impl LocalManifestSource {
+    /// 空仓库。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 发布（替换）一份快照。
+    pub fn publish(&self, snapshot: LocalSnapshot) {
+        let mapping_id = snapshot.mapping_id;
+        let mut snapshots = match self.snapshots.write() {
+            Ok(snapshots) => snapshots,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        snapshots.insert(mapping_id, Arc::new(snapshot));
+    }
+
+    /// 取一份快照。
+    #[must_use]
+    pub fn snapshot(&self, mapping_id: MappingId) -> Option<Arc<LocalSnapshot>> {
+        let snapshots = match self.snapshots.read() {
+            Ok(snapshots) => snapshots,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        snapshots.get(&mapping_id).cloned()
+    }
+
+    /// 丢弃一份快照（映射删除 / 授权撤销）。
+    pub fn remove(&self, mapping_id: MappingId) {
+        let mut snapshots = match self.snapshots.write() {
+            Ok(snapshots) => snapshots,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        snapshots.remove(&mapping_id);
+    }
+}
+
+impl ManifestSource for LocalManifestSource {
+    fn header(&self, mapping: &MappingRecord) -> Option<ManifestHeader> {
+        self.snapshot(mapping.mapping_id)
+            .map(|snapshot| snapshot.header())
+    }
+
+    fn stream(&self, mapping: &MappingRecord) -> Option<Box<dyn ManifestStream + Send>> {
+        let snapshot = self.snapshot(mapping.mapping_id)?;
+        Some(Box::new(SnapshotStream::new(
+            Arc::clone(&snapshot.entries),
+            snapshot.header(),
+        )))
+    }
+}
+
+/// 把 `store` 的哈希缓存适配为 `fs::HashCache`。
+///
+/// 读失败返回 [`FsError::Cache`]：本轮扫描中止，而不是静默重算——重算虽然安全，
+/// 但把数据库故障藏起来会让后续判定基于不完整状态。
+#[derive(Debug)]
+pub struct StoreHashCache<'a> {
+    store: &'a Store,
+    mapping_id: MappingId,
+}
+
+impl<'a> StoreHashCache<'a> {
+    /// 绑定到一条映射。
+    #[must_use]
+    pub fn new(store: &'a Store, mapping_id: MappingId) -> Self {
+        Self { store, mapping_id }
+    }
+}
+
+impl HashCache for StoreHashCache<'_> {
+    fn lookup(&self, key: &PathKey) -> Result<Option<CachedHash>, FsError> {
+        let entry = self
+            .store
+            .hash_cache_get(self.mapping_id, key.as_bytes())
+            .map_err(|error| FsError::Cache {
+                detail: error.to_string(),
+            })?;
+        Ok(entry.map(|entry| CachedHash {
+            size: entry.size,
+            mtime_ns: entry.mtime_ns,
+            hash: entry.hash,
+        }))
+    }
+}

@@ -10,7 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{PlatformError, Result};
+use localsync_proto::{PathBytes, PathEncoding};
+
+use crate::Result;
 
 /// 把本机路径编码为可存入 SQLite BLOB 的字节。
 pub fn encode_path(path: &Path) -> Result<Vec<u8>> {
@@ -37,6 +39,105 @@ pub fn encode_path(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
+/// 把映射根下的相对路径编码为协议路径（`/` 分隔、平台原生字节）。
+///
+/// - Unix：`OsStr` 原始字节；合法 UTF-8 标 `Utf8`，否则标 `Raw`；
+/// - Windows：`OsStr` 是 UTF-16，编码为 UTF-8（`/` 分隔）；含孤立代理项等无法
+///   表示为 UTF-8 的名字退回 UTF-16LE 字节并标 `Raw`（仅 Windows 端可还原）。
+///
+/// 结构校验（非空、无 `..`、无控制字符）由 [`PathBytes::new`] 完成；不合格的
+/// 文件名由扫描层记为 issue，不进入清单。
+pub fn encode_relative_path(path: &Path) -> Result<PathBytes> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = path.as_os_str().as_bytes().to_vec();
+        let encoding = if std::str::from_utf8(&bytes).is_ok() {
+            PathEncoding::Utf8
+        } else {
+            PathEncoding::Raw
+        };
+        Ok(PathBytes::new(encoding, bytes)?)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| if unit == 0x5C { u16::from(b'/') } else { unit })
+            .collect();
+        match String::from_utf16(&wide) {
+            Ok(text) => Ok(PathBytes::from_utf8(&text)?),
+            Err(_) => {
+                let mut bytes = Vec::with_capacity(wide.len() * 2);
+                for unit in wide {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                Ok(PathBytes::new(PathEncoding::Raw, bytes)?)
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(PlatformError::UnsupportedOs)
+    }
+}
+
+/// 把协议路径还原为映射根下的相对本机路径（拉取侧使用）。
+pub fn decode_relative_path(path: &PathBytes) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        Ok(PathBuf::from(OsString::from_vec(path.as_bytes().to_vec())))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        use crate::PlatformError;
+
+        match path.encoding() {
+            PathEncoding::Utf8 => {
+                let text = std::str::from_utf8(path.as_bytes()).map_err(|_| {
+                    PlatformError::InvalidPathEncoding {
+                        detail: "协议标记为 UTF-8 但字节非法",
+                    }
+                })?;
+                Ok(PathBuf::from(text))
+            }
+            PathEncoding::Raw => {
+                let bytes = path.as_bytes();
+                if bytes.len() % 2 != 0 {
+                    return Err(PlatformError::InvalidPathEncoding {
+                        detail: "Windows 原始路径必须是 UTF-16LE 字节",
+                    });
+                }
+                let wide: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| {
+                        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+                        if unit == u16::from(b'/') { 0x5C } else { unit }
+                    })
+                    .collect();
+                Ok(PathBuf::from(OsString::from_wide(&wide)))
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(PlatformError::UnsupportedOs)
+    }
+}
+
 /// 把 SQLite BLOB 解码为本机路径。
 pub fn decode_path(bytes: &[u8]) -> Result<PathBuf> {
     #[cfg(unix)]
@@ -50,6 +151,8 @@ pub fn decode_path(bytes: &[u8]) -> Result<PathBuf> {
     {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt as _;
+
+        use crate::PlatformError;
         if bytes.len() % 2 != 0 {
             return Err(PlatformError::InvalidPathEncoding {
                 detail: "Windows 路径字节数必须为偶数（UTF-16 code unit）",
@@ -73,6 +176,8 @@ pub fn decode_path(bytes: &[u8]) -> Result<PathBuf> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::PlatformError;
 
     #[test]
     fn path_roundtrip() {

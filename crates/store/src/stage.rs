@@ -9,7 +9,7 @@
 //!   这类折叠碰撞必须保留两条原始条目，由 M4 的 `diff` 标记 `PathCollision`；
 //! - 只负责存储，序号 / 计数 / 摘要一致性由 `engine` 判定。
 
-use localsync_proto::{EntryKind, FileId, ManifestEntry};
+use localsync_proto::{Digest, EntryKind, FileId, ManifestEntry, PathBytes, PathEncoding};
 use rusqlite::{Connection, params};
 
 /// 清单暂存错误。
@@ -93,6 +93,29 @@ impl ManifestStage {
         Ok(())
     }
 
+    /// 按规范顺序（路径原始字节升序）遍历暂存条目。
+    ///
+    /// 接收侧重算清单摘要用：顺序必须与发送端一致，且跨平台可复现，
+    /// 因此用路径原始字节排序而不是平台归一化键（见 `doc/Protocol.md`「清单摘要」）。
+    /// 逐行回调，不把整份清单读进内存。
+    pub fn for_each_ordered<F>(&self, mut visit: F) -> std::result::Result<u64, StageError>
+    where
+        F: FnMut(ManifestEntry) -> std::result::Result<(), StageError>,
+    {
+        let mut statement = self.connection.prepare(
+            "SELECT encoding, path, kind, size, mtime_ns, hash, file_id
+               FROM staged_manifest
+              ORDER BY path ASC, seq ASC, ord ASC",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut count = 0_u64;
+        while let Some(row) = rows.next()? {
+            visit(map_staged_row(row)?)?;
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+
     /// 已暂存条目数。
     pub fn entry_count(&self) -> std::result::Result<u64, StageError> {
         let count: i64 =
@@ -113,6 +136,61 @@ impl ManifestStage {
         u64::try_from(total).map_err(|_| StageError::CorruptRow {
             detail: "总字节数为负".to_owned(),
         })
+    }
+}
+
+fn map_staged_row(row: &rusqlite::Row<'_>) -> std::result::Result<ManifestEntry, StageError> {
+    let encoding_raw: i64 = row.get(0)?;
+    let encoding = match encoding_raw {
+        0 => PathEncoding::Utf8,
+        1 => PathEncoding::Raw,
+        other => return Err(stage_row_error("encoding", format!("未知取值 {other}"))),
+    };
+    let path_bytes: Vec<u8> = row.get(1)?;
+    let kind_raw: i64 = row.get(2)?;
+    let kind = match kind_raw {
+        0 => EntryKind::File,
+        1 => EntryKind::Dir,
+        other => return Err(stage_row_error("kind", format!("未知取值 {other}"))),
+    };
+    let size_raw: i64 = row.get(3)?;
+    let size = u64::try_from(size_raw).map_err(|_| stage_row_error("size", "不能为负数"))?;
+    let mtime_ns: i64 = row.get(4)?;
+    let hash: Option<Vec<u8>> = row.get(5)?;
+    let hash = match hash {
+        None => None,
+        Some(bytes) => Some(
+            Digest::try_from(bytes.as_slice())
+                .map_err(|error| stage_row_error("hash", error.to_string()))?,
+        ),
+    };
+    let file_id: Option<Vec<u8>> = row.get(6)?;
+    let file_id = match file_id {
+        None => None,
+        Some(bytes) => {
+            let array: [u8; 16] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| stage_row_error("file_id", "长度必须为 16"))?;
+            Some(FileId(u128::from_be_bytes(array)))
+        }
+    };
+
+    let path = PathBytes::new(encoding, path_bytes)
+        .map_err(|error| stage_row_error("path", error.to_string()))?;
+    Ok(ManifestEntry {
+        path,
+        kind,
+        size,
+        mtime_ns,
+        hash,
+        file_id,
+    })
+}
+
+fn stage_row_error(column: &'static str, detail: impl Into<String>) -> StageError {
+    StageError::CorruptRow {
+        detail: format!("列 {column}：{}", detail.into()),
     }
 }
 

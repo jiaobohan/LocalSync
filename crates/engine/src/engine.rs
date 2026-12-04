@@ -1,26 +1,39 @@
-//! 引擎：本机映射操作 + M3 会话驱动。
+//! 引擎：本机映射操作、扫描编排、清单服务与差异计划。
 //!
 //! 所有状态变更都经过 `store` 的事务；本模块只做协议编排与校验。
-//! 请求槽约束：同一方向上同时最多一个未完成请求。M3 的 CLI 与测试按此串行使用，
+//! 请求槽约束：同一方向上同时最多一个未完成请求。CLI 与测试按此串行使用，
 //! 收到不属于当前请求的响应即视为协议错误。
+//!
+//! M4 起本模块还负责：
+//!
+//! - 扫描本机映射根并推进代数（[`Engine::refresh_local`]）；
+//! - 接收侧按规范序列重算清单摘要（`receiver`）；
+//! - 用 `diff` 生成计划（[`Engine::plan`]）与基线读取；
+//! - 文件监听的启停与脏路径收集（[`Engine::start_watching`] / [`Engine::take_dirty`]）；
+//! - 本地根的归一化去重与嵌套重叠预检。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
+    path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use localsync_diff::{Baseline, ConflictChoice, MappingPlan, plan_mapping};
+use localsync_fs::{ScanOptions, ScanReport, scan};
+use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
     Capabilities, ChunkLimits, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
     ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd, ManifestNotModified, ManifestOpen,
-    MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, SyncMode,
+    MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, PathKey, PathStyle,
+    SyncMode,
 };
-use localsync_store::{MappingRecord, Store};
+use localsync_store::{HashCacheEntry, MappingRecord, Store};
 use localsync_transport::Session;
 
 use crate::{
-    EngineError, ManifestSource, Result,
+    EngineError, LocalManifestSource, LocalSnapshot, ManifestSource, Result, StoreHashCache,
     receiver::{ManifestReceiver, ManifestSummary},
 };
 
@@ -38,14 +51,27 @@ pub enum ManifestOutcome {
     Received(ManifestSummary),
 }
 
+/// 扫描配置。启用扫描时存在；夹具模式为 `None`。
+#[derive(Debug, Clone, Copy)]
+struct ScanConfig {
+    style: PathStyle,
+    force_rehash: bool,
+}
+
 /// 编排引擎。持有持久化句柄与清单来源；会话状态由方法参数显式传入。
 pub struct Engine {
     store: Store,
     source: Arc<dyn ManifestSource>,
+    /// 启用真实扫描时的快照仓库；夹具模式为 `None`。
+    local: Option<Arc<LocalManifestSource>>,
     capabilities: Capabilities,
     /// 本进程内已完成接收的清单。M3 不持久化清单内容，因此只有真正收到过
     /// 完整清单后才允许发送 `known_*` 触发跳过；列表里的摘要不能单独作为跳过依据。
     received_manifests: HashMap<MappingId, Digest>,
+    /// 扫描配置（`None` 表示只用夹具 / 不扫描）。
+    scanning: Option<ScanConfig>,
+    /// 已启动的文件监听（映射 → watcher）。
+    watchers: HashMap<MappingId, Watcher>,
 }
 
 impl fmt::Debug for Engine {
@@ -63,9 +89,52 @@ impl Engine {
         Self {
             store,
             source,
+            local: None,
             capabilities,
             received_manifests: HashMap::new(),
+            scanning: None,
+            watchers: HashMap::new(),
         }
+    }
+
+    /// 启用真实目录扫描的引擎。
+    ///
+    /// `style` 取 `platform::path_style()`；mtime 容差按每条映射的根路径探测。
+    #[must_use]
+    pub fn with_scanning(store: Store, capabilities: Capabilities, style: PathStyle) -> Self {
+        let local = Arc::new(LocalManifestSource::new());
+        let source: Arc<dyn ManifestSource> = Arc::clone(&local) as Arc<dyn ManifestSource>;
+        Self {
+            store,
+            source,
+            local: Some(local),
+            capabilities,
+            received_manifests: HashMap::new(),
+            scanning: Some(ScanConfig {
+                style,
+                force_rehash: false,
+            }),
+            watchers: HashMap::new(),
+        }
+    }
+
+    /// 是否启用真实扫描。
+    #[must_use]
+    pub fn scanning_enabled(&self) -> bool {
+        self.scanning.is_some()
+    }
+
+    /// 强制下一次扫描忽略哈希缓存。
+    pub fn set_force_rehash(&mut self, force: bool) {
+        if let Some(config) = self.scanning.as_mut() {
+            config.force_rehash = force;
+        }
+    }
+
+    /// 本地快照（最近一次扫描结果）。
+    #[must_use]
+    pub fn local_snapshot(&self, mapping_id: MappingId) -> Option<Arc<LocalSnapshot>> {
+        self.local.as_ref()?.snapshot(mapping_id)
     }
 
     /// 只读存储句柄。
@@ -86,6 +155,7 @@ impl Engine {
         local_root: Vec<u8>,
         mode: SyncMode,
     ) -> Result<MappingRecord> {
+        self.ensure_root_available(&local_root, None)?;
         let mapping_id = generate_mapping_id()?;
         Ok(self
             .store
@@ -98,13 +168,19 @@ impl Engine {
         mapping_id: MappingId,
         local_root: Vec<u8>,
     ) -> Result<MappingRecord> {
+        self.ensure_root_available(&local_root, Some(mapping_id))?;
         Ok(self
             .store
             .accept_mapping(mapping_id, &local_root, now_ms())?)
     }
 
-    /// 删除映射（同事务撤销本端授权）。
+    /// 删除映射（同事务撤销本端授权），并丢弃快照与监听。
     pub fn delete_mapping(&mut self, mapping_id: MappingId) -> Result<()> {
+        self.watchers.remove(&mapping_id);
+        if let Some(local) = &self.local {
+            local.remove(mapping_id);
+        }
+        self.received_manifests.remove(&mapping_id);
         Ok(self.store.delete_mapping(mapping_id, now_ms())?)
     }
 
@@ -123,11 +199,275 @@ impl Engine {
         Ok(self.store.mapping(mapping_id)?)
     }
 
+    // ------------------------------------------------------------------
+    // M4：扫描、基线与差异计划
+    // ------------------------------------------------------------------
+
+    /// 扫描一条映射的本机根并发布清单快照。
+    ///
+    /// 规则（`doc/Database.md` 第三节、`doc/StateMachine.md` G1）：
+    ///
+    /// - 摘要变化才推进代数；`generation + 1` 与摘要更新是同一条语句；
+    /// - **扫描不完整时拒绝发布**：源端清单若缺条目，对端严格模式会据此删除
+    ///   本机文件，因此宁可让服务端返回 `Fault`，也不能发出残缺清单；
+    /// - 哈希缓存按批写回；只在完整扫描时清理失效行。
+    pub fn refresh_local(&mut self, mapping_id: MappingId) -> Result<LocalSnapshot> {
+        let Some(config) = self.scanning else {
+            return Err(EngineError::ScanningDisabled);
+        };
+        let mapping = self
+            .store
+            .mapping(mapping_id)?
+            .ok_or(EngineError::UnknownMapping(mapping_id))?;
+        if !mapping.accepted || mapping.local_root.is_empty() {
+            return Err(EngineError::MappingNotAccepted(mapping_id));
+        }
+        if mapping.grant_revoked {
+            return Err(EngineError::UnauthorizedMapping(mapping_id));
+        }
+
+        let root = platform::root_from_bytes(&mapping.local_root)?;
+        let mut options = ScanOptions::new(config.style);
+        options.force_rehash = config.force_rehash;
+
+        let report = {
+            let cache = StoreHashCache::new(&self.store, mapping_id);
+            scan(&root, &options, Some(&cache))?
+        };
+
+        self.persist_hashes(mapping_id, &report, config.style)?;
+
+        if !report.complete {
+            return Err(EngineError::ScanIncomplete {
+                mapping_id,
+                issues: u64::try_from(report.issues.len()).unwrap_or(u64::MAX),
+            });
+        }
+
+        let generation = if mapping.manifest_digest == Some(report.digest) {
+            mapping.generation
+        } else {
+            mapping.generation.saturating_add(1)
+        };
+        self.store
+            .set_local_manifest(mapping_id, generation, report.digest, now_ms())?;
+
+        let snapshot = LocalSnapshot {
+            mapping_id,
+            generation,
+            digest: report.digest,
+            entries: Arc::new(report.entries),
+            total_bytes: report.total_bytes,
+            complete: report.complete,
+            collisions: report.collisions.len(),
+            hashed: report.hashed.len(),
+            issues: report.issues.len(),
+            reused: report.stats.reused,
+            computed: report.stats.computed,
+        };
+        if let Some(local) = &self.local {
+            local.publish(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    /// 服务某对端前刷新它创建的全部映射；失败只体现在快照缺失上，
+    /// 清单请求会返回 `Fault`，不影响列表对账。
+    fn refresh_created(&mut self, peer: localsync_proto::DeviceId) {
+        if self.scanning.is_none() {
+            return;
+        }
+        let Ok(records) = self.store.mappings_for_peer(peer) else {
+            return;
+        };
+        for record in records
+            .iter()
+            .filter(|record| record.is_created() && record.accepted && !record.grant_revoked)
+        {
+            let _ = self.refresh_local(record.mapping_id);
+        }
+    }
+
+    fn persist_hashes(
+        &mut self,
+        mapping_id: MappingId,
+        report: &ScanReport,
+        style: PathStyle,
+    ) -> Result<()> {
+        const BATCH: usize = 512;
+
+        for chunk in report.hashed.chunks(BATCH) {
+            let rows: Vec<(Vec<u8>, HashCacheEntry)> = chunk
+                .iter()
+                .map(|(key, cached)| {
+                    (
+                        key.as_bytes().to_vec(),
+                        HashCacheEntry {
+                            size: cached.size,
+                            mtime_ns: cached.mtime_ns,
+                            hash: cached.hash,
+                        },
+                    )
+                })
+                .collect();
+            self.store
+                .hash_cache_put_batch(mapping_id, &rows, now_ms())?;
+        }
+
+        if report.complete {
+            let mut keep: HashSet<Vec<u8>> = report
+                .entries
+                .iter()
+                .map(|entry| entry.path.key(style).as_bytes().to_vec())
+                .collect();
+            for collision in &report.collisions {
+                keep.insert(collision.key.as_bytes().to_vec());
+            }
+            self.store.hash_cache_prune(mapping_id, &keep)?;
+        }
+        Ok(())
+    }
+
+    /// 拒绝与已有映射根相等或嵌套的本地目录。
+    ///
+    /// 重叠的映射会重复扫描同一批文件，严格模式下两次同步还会互相删除对方的条目。
+    /// 判定用平台归一化键（Windows / Android 折叠大小写与尾随点空格），
+    /// `store` 只保留字节精确去重作为二道防线。
+    fn ensure_root_available(&self, local_root: &[u8], except: Option<MappingId>) -> Result<()> {
+        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for record in self.store.mappings()? {
+            if Some(record.mapping_id) == except || !record.accepted || record.local_root.is_empty()
+            {
+                continue;
+            }
+            let other = platform::root_key(&platform::root_from_bytes(&record.local_root)?)?;
+            if platform::roots_overlap(&key, &other) {
+                return Err(EngineError::MappingRootConflict {
+                    existing: record.mapping_id,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 读取某映射的全部基线（`sync_state`）。
+    pub fn baselines(&self, mapping_id: MappingId) -> Result<HashMap<PathKey, Baseline>> {
+        let rows = self.store.baselines(mapping_id)?;
+        let mut baselines = HashMap::with_capacity(rows.len());
+        for (key, record) in rows {
+            baselines.insert(
+                PathKey::from_bytes(key),
+                Baseline {
+                    size: record.size,
+                    mtime_ns: record.mtime_ns,
+                    hash: record.hash,
+                },
+            );
+        }
+        Ok(baselines)
+    }
+
+    /// 用最近一次本地快照与本轮对端清单生成计划。
+    ///
+    /// 本地快照未就绪（未扫描 / 扫描不完整）时返回错误：不得拿不完整视图做判定。
+    pub fn plan(
+        &self,
+        mapping_id: MappingId,
+        remote: &[localsync_proto::ManifestEntry],
+        mode: SyncMode,
+        choices: &HashMap<PathKey, ConflictChoice>,
+    ) -> Result<MappingPlan> {
+        let Some(config) = self.scanning else {
+            return Err(EngineError::ScanningDisabled);
+        };
+        let Some(snapshot) = self
+            .local
+            .as_ref()
+            .and_then(|local| local.snapshot(mapping_id))
+        else {
+            return Err(EngineError::ManifestUnavailable(format!(
+                "映射 {mapping_id} 尚未扫描"
+            )));
+        };
+        let baselines = self.baselines(mapping_id)?;
+        Ok(plan_mapping(
+            &snapshot.entries,
+            remote,
+            |key| baselines.get(key).copied(),
+            config.style,
+            mode,
+            |key| choices.get(key).copied(),
+        ))
+    }
+
+    /// 为全部已接受映射启动文件监听，返回启动成功的条数。
+    ///
+    /// 失败（平台不支持 / 不可用）不报错：正确性地板是全扫，监听只是触发器。
+    pub fn start_watching(&mut self) -> Result<usize> {
+        if self.scanning.is_none() {
+            return Err(EngineError::ScanningDisabled);
+        }
+        let records = self.store.mappings()?;
+        let mut started = 0;
+        for record in records
+            .iter()
+            .filter(|record| record.accepted && !record.local_root.is_empty())
+        {
+            if self.watchers.contains_key(&record.mapping_id) {
+                continue;
+            }
+            let Ok(root) = platform::root_from_bytes(&record.local_root) else {
+                continue;
+            };
+            if let Ok(watcher) = platform::watch(&root) {
+                self.watchers.insert(record.mapping_id, watcher);
+                started += 1;
+            }
+        }
+        Ok(started)
+    }
+
+    /// 已启动的监听数。
+    #[must_use]
+    pub fn watcher_count(&self) -> usize {
+        self.watchers.len()
+    }
+
+    /// 取走监听到的脏路径（按映射分组）。
+    ///
+    /// 事件只用于触发刷新与给对端 `ChangesHint`；**漏报由全扫兜底**。
+    pub fn take_dirty(&mut self) -> Vec<(MappingId, Vec<PathBuf>)> {
+        let mut dirty = Vec::new();
+        for (mapping_id, watcher) in &self.watchers {
+            let paths = watcher.drain();
+            if !paths.is_empty() {
+                dirty.push((*mapping_id, paths));
+            }
+        }
+        dirty
+    }
+
+    /// 按监听事件刷新清单。哈希缓存保证只有变化文件重算。
+    ///
+    /// 目录遍历仍走全量扫描：v1 不按子树做增量遍历，宁可多走一次目录，
+    /// 也不接受"监听漏报导致漏判"。
+    pub fn refresh_dirty(&mut self) -> Result<Vec<LocalSnapshot>> {
+        let dirty = self.take_dirty();
+        let mut snapshots = Vec::new();
+        for (mapping_id, _paths) in dirty {
+            if let Ok(snapshot) = self.refresh_local(mapping_id) {
+                snapshots.push(snapshot);
+            }
+        }
+        Ok(snapshots)
+    }
+
     /// 构造发给某对端的列表：只含本端创建的映射。
     ///
     /// `generation` / `digest` 以 [`ManifestSource`] 为准（M3 夹具，M4 扫描结果）；
     /// 清单尚未就绪时退回数据库字段。
-    pub fn build_listing(&self, peer: localsync_proto::DeviceId) -> Result<MappingsListing> {
+    pub fn build_listing(&mut self, peer: localsync_proto::DeviceId) -> Result<MappingsListing> {
+        self.refresh_created(peer);
         let records = self.store.mappings_for_peer(peer)?;
         let mut mappings = Vec::new();
         for record in records.iter().filter(|record| record.is_created()) {
@@ -410,6 +750,18 @@ impl Engine {
                 session,
                 FaultCode::Unauthorized,
                 &format!("映射 {mapping_id} 未接受或授权已撤销"),
+            )
+            .await;
+        }
+
+        // 访问校验通过后才扫描：未知 / 越权映射必须回对应的 Fault，而不是被扫描错误掩盖。
+        if self.scanning.is_some()
+            && let Err(error) = self.refresh_local(mapping_id)
+        {
+            return send_fault(
+                session,
+                FaultCode::Internal,
+                &format!("无法提供清单：{error}"),
             )
             .await;
         }

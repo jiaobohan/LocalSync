@@ -8,12 +8,19 @@ publish = false
 
 [dependencies]
 localsync-identity = { path = "../identity" }
+localsync-proto = { path = "../proto" }
 thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "event"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
 
 # 本 crate 是唯一的 unsafe 边界（DPAPI FFI）：收紧到 deny，只允许在 windows 模块内 allow。

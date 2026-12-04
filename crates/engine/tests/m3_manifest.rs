@@ -36,6 +36,12 @@ fn loopback(endpoint: &PeerEndpoint) -> SocketAddr {
     )
 }
 
+/// 映射根字节：平台绝对路径（M4 起根路径必须是绝对路径）。
+fn root(label: &str) -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!("localsync-m3-{label}"));
+    localsync_platform::encode_path(&path).unwrap()
+}
+
 fn store_with_peer(peer: DeviceId) -> Store {
     let mut store = Store::open_in_memory().unwrap();
     store
@@ -79,12 +85,12 @@ fn setup_mapping(
     b_id: DeviceId,
 ) -> MappingId {
     let record = engine_a
-        .create_mapping(b_id, b"/a".to_vec(), SyncMode::Loose)
+        .create_mapping(b_id, root("a"), SyncMode::Loose)
         .unwrap();
     let listing = engine_a.build_listing(b_id).unwrap();
     engine_b.apply_listing(a_id, &listing).unwrap();
     let accepted = engine_b
-        .accept_mapping(record.mapping_id, b"/b".to_vec())
+        .accept_mapping(record.mapping_id, root("b"))
         .unwrap();
     assert!(accepted.accepted);
     record.mapping_id
@@ -124,7 +130,7 @@ async fn listing_reconciliation_adds_pending_and_accepts() {
     );
 
     let mapping = engine_a
-        .create_mapping(b_id, b"/a".to_vec(), SyncMode::Loose)
+        .create_mapping(b_id, root("a"), SyncMode::Loose)
         .unwrap();
 
     let (a_result, b_result) = tokio::join!(
@@ -139,11 +145,11 @@ async fn listing_reconciliation_adds_pending_and_accepts() {
     assert_eq!(pending.peer_generation, 0);
 
     engine_b
-        .accept_mapping(mapping.mapping_id, b"/b".to_vec())
+        .accept_mapping(mapping.mapping_id, root("b"))
         .unwrap();
     let accepted = engine_b.mapping(mapping.mapping_id).unwrap().unwrap();
     assert!(accepted.accepted);
-    assert_eq!(accepted.local_root, b"/b");
+    assert_eq!(accepted.local_root, root("b"));
 
     close_sessions(&a_session, &b_session).await;
 }
@@ -263,7 +269,7 @@ async fn unknown_mapping_returns_fault() {
         }],
     };
     engine_b.apply_listing(a_id, &listing).unwrap();
-    engine_b.accept_mapping(phantom, b"/b".to_vec()).unwrap();
+    engine_b.accept_mapping(phantom, root("b")).unwrap();
 
     let serve_session = Arc::clone(&a_session);
     let serve = tokio::spawn(async move {
@@ -331,7 +337,7 @@ fn revoking_grant_degrades_listing_without_deleting_mapping() {
         capabilities(),
     );
     let mapping = engine
-        .create_mapping(b_id, b"/a".to_vec(), SyncMode::Loose)
+        .create_mapping(b_id, root("a"), SyncMode::Loose)
         .unwrap();
 
     let active = engine.build_listing(b_id).unwrap();

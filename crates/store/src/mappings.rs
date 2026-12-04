@@ -430,6 +430,36 @@ impl Store {
         Ok(change)
     }
 
+    /// 更新本机目录的代数与清单摘要。
+    ///
+    /// 规格 `doc/Database.md` 第三节「代数推进」：`generation + 1` 与
+    /// `manifest_digest` 更新同事务。这里是单条 UPDATE，本身即一个事务。
+    pub fn set_local_manifest(
+        &mut self,
+        mapping_id: MappingId,
+        generation: u64,
+        digest: Digest,
+        now_ms: i64,
+    ) -> Result<()> {
+        let changed = self.connection.execute(
+            "UPDATE mappings
+                SET generation = ?2, manifest_digest = ?3, updated_at = ?4
+              WHERE mapping_id = ?1",
+            params![
+                mapping_id.as_bytes().to_vec(),
+                u64_to_i64(generation)?,
+                digest.as_bytes().to_vec(),
+                now_ms,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::MappingNotFound {
+                mapping_id: mapping_id.to_hex(),
+            });
+        }
+        Ok(())
+    }
+
     /// 记录对端最近一次清单的代数与摘要（供下次 `ManifestOpen` 跳过交换）。
     pub fn set_peer_manifest(
         &mut self,

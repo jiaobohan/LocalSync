@@ -1,4 +1,4 @@
-//! 持久化层：SQLite schema、迁移、信任库、映射 / 授权、清单暂存。
+//! 持久化层：SQLite schema、迁移、信任库、映射 / 授权、清单暂存、哈希缓存与基线。
 //!
 //! 规格：`doc/Database.md`。本 crate 只做"存取"与事务边界，不做业务判定：
 //! 会话状态归 `engine`，哈希归 `fs`，路径归一化键由 `proto::path` 生成后原样存取。
@@ -6,15 +6,19 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod cache;
 mod devices;
 mod mappings;
 mod schema;
 mod stage;
+mod state;
 
+pub use cache::HashCacheEntry;
 pub use devices::{DeviceRecord, NewDevice, TrustState};
 pub use mappings::{ListingChange, MappingOrigin, MappingRecord};
 pub use schema::SCHEMA_VERSION;
 pub use stage::{ManifestStage, StageError};
+pub use state::{BaselineRecord, BaselineStatus};
 
 use std::path::Path;
 

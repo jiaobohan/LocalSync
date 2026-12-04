@@ -15,11 +15,18 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod path;
+mod roots;
 mod secure;
 mod storage;
+mod watch;
 
-pub use path::{decode_path, encode_path};
+pub use path::{decode_path, decode_relative_path, encode_path, encode_relative_path};
+pub use roots::{
+    DEFAULT_MTIME_TOLERANCE_NS, FAT_MTIME_TOLERANCE_NS, RootKey, mtime_tolerance_ns, path_style,
+    root_bytes, root_from_bytes, root_key, roots_overlap,
+};
 pub use storage::{IdentityStore, KEY_FILE_NAME};
+pub use watch::{WATCH_FALLBACK_INTERVAL, Watcher, watch};
 
 use std::path::PathBuf;
 
@@ -71,6 +78,15 @@ pub enum PlatformError {
 
     #[error("私钥文件损坏，拒绝覆盖现有密钥：{detail}")]
     CorruptKeyFile { detail: String },
+
+    #[error("根路径非法：{detail}")]
+    InvalidRootPath { detail: String },
+
+    #[error("文件监听不可用：{detail}")]
+    WatchUnavailable { detail: String },
+
+    #[error("协议路径：{0}")]
+    Proto(#[from] localsync_proto::ProtoError),
 }
 
 pub type Result<T, E = PlatformError> = std::result::Result<T, E>;

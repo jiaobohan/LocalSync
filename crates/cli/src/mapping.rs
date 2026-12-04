@@ -4,17 +4,21 @@
 
 use std::{path::Path, sync::Arc};
 
-use localsync_engine::{FixtureManifestSource, ManifestOutcome, ManifestSource, NoManifestSource};
+use localsync_engine::{
+    Engine, FixtureManifestSource, ManifestOutcome, ManifestSource, NoManifestSource,
+};
 use localsync_proto::{DeviceId, MappingId, SyncMode};
 use localsync_store::{MappingOrigin, Store, TrustState};
 use pico_args::Arguments;
 
-use crate::{CliError, now_ms, open_store, profile};
+use crate::{CliError, Profile, capabilities, open_store, profile};
 
 /// `localsync mapping <list|create|accept|delete>`。
 pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
     let subcommand = args.subcommand()?.ok_or_else(|| {
-        CliError::Message("mapping 需要子命令：list / create / accept / revoke / delete".to_owned())
+        CliError::Message(
+            "mapping 需要子命令：list / scan / create / accept / revoke / delete".to_owned(),
+        )
     })?;
 
     match subcommand.as_str() {
@@ -33,12 +37,12 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
                 .ok_or_else(|| CliError::Message("mapping create 缺少 --root".to_owned()))?;
             let mode = parse_mode(args.opt_value_from_str::<_, String>("--mode")?)?;
             let profile = profile(args)?;
-            let mut store = open_store(&profile)?;
+            let store = open_store(&profile)?;
             let peer = resolve_device(&store, &peer_text)?;
             let root_path = absolute_path(&root_text)?;
             let root = localsync_platform::encode_path(root_path)?;
-            let mapping_id = localsync_engine::generate_mapping_id()?;
-            let record = store.create_mapping(mapping_id, peer, &root, mode, now_ms())?;
+            let mut engine = local_engine(&profile)?;
+            let record = engine.create_mapping(peer, root, mode)?;
             println!("已创建映射：{}", record.mapping_id);
             println!(
                 "对端：{}  模式：{}",
@@ -57,10 +61,10 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
                 .opt_value_from_str("--root")?
                 .ok_or_else(|| CliError::Message("mapping accept 缺少 --root".to_owned()))?;
             let profile = profile(args)?;
-            let mut store = open_store(&profile)?;
             let root_path = absolute_path(&root_text)?;
             let root = localsync_platform::encode_path(root_path)?;
-            let record = store.accept_mapping(mapping_id, &root, now_ms())?;
+            let mut engine = local_engine(&profile)?;
+            let record = engine.accept_mapping(mapping_id, root)?;
             println!("已接受映射：{}", record.mapping_id);
             println!("本机目录：{root_text}");
             Ok(())
@@ -71,8 +75,8 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
                 .map_err(|_| CliError::Message("mapping revoke 需要映射 ID".to_owned()))?;
             let mapping_id = parse_mapping_id(&mapping_text)?;
             let profile = profile(args)?;
-            let mut store = open_store(&profile)?;
-            store.revoke_mapping_grant(mapping_id, now_ms())?;
+            let mut engine = local_engine(&profile)?;
+            engine.revoke_grant(mapping_id)?;
             println!("已撤销授权（映射保留）：{mapping_id}");
             Ok(())
         }
@@ -82,13 +86,45 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
                 .map_err(|_| CliError::Message("mapping delete 需要映射 ID".to_owned()))?;
             let mapping_id = parse_mapping_id(&mapping_text)?;
             let profile = profile(args)?;
-            let mut store = open_store(&profile)?;
-            store.delete_mapping(mapping_id, now_ms())?;
+            let mut engine = local_engine(&profile)?;
+            engine.delete_mapping(mapping_id)?;
             println!("已删除映射：{mapping_id}");
             Ok(())
         }
+        "scan" => {
+            let mapping_text: String = args
+                .free_from_str()
+                .map_err(|_| CliError::Message("mapping scan 需要映射 ID".to_owned()))?;
+            let mapping_id = parse_mapping_id(&mapping_text)?;
+            let force = args.contains("--force");
+            let profile = profile(args)?;
+            let store = open_store(&profile)?;
+            let mut engine =
+                Engine::with_scanning(store, capabilities(), localsync_platform::path_style());
+            engine.set_force_rehash(force);
+            let snapshot = engine.refresh_local(mapping_id)?;
+            println!(
+                "扫描完成：{} 条 / {} 字节，代数 {}，摘要 {}",
+                snapshot.entries.len(),
+                snapshot.total_bytes,
+                snapshot.generation,
+                snapshot.digest.short()
+            );
+            println!(
+                "哈希：复用 {} / 重算 {} / 写回缓存 {}；折叠碰撞 {} 处；扫描问题 {} 个",
+                snapshot.reused,
+                snapshot.computed,
+                snapshot.hashed,
+                snapshot.collisions,
+                snapshot.issues
+            );
+            if force {
+                println!("（--force：本轮忽略哈希缓存）");
+            }
+            Ok(())
+        }
         other => Err(CliError::Message(format!(
-            "未知 mapping 子命令 `{other}`，可用：list / create / accept / revoke / delete"
+            "未知 mapping 子命令 `{other}`，可用：list / scan / create / accept / revoke / delete"
         ))),
     }
 }
@@ -120,11 +156,15 @@ fn print_mappings(store: &Store) -> Result<(), CliError> {
                 .display()
                 .to_string()
         };
-        let digest = record
+        let local_digest = record
+            .manifest_digest
+            .map_or_else(|| "-".to_owned(), |digest| digest.short());
+        let peer_digest = record
             .peer_digest
             .map_or_else(|| "-".to_owned(), |digest| digest.short());
+        let pending = store.pending_count(record.mapping_id)?;
         println!(
-            "  本机目录={root}  授权={}  代数={}  对端代数={}  对端摘要={digest}",
+            "  本机目录={root}  授权={}  本机代数={}  本机摘要={local_digest}  对端代数={}  对端摘要={peer_digest}  待定={pending}",
             if record.grant_revoked {
                 "已撤销"
             } else {
@@ -242,6 +282,34 @@ pub(crate) fn fixture_source(args: &mut Arguments) -> Result<Arc<dyn ManifestSou
             "--fixture-generation 需要同时提供 --fixture-entries".to_owned(),
         )),
         None => Ok(Arc::new(NoManifestSource)),
+    }
+}
+
+/// 本地映射操作用的引擎（不涉及会话；扫描按需触发）。
+fn local_engine(profile: &Profile) -> Result<Engine, CliError> {
+    Ok(Engine::with_scanning(
+        open_store(profile)?,
+        capabilities(),
+        localsync_platform::path_style(),
+    ))
+}
+
+/// 依据 `--scan` 选择引擎：真实目录扫描，或 M3 的夹具 / 空来源。
+pub(crate) fn engine(
+    profile: &Profile,
+    capabilities: localsync_proto::Capabilities,
+    scan: bool,
+    source: &Arc<dyn ManifestSource>,
+) -> Result<Engine, CliError> {
+    let store = open_store(profile)?;
+    if scan {
+        Ok(Engine::with_scanning(
+            store,
+            capabilities,
+            localsync_platform::path_style(),
+        ))
+    } else {
+        Ok(Engine::new(store, Arc::clone(source), capabilities))
     }
 }
 

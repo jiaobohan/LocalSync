@@ -41,6 +41,15 @@ pub enum PathStyle {
 pub struct PathKey(Vec<u8>);
 
 impl PathKey {
+    /// 从持久化字节恢复键。
+    ///
+    /// 只用于把 `store` 里存下的 `path_key` 还原成比较用的键；不校验内容
+    /// （键本身是不透明的字节序列）。
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
     /// 原始字节。
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

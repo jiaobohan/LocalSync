@@ -1,0 +1,233 @@
+//! 四类差异判定与变更归属。
+//!
+//! 规格：`doc/StateMachine.md` 第二节。比较纪律：
+//!
+//! - **内容是否相同只由 `hash` 裁决**，`size` 参与分类但不参与"内容相同"的最终裁决
+//!   （`size` 不同必然 `hash` 不同，所以先比 `size` 只是等价的快速路径）；
+//! - `mtime_ns` **不参与** 分类，也不参与本地缓存命中（`fs` 要求 size + mtime 完全一致）；
+//! - 目录没有 `hash`：目录之间只要 `kind` / `size` 相同即视为一致，内容差异由子项驱动。
+
+use localsync_proto::{Digest, ManifestEntry};
+
+/// 基线快照：上一次两侧一致时的本机条目。
+///
+/// 来源是 `sync_state`（`doc/Database.md` 第 5 表）。基线是"单方修改 / 双方修改"的
+/// 唯一依据，缺失即无基线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Baseline {
+    /// 一致时的大小。
+    pub size: u64,
+    /// 一致时的修改时间（纳秒），只用于展示，不参与判定。
+    pub mtime_ns: i64,
+    /// 一致时的内容哈希。
+    pub hash: Digest,
+}
+
+/// 差异归属：双方均有且不同时，是谁改的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeSide {
+    /// 只有源端改过。
+    RemoteChanged,
+    /// 只有本机改过。
+    LocalChanged,
+    /// 双方都改过，或无法判定（无基线、类型不同、基线自相矛盾）。
+    Both,
+}
+
+/// 四类差异。`PathCollision` 不是内容差异，而是扫描结果的键冲突，
+/// 单独占一类以保证"绝不静默覆盖"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffClass {
+    /// 一致。
+    Same,
+    /// 仅源端有。
+    RemoteOnly,
+    /// 仅本机有。
+    LocalOnly,
+    /// 双方均有但不同，携带归属。
+    Different(ChangeSide),
+    /// 同一归一化键下有多条不同路径。
+    PathCollision,
+}
+
+/// 判定一条路径的差异类。
+///
+/// `(None, None)` 按规格返回 [`DiffClass::Same`]：两侧都没有条目，不参与动作。
+#[must_use]
+pub fn classify(
+    local: Option<&ManifestEntry>,
+    remote: Option<&ManifestEntry>,
+    baseline: Option<&Baseline>,
+) -> DiffClass {
+    let (local, remote) = match (local, remote) {
+        (None, None) => return DiffClass::Same,
+        (None, Some(_)) => return DiffClass::RemoteOnly,
+        (Some(_), None) => return DiffClass::LocalOnly,
+        (Some(local), Some(remote)) => (local, remote),
+    };
+
+    // 逐字对应 `doc/StateMachine.md` 的判定式：类型、大小、哈希都要相同。
+    // `hash.is_some() == hash.is_some()` 在 `Option` 相等时恒真，保留是为了与规格
+    // 一一对照（文件缺哈希属于损坏输入，不能因为比较式被简化而放过）。
+    let same = local.kind == remote.kind
+        && local.size == remote.size
+        && local.hash == remote.hash
+        && local.hash.is_some() == remote.hash.is_some();
+    if same {
+        return DiffClass::Same;
+    }
+
+    DiffClass::Different(attribute(local, remote, baseline))
+}
+
+/// 差异归属。只在 [`DiffClass::Different`] 时使用。
+///
+/// 判定顺序与规格一致：无基线 → 类型不同 → 单方修改 → 其余按双方修改。
+#[must_use]
+pub fn attribute(
+    local: &ManifestEntry,
+    remote: &ManifestEntry,
+    baseline: Option<&Baseline>,
+) -> ChangeSide {
+    let Some(baseline) = baseline else {
+        return ChangeSide::Both;
+    };
+    if local.kind != remote.kind {
+        return ChangeSide::Both;
+    }
+
+    let local_same = local.hash == Some(baseline.hash);
+    let remote_same = remote.hash == Some(baseline.hash);
+    match (local_same, remote_same) {
+        (true, false) => ChangeSide::RemoteChanged,
+        (false, true) => ChangeSide::LocalChanged,
+        // 双方都改过，或"双方都和基线相同却仍被判为不同"（基线自相矛盾，
+        // 例如大小 / 类型变了但哈希没变）：按更保守的一侧处理。
+        _ => ChangeSide::Both,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use localsync_proto::{EntryKind, PathBytes};
+
+    fn file(name: &str, size: u64, seed: u8) -> ManifestEntry {
+        ManifestEntry::file(
+            PathBytes::from_utf8(name).unwrap(),
+            size,
+            0,
+            Digest::from_bytes([seed; 32]),
+        )
+    }
+
+    fn baseline(seed: u8, size: u64) -> Baseline {
+        Baseline {
+            size,
+            mtime_ns: 0,
+            hash: Digest::from_bytes([seed; 32]),
+        }
+    }
+
+    #[test]
+    fn missing_on_both_sides_is_same() {
+        assert_eq!(classify(None, None, None), DiffClass::Same);
+    }
+
+    #[test]
+    fn one_side_only() {
+        let entry = file("a", 1, 1);
+        assert_eq!(classify(None, Some(&entry), None), DiffClass::RemoteOnly);
+        assert_eq!(classify(Some(&entry), None, None), DiffClass::LocalOnly);
+    }
+
+    #[test]
+    fn equal_content_is_same_even_without_baseline() {
+        let local = file("a", 3, 7);
+        let remote = file("a", 3, 7);
+        assert_eq!(classify(Some(&local), Some(&remote), None), DiffClass::Same);
+    }
+
+    #[test]
+    fn equal_content_wins_over_mtime() {
+        let local = file("a", 3, 7);
+        let mut remote = file("a", 3, 7);
+        remote.mtime_ns = 123_456_789;
+        assert_eq!(classify(Some(&local), Some(&remote), None), DiffClass::Same);
+    }
+
+    #[test]
+    fn without_baseline_different_content_is_both() {
+        let local = file("a", 3, 1);
+        let remote = file("a", 3, 2);
+        assert_eq!(
+            classify(Some(&local), Some(&remote), None),
+            DiffClass::Different(ChangeSide::Both)
+        );
+    }
+
+    #[test]
+    fn baseline_attributes_single_side_changes() {
+        let local = file("a", 3, 1);
+        let remote = file("a", 3, 2);
+        let base = Baseline {
+            size: 3,
+            mtime_ns: 0,
+            hash: Digest::from_bytes([1; 32]),
+        };
+        assert_eq!(
+            classify(Some(&local), Some(&remote), Some(&base)),
+            DiffClass::Different(ChangeSide::RemoteChanged)
+        );
+
+        let base = Baseline {
+            size: 3,
+            mtime_ns: 0,
+            hash: Digest::from_bytes([2; 32]),
+        };
+        assert_eq!(
+            classify(Some(&local), Some(&remote), Some(&base)),
+            DiffClass::Different(ChangeSide::LocalChanged)
+        );
+
+        let base = baseline(9, 3);
+        assert_eq!(
+            classify(Some(&local), Some(&remote), Some(&base)),
+            DiffClass::Different(ChangeSide::Both)
+        );
+    }
+
+    #[test]
+    fn kind_change_is_always_both() {
+        let local = file("a", 0, 1);
+        let remote = ManifestEntry::dir(PathBytes::from_utf8("a").unwrap(), 0);
+        let base = baseline(1, 0);
+        assert_eq!(
+            classify(Some(&local), Some(&remote), Some(&base)),
+            DiffClass::Different(ChangeSide::Both)
+        );
+        assert_eq!(local.kind, EntryKind::File);
+    }
+
+    #[test]
+    fn contradictory_baseline_is_both() {
+        // 大小变了但两端哈希都等于基线：基线不可能同时匹配两侧，按保守处理。
+        let local = file("a", 5, 1);
+        let remote = file("a", 6, 1);
+        let base = baseline(1, 5);
+        assert_eq!(
+            classify(Some(&local), Some(&remote), Some(&base)),
+            DiffClass::Different(ChangeSide::Both)
+        );
+    }
+
+    #[test]
+    fn directories_compare_without_hash() {
+        let local = ManifestEntry::dir(PathBytes::from_utf8("d").unwrap(), 0);
+        let mut remote = ManifestEntry::dir(PathBytes::from_utf8("d").unwrap(), 0);
+        assert_eq!(classify(Some(&local), Some(&remote), None), DiffClass::Same);
+        remote.mtime_ns = 42;
+        assert_eq!(classify(Some(&local), Some(&remote), None), DiffClass::Same);
+    }
+}

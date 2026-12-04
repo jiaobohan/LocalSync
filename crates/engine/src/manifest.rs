@@ -1,11 +1,14 @@
 //! 清单来源抽象与 M3 夹具。
 //!
-//! `ManifestSource` 由 `engine` 定义、M4 的 `fs` 扫描结果实现；本模块只负责
-//! "某条映射当前代数 / 摘要 / 条目流"的接口与测试夹具。
+//! `ManifestSource` 由 `engine` 定义，M4 起由真实扫描（[`crate::LocalManifestSource`]）
+//! 实现；本模块保留接口、夹具与"快照流"。
 //!
-//! 注意：M3 **不计算哈希**（`doc/Roadmap.md` M3 边界）。夹具摘要只是确定性的
-//! 32 字节值，不是 BLAKE3；真正的规范摘要重算在 M4 由 `fs` 接入。
+//! M4 起夹具也使用**规范摘要**（`fs::ManifestDigest`），因此接收侧重算校验对夹具
+//! 同样生效；不再有"假 32 字节值"。
 
+use std::sync::Arc;
+
+use localsync_fs::ManifestDigest;
 use localsync_proto::{Digest, ManifestEntry, MappingId, PathBytes};
 use localsync_store::MappingRecord;
 
@@ -16,7 +19,7 @@ use crate::ManifestSourceError;
 pub struct ManifestHeader {
     /// 目录代数。
     pub generation: u64,
-    /// 整份清单摘要（M3 夹具值，M4 为 BLAKE3）。
+    /// 整份清单摘要（BLAKE3，规范序列见 `doc/Protocol.md`）。
     pub digest: Digest,
     /// 条目总数（文件 + 目录）。
     pub entry_count: u64,
@@ -24,7 +27,7 @@ pub struct ManifestHeader {
     pub total_bytes: u64,
 }
 
-/// 清单来源。M4 由 `fs` 实现；M3 用 [`FixtureManifestSource`]。
+/// 清单来源。真实实现是 [`crate::LocalManifestSource`]，测试可用 [`FixtureManifestSource`]。
 pub trait ManifestSource: Send + Sync {
     /// 当前清单头部；尚未扫描完成时返回 `None`。
     fn header(&self, mapping: &MappingRecord) -> Option<ManifestHeader>;
@@ -33,7 +36,7 @@ pub trait ManifestSource: Send + Sync {
     fn stream(&self, mapping: &MappingRecord) -> Option<Box<dyn ManifestStream + Send>>;
 }
 
-/// 逐条读取清单。实现者不得把整棵目录树一次性放进内存。
+/// 逐条读取清单。编码后的整份清单不得进内存；扫描快照（条目索引）允许常驻。
 pub trait ManifestStream: Send {
     /// 与 [`ManifestSource::header`] 返回相同值。
     fn header(&self) -> ManifestHeader;
@@ -64,26 +67,34 @@ pub struct FixtureManifestSource {
     generation: u64,
     entries: u64,
     total_bytes: u64,
+    digest: Digest,
 }
 
 impl FixtureManifestSource {
     /// 创建夹具。`entries` 是条目数，`generation` 是目录代数。
+    ///
+    /// 摘要在构造时按规范序列算好，与真实扫描走同一条路径。
     #[must_use]
     pub fn new(entries: u64, generation: u64) -> Self {
         let total_bytes = (0..entries).fold(0_u64, |total, index| {
             total.saturating_add(fixture_size(index))
         });
+        let mut digest = ManifestDigest::new();
+        for index in 0..entries {
+            digest.update(&fixture_entry(index));
+        }
         Self {
             generation,
             entries,
             total_bytes,
+            digest: digest.finish(),
         }
     }
 
-    fn header_for(&self, mapping_id: MappingId) -> ManifestHeader {
+    fn header_for(&self) -> ManifestHeader {
         ManifestHeader {
             generation: self.generation,
-            digest: fixture_digest(mapping_id, self.generation, self.entries),
+            digest: self.digest,
             entry_count: self.entries,
             total_bytes: self.total_bytes,
         }
@@ -91,13 +102,13 @@ impl FixtureManifestSource {
 }
 
 impl ManifestSource for FixtureManifestSource {
-    fn header(&self, mapping: &MappingRecord) -> Option<ManifestHeader> {
-        Some(self.header_for(mapping.mapping_id))
+    fn header(&self, _mapping: &MappingRecord) -> Option<ManifestHeader> {
+        Some(self.header_for())
     }
 
-    fn stream(&self, mapping: &MappingRecord) -> Option<Box<dyn ManifestStream + Send>> {
+    fn stream(&self, _mapping: &MappingRecord) -> Option<Box<dyn ManifestStream + Send>> {
         Some(Box::new(FixtureStream {
-            header: self.header_for(mapping.mapping_id),
+            header: self.header_for(),
             next: 0,
         }))
     }
@@ -121,15 +132,56 @@ impl ManifestStream for FixtureStream {
 
         let index = self.next;
         self.next += 1;
-        let path = PathBytes::from_utf8(&format!("fixture/{index:07}.bin"))
-            .map_err(|error| ManifestSourceError::Message(error.to_string()))?;
-        let hash = Digest::from_bytes([(index % 251) as u8; 32]);
-        Ok(Some(ManifestEntry::file(
-            path,
-            fixture_size(index),
-            1_700_000_000_000_000_000_i64.saturating_add(index as i64),
-            hash,
-        )))
+        Ok(Some(fixture_entry(index)))
+    }
+}
+
+/// 夹具条目。格式是常量，构造必定成功；这里用 `expect` 是唯一允许的例外，
+/// 失败即测试夹具损坏，不是生产输入。
+#[allow(clippy::expect_used)]
+fn fixture_entry(index: u64) -> ManifestEntry {
+    let path = PathBytes::from_utf8(&format!("fixture/{index:07}.bin"))
+        .expect("夹具路径 `fixture/<7位数字>.bin` 恒定合法");
+    let hash = Digest::from_bytes([(index % 251) as u8; 32]);
+    ManifestEntry::file(
+        path,
+        fixture_size(index),
+        1_700_000_000_000_000_000_i64.saturating_add(index as i64),
+        hash,
+    )
+}
+
+/// 由已扫描快照提供条目流：只持有 `Arc<Vec<_>>`，不复制条目。
+#[derive(Debug)]
+pub struct SnapshotStream {
+    header: ManifestHeader,
+    entries: Arc<Vec<ManifestEntry>>,
+    next: usize,
+}
+
+impl SnapshotStream {
+    /// 基于快照条目与头部创建流。
+    #[must_use]
+    pub fn new(entries: Arc<Vec<ManifestEntry>>, header: ManifestHeader) -> Self {
+        Self {
+            header,
+            entries,
+            next: 0,
+        }
+    }
+}
+
+impl ManifestStream for SnapshotStream {
+    fn header(&self) -> ManifestHeader {
+        self.header
+    }
+
+    fn next_entry(&mut self) -> std::result::Result<Option<ManifestEntry>, ManifestSourceError> {
+        let entry = self.entries.get(self.next).cloned();
+        if entry.is_some() {
+            self.next += 1;
+        }
+        Ok(entry)
     }
 }
 
@@ -137,25 +189,11 @@ fn fixture_size(index: u64) -> u64 {
     1 + index % 4096
 }
 
-fn fixture_digest(mapping_id: MappingId, generation: u64, entries: u64) -> Digest {
-    let id = mapping_id.as_bytes();
-    let generation = generation.to_le_bytes();
-    let entries = entries.to_le_bytes();
-    let mut bytes = [0_u8; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = id[index % id.len()]
-            ^ generation[index % generation.len()]
-            ^ entries[index % entries.len()]
-            ^ (index as u8).wrapping_mul(31);
-    }
-    Digest::from_bytes(bytes)
-}
-
 impl FixtureManifestSource {
     /// 夹具摘要（测试用）。
     #[must_use]
-    pub fn digest_for(&self, mapping_id: MappingId) -> Digest {
-        self.header_for(mapping_id).digest
+    pub fn digest_for(&self, _mapping_id: MappingId) -> Digest {
+        self.digest
     }
 }
 

@@ -25,8 +25,9 @@ pub use codec::{
 pub use error::{PathError, ProtoError, Result};
 pub use id::{DeviceId, Digest, MappingId, SessionId};
 pub use manifest::{
-    ChunkLimits, EntryKind, FileId, MAX_CHUNK_BYTES, MAX_ENTRIES_PER_CHUNK, MAX_MANIFEST_BYTES,
-    MAX_MANIFEST_ENTRIES, ManifestChunker, ManifestEntry, chunk_all,
+    ChunkLimits, EntryKind, FileId, MANIFEST_DIGEST_DOMAIN, MAX_CHUNK_BYTES, MAX_ENTRIES_PER_CHUNK,
+    MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, ManifestChunker, ManifestEntry, canonical_entry_len,
+    chunk_all, encode_canonical_entry,
 };
 pub use message::{
     Bye, ByeReason, ChangesHint, Fault, FaultCode, FileAbort, FileAccept, FileDone, FileOpen,

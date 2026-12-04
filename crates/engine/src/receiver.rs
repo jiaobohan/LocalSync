@@ -3,8 +3,9 @@
 //! 对端清单是不可信输入。本模块逐块校验序号、字节上限、条目 / 总字节预算，
 //! 全部通过后才交给上层；任一步失败整轮作废（暂存随 `ManifestStage` 丢弃）。
 //!
-//! M3 不重算规范摘要（`doc/Roadmap.md` M3 边界）：只校验 `Begin` / `End`
-//! 声明的摘要一致，以及结束时的条目数与总字节数。重算在 M4 由 `fs` 接入。
+//! M4 起按规范序列重算清单摘要（`doc/Protocol.md`「清单摘要」）：对端声明的
+//! `digest` 只是断言，接收侧必须自己算一遍；不符即整轮作废。条目按路径字节升序
+//! 从暂存表逐行读出，不整份进内存。
 
 use localsync_proto::{
     Digest, MAX_CHUNK_BYTES, MAX_ENTRIES_PER_CHUNK, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES,
@@ -21,7 +22,7 @@ pub struct ManifestSummary {
     pub mapping_id: MappingId,
     /// 源端代数。
     pub generation: u64,
-    /// 清单摘要（源端声明；M4 起可由接收侧重算校验）。
+    /// 清单摘要（已由接收侧按规范序列重算并核对）。
     pub digest: Digest,
     /// 条目总数。
     pub entry_count: u64,
@@ -176,6 +177,20 @@ impl ManifestReceiver {
             return Err(inconsistent("暂存表计数与接收计数不一致"));
         }
 
+        // 规范摘要重算：顺序、编码与发送端完全一致（路径字节升序 + 域分隔）。
+        let mut hasher = localsync_fs::ManifestDigest::new();
+        let recomputed_entries = self.stage.for_each_ordered(|entry| {
+            hasher.update(&entry);
+            Ok(())
+        })?;
+        if recomputed_entries != self.entry_count {
+            return Err(inconsistent("暂存表行数与 Begin 声明不一致"));
+        }
+        let recomputed = hasher.finish();
+        if recomputed != self.digest {
+            return Err(inconsistent("清单摘要与内容不符"));
+        }
+
         Ok(ManifestSummary {
             mapping_id: self.mapping_id,
             generation: self.generation,
@@ -229,18 +244,27 @@ mod tests {
         }
     }
 
+    fn canonical(entries: &[ManifestEntry]) -> Digest {
+        let mut sorted = entries.to_vec();
+        sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        localsync_fs::digest_entries(&sorted)
+    }
+
     #[test]
     fn valid_manifest_matches_counts() {
-        let mut receiver = ManifestReceiver::begin(&begin(2, 3)).unwrap();
-        receiver
-            .push(&ManifestChunk {
-                seq: 0,
-                entries: vec![file("a", 1), file("b", 2)],
-            })
-            .unwrap();
-        let summary = receiver.finish(&end(1)).unwrap();
+        let entries = vec![file("a", 1), file("b", 2)];
+        let declared = canonical(&entries);
+        let mut begin = begin(2, 3);
+        begin.digest = declared;
+        let mut end = end(1);
+        end.digest = declared;
+
+        let mut receiver = ManifestReceiver::begin(&begin).unwrap();
+        receiver.push(&ManifestChunk { seq: 0, entries }).unwrap();
+        let summary = receiver.finish(&end).unwrap();
         assert_eq!(summary.entry_count, 2);
         assert_eq!(summary.total_bytes, 3);
+        assert_eq!(summary.digest, declared);
     }
 
     #[test]

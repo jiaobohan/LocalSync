@@ -1,7 +1,8 @@
 //! 清单条目与分块（见 `doc/Protocol.md` 第四节）。
 //!
 //! 分块上限（512 条 / 1 MiB）在这里定义，`transport` 只负责按块发送并施加背压；
-//! 清单摘要由 `fs` 计算，本模块只承载 32 字节结果。
+//! 清单摘要由 `fs` 计算，本模块承载 32 字节结果与**规范编码**
+//! （[`encode_canonical_entry`]，摘要输入的唯一实现）。
 
 use crate::{
     codec::encoded_len,
@@ -46,7 +47,7 @@ pub struct ManifestEntry {
     pub kind: EntryKind,
     /// 文件字节数；目录为 0。
     pub size: u64,
-    /// 修改时间，Unix 纪元纳秒（不信任跨设备时钟，只用于跳过重哈希）。
+    /// 修改时间，Unix 纪元纳秒（不信任跨设备时钟；本地缓存只在 size + mtime 精确匹配时复用哈希）。
     pub mtime_ns: i64,
     /// 文件内容哈希；目录为 `None`。空文件的哈希是空内容的 BLAKE3。
     pub hash: Option<Digest>,
@@ -112,6 +113,53 @@ impl ManifestEntry {
         }
         Ok(())
     }
+}
+
+/// 清单摘要的规范编码域分隔串。
+///
+/// 摘要是 BLAKE3(`DOMAIN ‖ 逐条规范编码`)，条目顺序为**路径原始字节升序**
+/// （不是平台归一化键：归一化键随平台折叠大小写，跨平台无法复现同一顺序）。
+/// 本 crate 只定义编码，不实现哈希（哈希归 `fs`）。
+/// 规格：`doc/Protocol.md`「清单摘要」。
+pub const MANIFEST_DIGEST_DOMAIN: &[u8] = b"localsync.manifest.v1\0";
+
+/// 把一条清单条目写入规范编码（摘要输入）。
+///
+/// 编码只含内容语义，不含 `PathBytes` 的编码标记：同一字节序列就是同一路径。
+/// 字段顺序固定，任何改动都必须升级 [`MANIFEST_DIGEST_DOMAIN`]。
+pub fn encode_canonical_entry(entry: &ManifestEntry, out: &mut Vec<u8>) {
+    out.push(entry.kind as u8);
+    out.extend_from_slice(&(entry.path.len() as u32).to_le_bytes());
+    out.extend_from_slice(entry.path.as_bytes());
+    out.extend_from_slice(&entry.size.to_le_bytes());
+    out.extend_from_slice(&entry.mtime_ns.to_le_bytes());
+    match entry.hash {
+        Some(digest) => {
+            out.push(1);
+            out.extend_from_slice(digest.as_bytes());
+        }
+        None => out.push(0),
+    }
+    match entry.file_id {
+        Some(FileId(value)) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+/// 规范条目编码的字节长度（用于预算）。
+#[must_use]
+pub fn canonical_entry_len(entry: &ManifestEntry) -> usize {
+    1 + 4
+        + entry.path.len()
+        + 8
+        + 8
+        + 1
+        + entry.hash.map_or(0, |_| 32)
+        + 1
+        + entry.file_id.map_or(0, |_| 16)
 }
 
 /// 分块上限。默认值见 [`MAX_ENTRIES_PER_CHUNK`] 与 [`MAX_CHUNK_BYTES`]。
