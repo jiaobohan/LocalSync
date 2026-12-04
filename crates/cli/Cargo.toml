@@ -1,0 +1,23 @@
+[package]
+name = "localsync-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "LocalSync 双 CLI 联调工具（引擎先行阶段）"
+publish = false
+
+[[bin]]
+name = "localsync"
+path = "src/main.rs"
+
+[dependencies]
+localsync-discovery = { path = "../discovery" }
+localsync-identity = { path = "../identity" }
+localsync-proto = { path = "../proto" }
+localsync-transport = { path = "../transport" }
+pico-args = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

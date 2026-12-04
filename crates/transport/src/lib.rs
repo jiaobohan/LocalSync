@@ -14,9 +14,12 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod backoff;
 pub mod tls;
 
 use std::{net::SocketAddr, sync::Arc};
+
+pub use backoff::Backoff;
 
 use localsync_identity::Identity;
 use localsync_proto::{

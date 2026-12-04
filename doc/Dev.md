@@ -9,10 +9,12 @@ Cargo.toml              workspace（edition 2024，resolver 3）
 crates/
 ├── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
 ├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID（M1）
-└── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁（M1）
+├── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁、重连退避（M1）
+├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
+└── cli/                双 CLI 联调工具：discover / serve / connect（M1）
 ```
 
-尚未开始的 crate（`discovery` / `fs` / `diff` / `store` / `engine` / `platform` / `cli` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+尚未开始的 crate（`fs` / `diff` / `store` / `engine` / `platform` / `ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -53,7 +55,9 @@ cargo build --workspace --all-targets --offline
 | `rustls` | 0.23.47 | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
 | `rustls-pki-types` | 1.16.0 | `transport` | 证书 / 私钥 DER 类型（rustls 的公开类型层） |
 | `socket2` | 0.6.5 | `transport` | 显式设置 UDP 收发缓冲（std 无此 API；Windows 默认 64 KB 会卡吞吐） |
-| `tokio` | 1.54.1 | `transport` 及后续 | 异步运行时；`macros` 仅测试用 |
+| `tokio` | 1.54.1 | `transport`、`cli` 及后续 | 异步运行时；`macros` / `signal` 供 CLI 与测试使用 |
+| `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
+| `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 
 已确定、尚未引入：
 
@@ -103,6 +107,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 代理误配：`~/.gitconfig` 的 `http.proxy=127.0.0.1:7897` 指向未运行的本地代理，cargo 也会读它 | 访问 crates.io 报 `Failed to connect ... over proxy 127.0.0.1` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器删该文件或改回代理地址 |
 | Android 工具链缺失 | T1（Android 前置验证）无法开工 | 见 `doc/Roadmap.md` 第三节 T1 与第六节决策节点的顺延说明 |
 | 仅 `x86_64-pc-windows-msvc` target | 无法在本机交叉验证 Debian / Android 构建 | M7 / M8 前补 target 与交叉构建环境 |
+| 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号） | v1 只承诺 IPv4 局域网；IPv6-only 网络列入二期评估 |
 
 ## 八、M0 门禁记录
 
@@ -128,3 +133,17 @@ cargo test --workspace --offline       59 passed / 0 failed
 - `localsync-identity`：15 单测（DER 解析、SPKI 与证书一致性、设备 ID 稳定性）；
 - `localsync-transport`：2 单测 + 5 回环集成测试（双向握手、SPKI 固定拒绝、同时发起只保留一条连接、能力位不兼容透出）；
 - 集成测试全部走 127.0.0.1 的真实 QUIC，用时 0.32s，不依赖外网与 mDNS。
+
+### M1 发现与 CLI 切片（2026-12-03）
+
+```text
+cargo test --workspace --offline       76 passed / 0 failed
+```
+
+- `localsync-discovery`：6 单测（广告只含版本 / ID 前缀 / 端口、TXT 解析与拒绝、端口交叉校验、IPv6 过滤、前缀往返）；
+- `localsync-transport`：新增退避策略 3 单测（指数增长、上限、确定性抖动）；
+- `localsync-cli`：3 单测（`--to` 解析、hex 格式、前缀匹配）；
+- 手工联调（本机双进程，Windows）：
+  - `serve` + `connect --to 127.0.0.1:<port> --once` → 建连并握手成功，两端打印同一设备 ID；
+  - `serve` + `connect --to <16 位前缀> --once` → mDNS 发现并建连；
+  - `serve --timeout 5` + `connect`（无 `--once`）→ 对端退出后打印"连接断开"并按 0.5s 起步退避重连。

@@ -57,9 +57,13 @@
 
 **进度（2026-12-03，进行中）**：
 
-- 已完成：`crates/identity`（Ed25519 自签证书、证书 SPKI 提取、设备 ID = BLAKE3(SPKI)）；`crates/transport`（单端口双栈端点、TLS 1.3 双向认证 + SPKI 固定、控制流对称握手、连接仲裁判定 `keep_connection`）；
-- 已验证（127.0.0.1 真实 QUIC）：两端握手交换设备名与能力交集；期望 SPKI 不符时**建连即失败**；双方同时发起时两端各保留同一条连接；能力位不兼容原样透出；
-- 待完成：`mdns-sd` 注册 / 发现与接口变化重注册；断线自动重连；0-RTT；手动 IP 兜底；双 CLI 联调工具（含局域网 UDP 实测，用于本里程碑决策点）。
+- 已完成：
+  - `crates/identity`：Ed25519 自签证书、证书 SPKI 提取、设备 ID = BLAKE3(SPKI)；
+  - `crates/transport`：单端口双栈端点、TLS 1.3 双向认证 + SPKI 固定、控制流对称握手、连接仲裁 `keep_connection`、重连退避 `Backoff`；
+  - `crates/discovery`：`_localsync._udp.local.` 注册与浏览，TXT 只含协议版本 / 设备 ID 前缀 / 端口，TXT 不合规即拒绝，接口地址增删由 `DaemonEvent::IpAdd/IpDel` 观测并支持显式重注册；
+  - `crates/cli`：`discover` / `serve` / `connect` 三个子命令，支持 mDNS 前缀发现与 `ip:port` 手动兜底，断线按指数退避自动重连；
+- 已验证（本机双进程 + 127.0.0.1 真实 QUIC）：两端握手交换设备名与能力交集；期望 SPKI 不符时**建连即失败**；双方同时发起时两端各保留同一条连接；mDNS 前缀发现后建连；对端退出后自动重连；
+- 待完成：0-RTT 会话恢复；**局域网双机实测**（含 Windows 防火墙放行 UDP），用于关闭本里程碑的"UDP 是否可用"决策节点。
 
 ### M2 配对与信任（S）
 
@@ -176,6 +180,7 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 
 ## 七、风险与缓冲
 
+- **v1 只支持 IPv4 局域网**：发现层过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号）；IPv6-only 网络不支持，二期再评估；
 - 关键路径上最可能失控的是 **M4（差异引擎）** 与 **M8（Android）**，各自预留独立缓冲；
 - **M4 未通过不进入 M5**：差异引擎的错误会污染传输与 UI 的判断；
 - **T1 失败不阻塞引擎期**，但必须早于 M7 决定 UI 方案；
