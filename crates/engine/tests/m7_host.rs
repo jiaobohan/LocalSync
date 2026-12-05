@@ -13,7 +13,8 @@ use std::{
 };
 
 use localsync_engine::{
-    HostCommand, HostConfig, HostEvent, HostHandle, HostTarget, MappingView, SyncTerminalView,
+    ConflictChoice, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget, MappingView,
+    PreviewClass, SyncTerminalView,
 };
 use localsync_proto::{PeerName, SyncMode};
 
@@ -470,4 +471,112 @@ async fn trusted_devices_are_reported_at_startup_and_after_pairing() {
     drop(b);
     let _ = fs::remove_dir_all(&a_data);
     let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn conflict_choices_round_trip_through_the_channel() {
+    let a_data = temp_dir("conflict-a");
+    let b_data = temp_dir("conflict-b");
+    let a_root = temp_dir("conflict-root-a");
+    let b_root = temp_dir("conflict-root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    fs::write(a_root.join("conflict.txt"), b"source version").unwrap();
+    fs::write(a_root.join("remote.txt"), b"from source").unwrap();
+    fs::write(b_root.join("conflict.txt"), b"local version").unwrap();
+
+    // 预演给出冲突项与可回传的归一化键。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+    });
+    let event = wait_for(&mut b, "冲突预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert_eq!(preview.counts.conflicts, 1);
+    let conflict = preview
+        .items
+        .iter()
+        .find(|item| item.class == PreviewClass::DifferentBoth)
+        .expect("预演应包含冲突项");
+    assert!(!conflict.path_key.as_bytes().is_empty());
+
+    // 逐路径选择保留对方；执行后该条目一致且冲突已解决。
+    b.send(HostCommand::SyncExecute {
+        choices: vec![(conflict.path_key.clone(), ConflictChoice::KeepRemote)],
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "冲突同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.conflicts_resolved, 1);
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(
+        fs::read(b_root.join("conflict.txt")).unwrap(),
+        b"source version"
+    );
+    assert_eq!(fs::read(b_root.join("remote.txt")).unwrap(), b"from source");
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
 }

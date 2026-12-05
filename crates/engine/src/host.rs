@@ -255,6 +255,8 @@ pub enum PreviewAction {
 /// 差异视图中的一条。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewItemView {
+    /// 归一化键：逐路径冲突选择回传给 `SyncExecute`。
+    pub path_key: PathKey,
     /// 路径（优先本机，其次源端）。
     pub path: PathBuf,
     /// 条目类型。
@@ -1565,6 +1567,7 @@ fn preview_view(prepared: &PreparedSync) -> SyncPreviewView {
         .items
         .iter()
         .map(|item| PreviewItemView {
+            path_key: item.key.clone(),
             path: item.local.as_ref().or(item.remote.as_ref()).map_or_else(
                 || PathBuf::from("<碰撞>"),
                 |entry| decode_or_label(&entry.path),

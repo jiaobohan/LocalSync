@@ -44,6 +44,19 @@ export struct PreviewRow {
     warning: bool,
 }
 
+export struct TrashRow {
+    id: string,
+    title: string,
+    detail: string,
+    restorable: bool,
+}
+
+export struct ConflictRow {
+    path: string,
+    detail: string,
+    choice: int,
+}
+
 export component MainWindow inherits Window {
     title: "LocalSync";
     preferred-width: 900px;
@@ -104,6 +117,22 @@ export component MainWindow inherits Window {
     in property <string> summary-text: "";
     in property <[PreviewRow]> preview-items;
 
+    // 冲突处理（M7e）。
+    in property <bool> conflict-dialog-open: false;
+    in property <[ConflictRow]> conflicts;
+    in property <int> conflict-total: 0;
+    in property <int> conflict-chosen: 0;
+    in property <int> conflict-draft-chosen: 0;
+
+    // 严格删除确认（G3，M7e）。
+    in property <bool> needs-delete-confirm: false;
+    in property <bool> delete-dialog-open: false;
+    in property <string> delete-hint: "";
+    in property <[string]> delete-paths;
+
+    // 回收站（M7e）。
+    in property <[TrashRow]> trash;
+
     // 映射对话框：创建 / 接受 / 删除 / 撤销授权。
     in-out property <string> dialog: "";
     in-out property <string> dialog-title: "";
@@ -138,6 +167,15 @@ export component MainWindow inherits Window {
     callback leave-preview();
     callback mapping-dialog-confirm();
     callback mapping-dialog-cancel();
+    callback refresh-trash();
+    callback trash-restore(id: string);
+    callback open-conflicts();
+    callback choose-conflict(index: int, choice: int);
+    callback choose-all-conflicts(choice: int);
+    callback conflict-dialog-save();
+    callback conflict-dialog-cancel();
+    callback delete-dialog-confirm();
+    callback delete-dialog-cancel();
 
     property <bool> actions-enabled: !root.pairing && !root.connected && !root.connecting;
     // 入站服务期间宿主不处理本地命令；映射相关操作只在本端主动拨号或空闲时可用。
@@ -214,6 +252,12 @@ export component MainWindow inherits Window {
                             primary: root.tab == 1;
                             enabled: !root.syncing && !root.previewing;
                             clicked => { root.switch-tab(1); }
+                        }
+                        Button {
+                            text: "回收站";
+                            primary: root.tab == 2;
+                            enabled: !root.syncing && !root.previewing;
+                            clicked => { root.switch-tab(2); }
                         }
                     }
                     Button {
@@ -761,8 +805,13 @@ export component MainWindow inherits Window {
 
                     HorizontalBox {
                         spacing: 8px;
+                        if root.conflict-total > 0 : Button {
+                            text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
+                            enabled: !root.syncing;
+                            clicked => { root.open-conflicts(); }
+                        }
                         Button {
-                            text: "执行同步";
+                            text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
                             primary: true;
                             enabled: root.can-execute;
                             clicked => { root.execute-sync(); }
@@ -1026,6 +1075,114 @@ export component MainWindow inherits Window {
             }
         }
 
+        if root.tab == 2 : VerticalBox {
+            horizontal-stretch: 1;
+            spacing: 6px;
+
+            HorizontalBox {
+                spacing: 8px;
+                Text {
+                    text: "回收站";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "\{root.trash.length} 条";
+                    font-size: 12px;
+                    color: Palette.foreground;
+                    opacity: 0.6;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "刷新";
+                    enabled: root.mapping-actions-enabled;
+                    clicked => { root.refresh-trash(); }
+                }
+            }
+
+            Text {
+                text: "删除与覆盖前的旧版本保存在这里；恢复会放回原路径，目标已存在时拒绝覆盖。";
+                font-size: 12px;
+                color: Palette.foreground;
+                opacity: 0.6;
+                wrap: word-wrap;
+            }
+
+            if root.trash.length == 0 : Text {
+                text: "回收站为空。";
+                color: Palette.foreground;
+                opacity: 0.6;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                vertical-stretch: 1;
+            }
+
+            if root.trash.length > 0 : ListView {
+                for entry in root.trash : VerticalBox {
+                    padding-bottom: 6px;
+                    Rectangle {
+                        height: 64px;
+                        background: Palette.alternate-background;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        border-radius: 6px;
+
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 8px;
+
+                            VerticalBox {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+
+                                Text {
+                                    text: entry.title;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                    Tooltip {
+                                        VerticalBox {
+                                            Text {
+                                                text: entry.title;
+                                                color: Palette.foreground;
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: entry.detail;
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.65;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalBox {
+                                alignment: center;
+                                if entry.restorable : Button {
+                                    text: "恢复";
+                                    enabled: root.mapping-actions-enabled;
+                                    clicked => { root.trash-restore(entry.id); }
+                                }
+                                if !entry.restorable : Text {
+                                    text: "目标已存在";
+                                    font-size: 11px;
+                                    color: root.warning-color;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
     }
 
     // 配对浮层：遮住主界面，避免配对期间触发其他会话命令。
@@ -1246,5 +1403,249 @@ export component MainWindow inherits Window {
             }
         }
     }
+
+    // 冲突处理：逐项三选项；保存后才会写回预演结果。
+    if root.conflict-dialog-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000066;
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 48px, 620px);
+            height: min(parent.height - 40px, 420px);
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 8px;
+
+            VerticalBox {
+                padding: 20px;
+                spacing: 8px;
+
+                Text {
+                    text: "处理冲突";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: "逐项选择终局；全部选择后才能执行。保留本地会把该条目标为待定。";
+                    font-size: 13px;
+                    color: Palette.foreground;
+                    opacity: 0.75;
+                    wrap: word-wrap;
+                }
+
+                HorizontalBox {
+                    spacing: 6px;
+                    Text {
+                        text: "批量选择";
+                        font-size: 12px;
+                        color: Palette.foreground;
+                        opacity: 0.6;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: "保留对方";
+                        clicked => { root.choose-all-conflicts(1); }
+                    }
+                    Button {
+                        text: "两边都留";
+                        clicked => { root.choose-all-conflicts(2); }
+                    }
+                    Button {
+                        text: "保留本地";
+                        clicked => { root.choose-all-conflicts(3); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: "\{root.conflict-draft-chosen}/\{root.conflict-total} 已选择";
+                        font-size: 12px;
+                        color: Palette.foreground;
+                        opacity: 0.6;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.conflicts.length == 0 : Text {
+                    text: "当前没有需要处理的冲突。";
+                    color: Palette.foreground;
+                    opacity: 0.6;
+                    vertical-stretch: 1;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if root.conflicts.length > 0 : ListView {
+                    for conflict[index] in root.conflicts : VerticalBox {
+                        padding-bottom: 6px;
+                        Rectangle {
+                            height: 92px;
+                            background: Palette.alternate-background;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            border-radius: 6px;
+
+                            VerticalBox {
+                                padding: 8px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: conflict.path;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                    Tooltip {
+                                        VerticalBox {
+                                            Text {
+                                                text: conflict.path;
+                                                color: Palette.foreground;
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: conflict.detail;
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.65;
+                                    overflow: elide;
+                                }
+                                HorizontalBox {
+                                    spacing: 4px;
+                                    Button {
+                                        text: "保留对方";
+                                        primary: conflict.choice == 1;
+                                        clicked => { root.choose-conflict(index, 1); }
+                                    }
+                                    Button {
+                                        text: "两边都留";
+                                        primary: conflict.choice == 2;
+                                        clicked => { root.choose-conflict(index, 2); }
+                                    }
+                                    Button {
+                                        text: "保留本地";
+                                        primary: conflict.choice == 3;
+                                        clicked => { root.choose-conflict(index, 3); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: "取消";
+                        clicked => { root.conflict-dialog-cancel(); }
+                    }
+                    Button {
+                        text: "保存选择";
+                        primary: true;
+                        enabled: root.conflict-draft-chosen == root.conflict-total;
+                        clicked => { root.conflict-dialog-save(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // 严格删除确认（G3）：展示方向与待删清单，确认后才发送执行命令。
+    if root.delete-dialog-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000066;
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 48px, 560px);
+            height: min(parent.height - 40px, 400px);
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 8px;
+
+            VerticalBox {
+                padding: 20px;
+                spacing: 8px;
+
+                Text {
+                    text: "确认严格删除";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: root.delete-hint;
+                    font-size: 13px;
+                    color: Palette.foreground;
+                    opacity: 0.75;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "以下本机条目将移入回收站后从映射目录删除（取消则不做任何写入）：";
+                    font-size: 12px;
+                    color: root.warning-color;
+                    wrap: word-wrap;
+                }
+
+                if root.delete-paths.length == 0 : Text {
+                    text: "没有待删条目。";
+                    color: Palette.foreground;
+                    opacity: 0.6;
+                    vertical-stretch: 1;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if root.delete-paths.length > 0 : ListView {
+                    for path in root.delete-paths : Rectangle {
+                        height: 28px;
+                        Text {
+                            text: path;
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            Tooltip {
+                                VerticalBox {
+                                    Text {
+                                        text: path;
+                                        color: Palette.foreground;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: "取消";
+                        clicked => { root.delete-dialog-cancel(); }
+                    }
+                    Button {
+                        text: "确认删除并执行";
+                        primary: true;
+                        clicked => { root.delete-dialog-confirm(); }
+                    }
+                }
+            }
+        }
+    }
+
 
 }

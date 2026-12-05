@@ -1157,3 +1157,60 @@ cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
 - 入站会话期间不能执行本地映射 / 同步操作，需对端结束会话或本端断开；这是 M7a 串行宿主语义的体现，UI 已显式禁用并提示；
 - 未在 Windows / Debian 系统内做人工视觉验收，双机真实同步（含映射创建 / 接受 / 预演 / 执行）并入 M7e；
 - 无新增依赖，沿用 M7c 的 dev-dependencies。
+
+## 二十一、M7e 门禁记录（2026-12-05）
+
+**范围**：冲突三选项、严格删除确认、回收站撤销。复用 M7a 的命令 / 事件；`PreviewItemView` 增加 `path_key`，`engine` 重导出 `ConflictChoice`，不新增协议消息。真实双机 GUI 验收仍待执行。
+
+**契约变更**：
+
+- `PreviewItemView.path_key: PathKey`：逐路径冲突选择回传给 `SyncExecute`；UI 不自行编码路径。
+- `localsync_engine::ConflictChoice` 重导出，UI 不必依赖 `diff` 领域 crate。
+- G3 继续使用 `DeletePreviewView`；回收站继续使用 `TrashList` / `Trash` / `TrashRestore`。
+
+**UI**：
+
+- 「处理冲突」对话框：逐项三选项、批量选择、草稿与已提交分离；全部选择后才能保存 / 执行；保留本地会落待定。
+- 严格删除确认对话框：方向、首次严格同步标记、完整待删清单；确认后才发送 `SyncExecute`，取消零写入。
+- 「回收站」页签：按映射合并 `Trash` 事件，打开页签自动请求 `TrashList`，恢复按钮按 `restorable` 禁用；目标已存在时显示原因。
+- 冲突 / 删除确认 / 映射对话框互斥由遮罩层保证；入站会话期间回收站刷新与恢复禁用。
+
+**门禁**：
+
+```bash
+cargo fmt --all -- --check                                    通过
+cargo clippy --workspace --all-targets --offline -- -D warnings 通过
+cargo test --workspace --offline                               通过（310 passed / 0 failed / 2 ignored；ignored = M5 1 GiB 手动用例 + M7 截图生成器）
+cargo build --workspace --all-targets --offline                通过
+```
+
+**测试**：
+
+- 引擎：`conflict_choices_round_trip_through_the_channel` 覆盖 `PreviewItemView.path_key` 与实际冲突执行；
+- UI 24 个用例（新增 / 重写）：`preview_gates_execute_on_conflicts_and_delete_confirmation`、`conflict_rows_and_choice_mapping`、`trash_rows_show_peer_kind_size_and_time`、`trash_events_merge_per_mapping_and_reset_on_refresh`，以及原有事件序列 / 映射 / 对话框用例；
+- 启动冒烟：两个实例同时运行 8 秒，窗口无 panic、stderr 为空。
+
+**无头布局截图**（软件渲染，非系统窗口）：
+
+- [冲突预演（待处理提示与入口）](visual/m7e/preview-conflicts.png)
+- [处理冲突对话框](visual/m7e/conflicts.png)
+- [严格删除预演（确认入口）](visual/m7e/preview-delete.png)
+- [严格删除确认对话框](visual/m7e/delete-confirm.png)
+- [回收站页签](visual/m7e/trash.png)
+- [640×420 回收站](visual/m7e/trash-min-640x420.png)
+
+重新生成：
+
+```bash
+cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
+# 输出到 target/m7-screenshots/，M7c–M7e 截图一起生成
+```
+
+**已知边界**：
+
+- **真实双机 GUI 验收未执行**：冲突三选项、严格删除确认、回收站恢复需要 Windows + Debian 真实目录验证，M7e 仍为进行中；
+- 冲突必须逐项或批量选择，未选择不得执行；执行期间宿主不处理取消命令，UI 只在预演阶段提供取消；
+- G3 确认对话框取消只回到预演，不发送执行命令；预演占用的严格方向租约由「取消预演」/ 切换页签释放；
+- 回收站恢复目标已存在时拒绝覆盖；孤儿 `.localsync/trash` 文件不自动清理（沿用 M6 边界）；
+- 回收站页签在入站会话期间不刷新（宿主串行语义），会话结束后可手动刷新；
+- 无新增依赖；截图仍为无头软件渲染，不代表系统原生外观。

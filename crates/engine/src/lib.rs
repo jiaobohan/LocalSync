@@ -37,6 +37,7 @@ pub use host::{
     TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
+pub use localsync_diff::ConflictChoice;
 pub use manifest::{
     FixtureManifestSource, ManifestHeader, ManifestSource, ManifestStream, NoManifestSource,
     SnapshotStream,
