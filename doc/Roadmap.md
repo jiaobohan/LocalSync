@@ -350,6 +350,18 @@
   - Windows 双实例冒烟 8 秒无 panic / stderr 输出。
 - 已知边界：真实双机 GUI 验收（含冲突、严格删除、回收站恢复）仍待执行，M7e 不能标为完成；冲突必须逐项选择或批量选择，未选择不得执行；回收站恢复目标已存在时拒绝覆盖，孤儿回收站文件不自动清理（沿用 M6 边界）；执行期间不可取消；G3 取消确认只回到预演，不视为会话失败。
 
+**进度（2026-12-05，M7e 真机验收第一轮：缺陷修复）**：
+
+- 双机（Windows 11 ↔ Debian）S0 发现、S1 配对、S2 映射已完成；暂停验收修复以下缺陷，修复后从 S1 重跑：
+  - 配对 / 会话等待用户确认时无报文，quinn 默认 30 s 空闲超时导致点确认即报「流写入失败」：传输层统一启用 5 s 保活、60 s 空闲上限（`crates/transport`）。
+  - 配对成功后 `last_seen_at` / `last_addr` 为空，与手册 S1 预期不符：`Store::pair_device` 同事务写入最近连接地址与时间，宿主与 CLI 同步更新。
+  - 接受映射后状态行停在「正在提交映射操作……」：UI 在对话框完成后按当前会话恢复状态行。
+  - UI 错误未落日志：`HostEvent::Error` / `PairFailed` 写 stderr，便于验收现场取证。
+- 证据：
+  - `crates/transport` 新增 `keep_alive_keeps_idle_control_stream_usable`：600 ms 空闲上限下空闲 1.5 s 后控制流仍可收发；
+  - `crates/ui` 新增 `mapping_dialog_completion_restores_connection_status`，UI 用例 25 个；
+  - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（309 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿，见 `doc/Dev.md` 第二十一节。
+
 **M7f 视觉与交互打磨（S–M，未开始）**：
 
 **目标**：在 M7e 功能验收之后统一视觉与交互细节，不改变同步语义、不新增协议。

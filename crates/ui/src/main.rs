@@ -113,6 +113,9 @@ struct UiState {
     trusted: Vec<TrustedDeviceView>,
     mappings: Vec<MappingView>,
     connected_peer: Option<DeviceId>,
+    /// 当前会话的对端展示名 / 地址，用于对话框关闭后恢复状态行。
+    connected_name: Option<String>,
+    connected_addr: Option<String>,
     /// 当前会话是否由本端主动拨号；入站服务期间本地命令不会被处理。
     outbound: bool,
     selected: Option<MappingId>,
@@ -678,7 +681,27 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
     }
 }
 
+/// 状态行回落到当前真实状态：有会话时显示连接，否则回到发现状态。
+fn default_status(state: &UiState) -> String {
+    match (&state.connected_name, &state.connected_addr) {
+        (Some(name), Some(addr)) => {
+            if state.outbound {
+                format!("已连接：{name}（{addr}）")
+            } else {
+                format!("对端已连接：{name}（{addr}）")
+            }
+        }
+        _ if state.peers.is_empty() => "发现已启动，等待对端上线".to_owned(),
+        _ => format!("已发现 {} 台设备", state.peers.len()),
+    }
+}
+
 fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event: HostEvent) {
+    match &event {
+        HostEvent::Error { detail } => eprintln!("[localsync-ui] 错误：{detail}"),
+        HostEvent::PairFailed { detail } => eprintln!("[localsync-ui] 配对失败：{detail}"),
+        _ => {}
+    }
     window.set_status_error(matches!(
         &event,
         HostEvent::PairFailed { .. } | HostEvent::Error { .. }
@@ -704,6 +727,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_tab(0);
             window.set_outbound(false);
             state.connected_peer = None;
+            state.connected_name = None;
+            state.connected_addr = None;
             state.outbound = false;
             state.selected = None;
             state.mappings.clear();
@@ -769,23 +794,22 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         }
         HostEvent::Connected(connection) => {
             state.connected_peer = Some(connection.peer);
+            state.connected_name = Some(connection.name.clone());
+            state.connected_addr = Some(connection.address.to_string());
             state.outbound = connection.outbound;
             window.set_outbound(connection.outbound);
             window.set_connecting(false);
             window.set_pairing(false);
             window.set_connected(true);
             window.set_connected_name(connection.name.clone().into());
-            let status = if connection.outbound {
-                format!("已连接：{}（{}）", connection.name, connection.address)
-            } else {
-                format!("对端已连接：{}（{}）", connection.name, connection.address)
-            };
-            window.set_status(status.into());
+            window.set_status(default_status(state).into());
             update_selected(window, state);
             refresh_can_execute(window, state);
         }
         HostEvent::Disconnected { detail, .. } => {
             state.connected_peer = None;
+            state.connected_name = None;
+            state.connected_addr = None;
             state.outbound = false;
             state.previewing = false;
             state.syncing = false;
@@ -870,6 +894,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_dialog("".into());
                 window.set_dialog_busy(false);
                 window.set_dialog_error("".into());
+                // 接受 / 创建映射后，状态行不能停在「正在提交映射操作……」。
+                window.set_status(default_status(state).into());
             }
         }
         HostEvent::Preview(preview) => {
@@ -1037,6 +1063,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         }
         HostEvent::Shutdown => {
             state.connected_peer = None;
+            state.connected_name = None;
+            state.connected_addr = None;
             state.outbound = false;
             state.selected = None;
             state.previewing = false;
@@ -2028,6 +2056,40 @@ mod tests {
         });
         assert!(!harness.window.get_connected());
         assert!(!harness.window.get_connecting());
+    }
+
+    #[test]
+    fn mapping_dialog_completion_restores_connection_status() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(connection_event(0xab, "peer", true));
+        assert_eq!(
+            harness.window.get_status(),
+            "已连接：peer（192.168.1.20:47001）"
+        );
+
+        // 模拟接受映射：对话框提交中，状态行临时文案。
+        harness.window.set_dialog("accept".into());
+        harness.window.set_dialog_busy(true);
+        harness.window.set_status("正在提交映射操作……".into());
+        harness.state.dialog_pending = true;
+
+        harness.apply(HostEvent::Mappings(vec![mapping(
+            0x01,
+            0xab,
+            false,
+            true,
+            false,
+            SyncMode::Loose,
+        )]));
+
+        assert_eq!(harness.window.get_dialog(), "");
+        assert!(!harness.window.get_dialog_busy());
+        assert_eq!(
+            harness.window.get_status(),
+            "已连接：peer（192.168.1.20:47001）"
+        );
     }
 
     #[test]

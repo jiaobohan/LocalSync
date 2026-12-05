@@ -22,7 +22,7 @@ pub mod tls;
 
 pub use file::DataStream;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 pub use backoff::Backoff;
 
@@ -31,11 +31,23 @@ use localsync_proto::{
     Capabilities, DeviceId, FRAME_HEADER_BYTES, Hello, HelloAck, MAX_CONTROL_FRAME_BYTES, Msg,
     PROTO_VERSION, PeerName, decode_body, encode_frame, negotiate, verify_agreement,
 };
-use quinn::{Connection, Endpoint, RecvStream, SendStream, Side as QuinnSide, TokioRuntime};
+use quinn::{
+    Connection, Endpoint, IdleTimeout, RecvStream, SendStream, Side as QuinnSide, TokioRuntime,
+    TransportConfig,
+};
 use rustls_pki_types::CertificateDer;
 
 /// UDP 收发缓冲（Windows 默认约 64 KB，会卡吞吐）。
 const SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// QUIC 保活间隔。
+///
+/// GUI 在配对短码核对、预演阅读、冲突逐项选择、严格删除确认期间可能长时间没有业务报文；
+/// 没有保活时 quinn 默认 30 s 空闲超时会把连接断掉，用户点确认即报「流写入失败」。
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 空闲上限：有保活后只负责尽快回收真正失联的连接（丢包 / 对端崩溃）。
+const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 传输层错误。
 #[derive(Debug, thiserror::Error)]
@@ -175,6 +187,7 @@ pub struct PeerEndpoint {
     identity: Identity,
     display_name: PeerName,
     capabilities: Capabilities,
+    transport: Arc<TransportConfig>,
 }
 
 impl PeerEndpoint {
@@ -187,9 +200,29 @@ impl PeerEndpoint {
         capabilities: Capabilities,
         bind_addr: SocketAddr,
     ) -> Result<Self> {
-        let socket = bind_udp(bind_addr)?;
+        Self::bind_tuned(
+            identity,
+            display_name,
+            capabilities,
+            bind_addr,
+            MAX_IDLE_TIMEOUT,
+            KEEP_ALIVE_INTERVAL,
+        )
+    }
 
-        let server_config = tls::server_config(&identity)?;
+    /// 绑定端点并指定空闲上限 / 保活间隔（单测用短周期验证保活行为）。
+    fn bind_tuned(
+        identity: Identity,
+        display_name: PeerName,
+        capabilities: Capabilities,
+        bind_addr: SocketAddr,
+        idle_timeout: Duration,
+        keep_alive: Duration,
+    ) -> Result<Self> {
+        let socket = bind_udp(bind_addr)?;
+        let transport = transport_config(idle_timeout, keep_alive)?;
+
+        let server_config = tls::server_config(&identity, Arc::clone(&transport))?;
         let endpoint = Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(server_config),
@@ -202,6 +235,7 @@ impl PeerEndpoint {
             identity,
             display_name,
             capabilities,
+            transport,
         })
     }
 
@@ -221,7 +255,8 @@ impl PeerEndpoint {
     /// 入站连接没有 `expected_peer`（M1 不做信任库），
     /// 调用方应在 [`Session::establish`] 后按信任库复核。
     pub async fn dial(&self, addr: SocketAddr, expected_peer: Option<DeviceId>) -> Result<Session> {
-        let client_config = tls::client_config(&self.identity, expected_peer)?;
+        let client_config =
+            tls::client_config(&self.identity, expected_peer, Arc::clone(&self.transport))?;
         let connection = self
             .endpoint
             .connect_with(client_config, addr, tls::SERVER_NAME)
@@ -527,6 +562,16 @@ pub fn keep_connection(local: DeviceId, peer: DeviceId, local_side: Side) -> boo
     local_should_be_client == (local_side == Side::Client)
 }
 
+/// 统一的 QUIC 传输参数：保活避免 GUI 长时间无报文时连接被空闲超时关闭。
+fn transport_config(idle_timeout: Duration, keep_alive: Duration) -> Result<Arc<TransportConfig>> {
+    let idle = IdleTimeout::try_from(idle_timeout)
+        .map_err(|error| TransportError::Config(format!("空闲超时无效：{error}")))?;
+    let mut config = TransportConfig::default();
+    config.max_idle_timeout(Some(idle));
+    config.keep_alive_interval(Some(keep_alive));
+    Ok(Arc::new(config))
+}
+
 /// 建 UDP socket 并显式设置收发缓冲（Windows 默认约 64 KB，会卡吞吐）。
 fn bind_udp(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
     let socket = socket2::Socket::new(
@@ -581,6 +626,7 @@ async fn read_message(recv: &mut RecvStream) -> Result<Msg> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use localsync_proto::{Bye, ByeReason};
 
     fn id(seed: u8) -> DeviceId {
         DeviceId::from_bytes([seed; 32])
@@ -610,5 +656,58 @@ mod tests {
         // 情形二：B(大) 发起的那条，两端都丢弃。
         assert!(!keep_connection(small, large, Side::Server));
         assert!(!keep_connection(large, small, Side::Client));
+    }
+
+    fn tuned_peer(name: &str) -> PeerEndpoint {
+        PeerEndpoint::bind_tuned(
+            Identity::generate().unwrap(),
+            PeerName::new(name).unwrap(),
+            Capabilities::NONE,
+            "0.0.0.0:0".parse().unwrap(),
+            // 远小于实际等待时长：没有 keep-alive 时连接必定超时。
+            Duration::from_millis(600),
+            Duration::from_millis(100),
+        )
+        .unwrap()
+    }
+
+    fn loopback(endpoint: &PeerEndpoint) -> SocketAddr {
+        let local = endpoint.local_addr().unwrap();
+        SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            local.port(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_alive_keeps_idle_control_stream_usable() {
+        let a = tuned_peer("a");
+        let b = tuned_peer("b");
+        let (a_id, b_id) = (a.device_id(), b.device_id());
+
+        let (dialed, accepted) = tokio::join!(a.dial(loopback(&b), Some(b_id)), b.accept());
+        let (a_session, b_session) = (dialed.unwrap(), accepted.unwrap());
+        let _ = tokio::join!(
+            a_session.establish(Some(b_id)),
+            b_session.establish(Some(a_id))
+        );
+
+        // 空闲 1.5 s，超过 600 ms 空闲上限；保活应在两端互相触发。
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+        a_session
+            .send_message(&Msg::Bye(Bye {
+                reason: ByeReason::SessionEnd,
+            }))
+            .await
+            .expect("保活期间控制流应保持可写");
+        let received = tokio::time::timeout(Duration::from_secs(2), b_session.recv_message())
+            .await
+            .expect("对端应在保活连接上收到消息")
+            .unwrap();
+        assert_eq!(received.kind(), "Bye");
+
+        a.close();
+        b.close();
     }
 }

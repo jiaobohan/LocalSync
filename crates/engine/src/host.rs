@@ -1266,10 +1266,11 @@ impl Host {
 
         match peer_message {
             Msg::PairConfirm(confirm) if confirm.code_hash == local_hash => {
-                if let Err(error) = self
-                    .engine
-                    .store_mut()
-                    .pair_device(&new_device(info), now_ms())
+                let addr = session.remote_address().to_string();
+                if let Err(error) =
+                    self.engine
+                        .store_mut()
+                        .pair_device(&new_device(info), &addr, now_ms())
                 {
                     self.error(&error);
                     session.close();

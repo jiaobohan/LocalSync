@@ -857,7 +857,11 @@ async fn pair_over_session(
     match peer_message {
         Msg::PairConfirm(confirm) if confirm.code_hash == local_hash => {
             let mut store = open_store(profile)?;
-            store.pair_device(&new_device(info), now_ms())?;
+            store.pair_device(
+                &new_device(info),
+                &session.remote_address().to_string(),
+                now_ms(),
+            )?;
             gate.record_success(peer);
             println!("配对成功：{}（{}）", info.peer_name, peer);
             finish_session(session).await;

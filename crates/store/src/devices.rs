@@ -107,16 +107,18 @@ impl Store {
         TrustState::from_int(trust_state)
     }
 
-    /// 配对成功：入库并以同一事务转为 `Trusted`（写 `paired_at`）。
-    pub fn pair_device(&mut self, device: &NewDevice, now_ms: i64) -> Result<()> {
+    /// 配对成功：入库并以同一事务转为 `Trusted`（写 `paired_at` 与最近连接地址）。
+    pub fn pair_device(&mut self, device: &NewDevice, addr: &str, now_ms: i64) -> Result<()> {
         let tx = self.connection.transaction()?;
         upsert(&tx, device)?;
         let changed = tx.execute(
             "UPDATE devices
                 SET trust_state = 1,
-                    paired_at = COALESCE(paired_at, ?2)
+                    paired_at = COALESCE(paired_at, ?2),
+                    last_seen_at = ?2,
+                    last_addr = ?3
               WHERE device_id = ?1",
-            rusqlite::params![device.device_id.as_bytes().to_vec(), now_ms],
+            rusqlite::params![device.device_id.as_bytes().to_vec(), now_ms, addr],
         )?;
         if changed == 0 {
             return Err(StoreError::UnknownDevice {
@@ -411,7 +413,12 @@ mod tests {
         assert_eq!(record.last_addr.as_deref(), Some("10.0.0.8:9000"));
         assert_eq!(record.last_seen_at, Some(100));
 
-        store.pair_device(&new_device(8, "未配对"), 200).unwrap();
+        store
+            .pair_device(&new_device(8, "未配对"), "10.0.0.8:9000", 200)
+            .unwrap();
+        let record = store.device(device(8)).unwrap().unwrap();
+        assert_eq!(record.paired_at, Some(200));
+        assert_eq!(record.last_addr.as_deref(), Some("10.0.0.8:9000"));
 
         let state = store
             .note_connection(&new_device(8, "改名"), "10.0.0.9:9000", 300)
@@ -427,16 +434,21 @@ mod tests {
     fn pair_device_sets_trust_and_pairing_time_once() {
         let mut store = Store::open_in_memory().unwrap();
 
-        store.pair_device(&new_device(9, "新设备"), 1_000).unwrap();
+        store
+            .pair_device(&new_device(9, "新设备"), "10.0.0.9:9000", 1_000)
+            .unwrap();
         let record = store.device(device(9)).unwrap().unwrap();
         assert_eq!(record.trust_state, TrustState::Trusted);
         assert_eq!(record.paired_at, Some(1_000));
+        assert_eq!(record.last_seen_at, Some(1_000));
+        assert_eq!(record.last_addr.as_deref(), Some("10.0.0.9:9000"));
 
-        // 已配对设备再次配对：保留最早的配对时间。
-        store.pair_device(&new_device(9, "新设备"), 2_000).unwrap();
-        assert_eq!(
-            store.device(device(9)).unwrap().unwrap().paired_at,
-            Some(1_000)
-        );
+        // 已配对设备再次配对：保留最早的配对时间，刷新最近连接。
+        store
+            .pair_device(&new_device(9, "新设备"), "10.0.0.10:9000", 2_000)
+            .unwrap();
+        let record = store.device(device(9)).unwrap().unwrap();
+        assert_eq!(record.paired_at, Some(1_000));
+        assert_eq!(record.last_addr.as_deref(), Some("10.0.0.10:9000"));
     }
 }

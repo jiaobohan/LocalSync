@@ -1214,3 +1214,29 @@ cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
 - 回收站恢复目标已存在时拒绝覆盖；孤儿 `.localsync/trash` 文件不自动清理（沿用 M6 边界）；
 - 回收站页签在入站会话期间不刷新（宿主串行语义），会话结束后可手动刷新；
 - 无新增依赖；截图仍为无头软件渲染，不代表系统原生外观。
+
+### 真机验收第一轮缺陷修复（2026-12-05）
+
+真实双机（Windows 11 ↔ Debian）S0 发现、S1 配对、S2 映射完成后暂停验收，修复以下缺陷；修复后从 S1 重跑验收。
+
+- **空闲断连**：配对短码核对、预演阅读、冲突选择期间连接无业务报文，quinn 默认 30 s 空闲超时导致点确认即报「流写入失败」。`PeerEndpoint` 统一设置 `keep_alive_interval = 5 s`、`max_idle_timeout = 60 s`，客户端与服务端共用同一 `TransportConfig`（`crates/transport/src/lib.rs`、`tls.rs`）。
+- **配对不写最近连接**：`Store::pair_device` 增加 `addr` 参数，同一事务写 `last_seen_at` / `last_addr` 并保留最早 `paired_at`；宿主与 CLI 调用点同步更新。
+- **状态行卡住**：接受 / 创建映射的对话框完成后，UI 按当前会话恢复「已连接：… / 对端已连接：… / 已发现 N 台设备」，不再停在「正在提交映射操作……」。
+- **错误不落日志**：`HostEvent::Error` / `PairFailed` 写 stderr，GUI 错误可在 `ui.log` 中取证。
+
+新增测试：
+
+- `crates/transport`：`keep_alive_keeps_idle_control_stream_usable`（600 ms 空闲上限 + 100 ms 保活，空闲 1.5 s 后控制流仍可收发）；
+- `crates/ui`：`mapping_dialog_completion_restores_connection_status`；
+- `crates/store`：`pair_device_sets_trust_and_pairing_time_once` / `note_connection_registers_pending_device_and_keeps_trust` 覆盖最近连接字段。
+
+门禁：
+
+```bash
+cargo fmt --all -- --check                                     通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（309 passed / 0 failed / 2 ignored）
+cargo build --workspace --all-targets --offline                  通过
+```
+
+Windows 交叉检查未在本机执行：Debian 未安装 `x86_64-pc-windows-msvc` 目标，修复不涉及平台专属代码，由 Windows 侧构建验证。

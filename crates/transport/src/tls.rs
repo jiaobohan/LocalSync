@@ -163,6 +163,7 @@ impl ClientCertVerifier for SpkiVerifier {
 pub(crate) fn client_config(
     identity: &Identity,
     expected: Option<DeviceId>,
+    transport: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(SpkiVerifier::new(expected));
@@ -176,11 +177,16 @@ pub(crate) fn client_config(
 
     let crypto = QuicClientConfig::try_from(crypto)
         .map_err(|error| TransportError::Config(error.to_string()))?;
-    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport);
+    Ok(config)
 }
 
 /// 构造服务端配置：同样要求客户端证书（双向认证）。
-pub(crate) fn server_config(identity: &Identity) -> Result<quinn::ServerConfig, TransportError> {
+pub(crate) fn server_config(
+    identity: &Identity,
+    transport: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ServerConfig, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(SpkiVerifier::new(None));
 
@@ -192,7 +198,9 @@ pub(crate) fn server_config(identity: &Identity) -> Result<quinn::ServerConfig, 
 
     let crypto = QuicServerConfig::try_from(crypto)
         .map_err(|error| TransportError::Config(error.to_string()))?;
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(transport);
+    Ok(config)
 }
 
 fn certificate_chain(identity: &Identity) -> Vec<CertificateDer<'static>> {
