@@ -263,7 +263,7 @@
 | 切片 | 内容 | 前置 | 状态 |
 |---|---|---|---|
 | M7a | 引擎用户面：预演 / 执行拆分、命令 / 事件通道、会话宿主 | — | 已完成（2026-12-04） |
-| M7b | `crates/ui` Slint 骨架，Windows + Debian 构建跑通 | M7a | 进行中（Windows 构建通过，Debian 待验） |
+| M7b | `crates/ui` Slint 骨架，Windows + Debian 构建跑通 | M7a | 进行中（Debian 构建 / 视觉验收通过；Windows 待验） |
 | M7c | 设备列表、发现、配对与信任展示 | M7b | 未开始 |
 | M7d | 映射管理 / 授权、差异预演视图、同步进度 | M7c | 未开始 |
 | M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 未开始 |
@@ -294,7 +294,15 @@
 - `crates/ui`：Slint 骨架，显示设备 ID、监听地址、私钥保护级别、发现列表与状态行；通过 `HostHandle` 命令 / 事件通道启动宿主，100ms 定时器非阻塞取事件，退出时停止 mDNS / 端点并等待宿主线程收尾。
 - 依赖：`slint = "=1.18.1"`（`backend-winit` + `renderer-software`，与 T1 真机验证版本一致），workspace MSRV 由 1.85 上调到 1.92。
 - 证据：`cargo build -p localsync-ui` / `cargo test -p localsync-ui`（3 个用例）通过；`LOCALSYNC_DATA_DIR=<临时目录> localsync-ui.exe` 运行 6 秒无 panic；全量门禁 286 passed / 0 failed / 1 ignored，见 `doc/Dev.md` 第十七节。
-- 待完成：Debian 原生环境构建（本机缺 Linux C 工具链）与 Windows / Debian 人工视觉验收（中文、缩放、窗口生命周期）。
+- 待完成：Windows 人工视觉验收；Debian 原生构建与视觉验收已于 2026-12-05 完成，见下。
+
+**进度（2026-12-05，M7b Debian 构建与视觉验收）**：
+
+- Debian 13 原生构建 `cargo build -p localsync-ui --offline` 通过（`target/debug/localsync-ui`），Slint 1.18.1 winit 后端在 Wayland / X11 均可启动；
+- 视觉验收覆盖空态、发现态（1–2 台设备）、100% / 200%、X11 / Wayland、深色模式、640×420 最小窗口、tooltip、Tab / Enter / Esc 与标题栏关闭；
+- 验收中修复：窗口被 `width` / `height` 锁定为固定尺寸；元信息行溢出；发现卡片撑满整页；`Mappings` 事件覆盖状态行；硬编码颜色在深色模式下对比度不足；界面残留内部里程碑字样。常规颜色改用 `Palette`（错误红按深浅色单独取值），设备 ID 缩短并提供完整 tooltip；
+- 证据：全量门禁 286 passed / 0 failed / 1 ignored；UI 单测 5 个；截图与逐项记录见 `doc/Dev.md` 第十七节；
+- 待完成：Windows 11 人工视觉验收（100% / 150%、深色、字体回退），之后才能把 M7b 标为完成；M7c–M7e 的状态仍按原顺序推进。
 
 **M7f 视觉与交互打磨（S–M，未开始）**：
 

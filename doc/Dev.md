@@ -917,28 +917,70 @@ cargo test -p localsync-platform --offline    通过（25 passed；含 7 个钥�
 
 ```bash
 cargo fmt --all -- --check                                    通过
-cargo clippy --workspace --all-targets --offline -D warnings   通过
+cargo clippy --workspace --all-targets --offline -- -D warnings 通过
 cargo test --workspace --offline                               通过（286 passed / 0 failed / 1 ignored）
 cargo build --workspace --all-targets --offline                通过
-cargo build -p localsync-ui --offline                          通过（target/debug/localsync-ui.exe）
-cargo test -p localsync-ui --offline                           通过（3 个用例）
+cargo build -p localsync-ui --offline                          通过（Debian：target/debug/localsync-ui；Windows：target/debug/localsync-ui.exe）
+cargo test -p localsync-ui --offline                           通过（5 个用例）
 ```
 
 M7b 证据：
 
 - `crates/ui`：`HostHandle` 启动、100ms 定时器非阻塞取事件、设备 / 保护级别 / 发现列表展示、退出时停止宿主；
-- 单元测试：`peer_rows` 名称与地址映射、`protection_label` / `terminal_label` 全分支、默认设备名非空且 ≤64 字节；
+- 单元测试：`peer_rows` 名称与地址映射、`peer_display_name` 后缀剥离、`short_hex` 前缀、`protection_label` / `terminal_label` 全分支、默认设备名非空且 ≤64 字节；
 - 启动冒烟：`LOCALSYNC_DATA_DIR=<临时目录> localsync-ui.exe` 运行 6 秒未 panic（超时终止），数据目录生成 `identity.key`（Windows DPAPI）与 `localsync.db`。
+
+### Debian 原生构建与视觉验收（2026-12-05）
+
+**环境**：Debian 13 (trixie) x86_64，Rust 1.100.0，KDE Plasma Wayland 2880×1800 / 200%，XWayland X11 100% 与 200%（`WINIT_X11_SCALE_FACTOR=1/2`），Noto Sans CJK，Secret Service 可用。
+
+**范围**：仅 M7b 骨架已存在的状态——空态、发现中 / 已发现、1–2 台设备、最小窗口、深色模式、焦点与退出；配对、映射、同步、冲突、回收站未实现，不在本轮范围。
+
+**验收中发现并修复**：
+
+1. 窗口被 `width` / `height` 锁成固定尺寸（`WM_NORMAL_HINTS` 的 min=max=800×560，无法缩放 / 最大化）。改为 `preferred-*` 初始尺寸 + `min-width/min-height`（640×420），窗口可缩放且最小尺寸不重叠；
+2. 顶部元信息行溢出：64 字符设备 ID 与 “Secret Service” 被裁切。设备 ID 只显示前 8 字节并在悬停 tooltip 给出完整值；元信息改为四列（设备 / 监听 / 私钥保护 / 映射）；
+3. 发现列表用 `ScrollView` + 无高度卡片，单台设备时卡片撑满整页、标题与详情分离。改为 `ListView` 固定高度卡片，标题 / 主机 / 地址三行，超长内容省略 + 悬停完整信息；
+4. 宿主启动时的 `Mappings(0)` 事件覆盖状态行，界面上出现“映射 0 条（管理界面在 M7d 接入）”。映射数量改为独立字段，不再抢占发现状态；
+5. 硬编码颜色在深色模式下对比度不足（`#666` / `#f5f5f5` / 绿色状态）。统一改用 `Palette`；深色模式下背景、卡片、按钮与状态色均自动适配；错误状态使用独立的红色 `status-error`；
+6. 移除界面中的 M7b / M7c / M7d 内部里程碑字样；mDNS 服务类型后缀与主机名末尾点不再显示；
+7. 补充 2 个单元测试（后缀剥离、ID 截断），UI 用例由 3 增至 5。
+
+**人工检查**：
+
+- 中文标题 / 正文 / 按钮无缺字、无截断；100% 与 200% 下布局一致；
+- 100% 空态、2 台设备、640×420 最小尺寸（列表可滚动）均无重叠；
+- 200% 深色模式（临时切换到 BreezeDark 后已恢复 BreezeLight）下文字 / 卡片 / 按钮可读；
+- 设备 ID tooltip 显示完整 64 字符；设备卡片悬停显示完整主机与地址；
+- Tab 焦点落在“退出”并显示焦点框，Enter 退出，Esc 不退出；标题栏关闭同样退出；进程无残留、无 panic 日志；
+- 原生 Wayland 与 XWayland 均完成一轮；Wayland 下窗口已出现最大化按钮，证明固定尺寸问题已解除。
+
+**截图**（Debian，客户端区域；Wayland 含系统标题栏）：
+
+- [100% 空态](visual/m7b/debian-x11-100-empty.png)
+- [100% 2 台设备](visual/m7b/debian-x11-100-peers.png)
+- [100% 最小窗口 640×420](visual/m7b/debian-x11-100-min-640x420.png)
+- [200% 空态](visual/m7b/debian-x11-200-empty.png)
+- [200% Tab 焦点](visual/m7b/debian-x11-200-focus.png)
+- [100% 设备卡片 tooltip](visual/m7b/debian-x11-100-peer-tooltip.png)
+- [200% 设备 ID tooltip](visual/m7b/debian-x11-200-device-tooltip.png)
+- [200% 深色模式](visual/m7b/debian-x11-200-dark-peers.png)
+- [Wayland 200% 已发现设备](visual/m7b/debian-wayland-200-peers.png)
 
 **证据边界**：
 
-- 未做人工视觉验收（窗口渲染 / 中文显示 / 缩放）——留给 M7b 的桌面验收；
-- Debian 构建未完成：本机缺少 Linux C 工具链，且 Slint 的 winit 后端需要目标系统的图形开发库；必须在 Debian 原生环境 `cargo build -p localsync-ui` 后再标记 M7b 完成；
+- Windows 11 的重新构建与人工视觉验收未执行（100% / 150% DPI、深色模式、Windows 字体回退）；M7b 仍为进行中；
+- 仅在 Debian 上执行了 100% / 200% 两档，未单独验证 150%；系统字体缺失时的回退未模拟；
+- 错误状态红色样式已接入但未由真实宿主错误触发截图；M7c–M7e 的配对、映射、同步、冲突、回收站状态尚不存在，不能提前按 M7f 清单验收；
+- 窗口关闭 / Enter 退出仅在空闲宿主上验证；入站会话进行中的退出仍受 M7a 的串行宿主边界约束，未在本轮覆盖；
+- 原生 Wayland 截图包含系统标题栏与默认 winit 图标；应用图标与品牌化留到 M7f / M9；
 - 同一提交顺带修掉了新版 clippy 在 `platform` / `discovery` / `engine` / `cli` 报出的等价写法（`as_chunks`、`is_multiple_of`、合并 `if let`），不改变行为。
 
 ## 十八、M7f 视觉验收清单（未开始）
 
 目标：M7e 功能验收完成后，在 Windows 11 + Debian 各跑一轮，每项留截图，不改变同步语义。
+
+> M7b 已在 Debian 覆盖其中适用于骨架的部分：`Palette` 单一颜色来源、中文、100% / 200%、深色、最小窗口、Tab / Enter / Esc、空态与发现态（见第十七节截图）。其余状态、Windows 与字体回退仍待 M7e 后统一验收；本节复选框保持未勾选。
 
 ### 1. 主题与排版
 

@@ -84,6 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn apply_event(window: &MainWindow, peers: &VecModel<PeerRow>, event: HostEvent) {
+    window.set_status_error(matches!(
+        &event,
+        HostEvent::PairFailed { .. } | HostEvent::Error { .. }
+    ));
+
     match event {
         HostEvent::Ready {
             device_id,
@@ -91,7 +96,9 @@ fn apply_event(window: &MainWindow, peers: &VecModel<PeerRow>, event: HostEvent)
             key_protection,
             ..
         } => {
-            window.set_device_id(device_id.to_hex().into());
+            let full_id = device_id.to_hex();
+            window.set_device_id_full(full_id.clone().into());
+            window.set_device_id(short_hex(&full_id).into());
             window.set_listen(listen.to_string().into());
             window.set_protection(protection_label(key_protection).into());
             window.set_status("发现已启动，等待对端上线".into());
@@ -115,7 +122,7 @@ fn apply_event(window: &MainWindow, peers: &VecModel<PeerRow>, event: HostEvent)
             window.set_status(format!("配对失败：{detail}").into());
         }
         HostEvent::Mappings(list) => {
-            window.set_status(format!("映射 {} 条（管理界面在 M7d 接入）", list.len()).into());
+            window.set_mapping_count(i32::try_from(list.len()).unwrap_or(i32::MAX));
         }
         HostEvent::Preview(preview) => {
             window.set_status(format!("预演：{} 项差异", preview.items.len()).into());
@@ -146,28 +153,34 @@ fn peer_rows(peers: &[PeerView]) -> Vec<PeerRow> {
     peers
         .iter()
         .map(|peer| PeerRow {
-            title: format!(
-                "{}（{}）",
-                peer.instance,
-                short_device_id(&peer.device_id_prefix)
-            )
-            .into(),
-            detail: format!(
-                "{}\n{}",
-                peer.host,
-                peer.addresses
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            )
-            .into(),
+            title: peer_display_name(&peer.instance).to_owned().into(),
+            host: peer.host.trim_end_matches('.').to_owned().into(),
+            addresses: peer
+                .addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("  ")
+                .into(),
         })
         .collect()
 }
 
-fn short_device_id(prefix: &[u8; 8]) -> String {
-    prefix.iter().map(|byte| format!("{byte:02x}")).collect()
+/// mDNS 实例名带服务类型后缀，界面上只保留可读部分。
+fn peer_display_name(instance: &str) -> &str {
+    instance
+        .strip_suffix("._localsync._udp.local.")
+        .or_else(|| instance.strip_suffix("._localsync._udp.local"))
+        .unwrap_or(instance)
+}
+
+/// 设备 ID 在界面上只显示前 8 字节；完整值通过 tooltip 提供。
+fn short_hex(hex: &str) -> String {
+    const PREFIX_HEX: usize = 16;
+    match hex.char_indices().nth(PREFIX_HEX) {
+        Some((index, _)) => format!("{}…", &hex[..index]),
+        None => hex.to_owned(),
+    }
 }
 
 fn protection_label(protection: KeyProtectionView) -> &'static str {
@@ -220,16 +233,28 @@ mod tests {
     }
 
     #[test]
-    fn peer_rows_show_name_prefix_and_addresses() {
+    fn peer_rows_strip_service_suffix_and_keep_addresses() {
         let rows = peer_rows(&[
             peer(0xab, "192.168.1.10:47001"),
             peer(0x01, "10.0.0.2:47001"),
         ]);
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].title.contains("device-171"));
-        assert!(rows[0].title.contains("abababababababab"));
-        assert!(rows[0].detail.contains("192.168.1.10:47001"));
-        assert!(rows[1].detail.contains("10.0.0.2:47001"));
+        assert_eq!(rows[0].title, "device-171");
+        assert_eq!(rows[0].host, "host-171.local");
+        assert!(rows[0].addresses.contains("192.168.1.10:47001"));
+        assert!(rows[1].addresses.contains("10.0.0.2:47001"));
+    }
+
+    #[test]
+    fn peer_display_name_falls_back_to_raw_instance() {
+        assert_eq!(peer_display_name("plain-instance"), "plain-instance");
+        assert_eq!(peer_display_name("device._localsync._udp.local"), "device");
+    }
+
+    #[test]
+    fn short_hex_keeps_ascii_prefix() {
+        assert_eq!(short_hex("00112233"), "00112233");
+        assert_eq!(short_hex("00112233445566778899"), "0011223344556677…");
     }
 
     #[test]
