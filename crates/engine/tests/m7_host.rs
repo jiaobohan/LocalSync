@@ -375,6 +375,40 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     assert!(entries[0].restorable);
     let trash_id = entries[0].trash_id;
 
+    // 恢复目标重新出现后必须显示为不可恢复：界面据此禁用按钮并提示「目标已存在」。
+    fs::write(b_root.join("local.txt"), b"blocker").unwrap();
+    b.send(HostCommand::TrashList {
+        mapping_id: Some(mapping_id),
+    });
+    let event = wait_for(
+        &mut b,
+        "B 的回收站列表（目标已存在）",
+        |event| matches!(event, HostEvent::Trash { entries, .. } if !entries.is_empty()),
+    )
+    .await;
+    let HostEvent::Trash { entries, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].restorable, "恢复目标已存在时不得标记为可恢复");
+
+    // 移走目标后恢复按钮必须重新可用。
+    fs::remove_file(b_root.join("local.txt")).unwrap();
+    b.send(HostCommand::TrashList {
+        mapping_id: Some(mapping_id),
+    });
+    let event = wait_for(
+        &mut b,
+        "B 的回收站列表（目标已移走）",
+        |event| matches!(event, HostEvent::Trash { entries, .. } if !entries.is_empty()),
+    )
+    .await;
+    let HostEvent::Trash { entries, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].restorable);
+
     b.send(HostCommand::TrashRestore { trash_id });
     let event = wait_for(
         &mut b,

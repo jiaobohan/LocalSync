@@ -362,6 +362,20 @@
   - `crates/ui` 新增 `mapping_dialog_completion_restores_connection_status`，UI 用例 25 个；
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（309 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿，见 `doc/Dev.md` 第二十一节。
 
+**进度（2026-12-05，M7e 真机验收第二轮：回收站判定与最小窗口布局修复）**：
+
+- 缺陷与修复（来自 Debian 侧 S6.2 / S9 现场）：
+  - 回收站「目标已存在」失效：`restorable` 原先用 `trash_exists(回收站副本)` 判定，副本存在即为真，导致恢复按钮永不禁用、界面永不显示原因。新增 `fs::restore_available(root, original, trash)`（副本存在且原路径空闲），`engine` 的 `TrashView.restorable` 与 CLI `trash list` 共用该判定；`restore_from_trash` 的拒绝条件不变。
+  - 640×420 映射详情被裁剪且无滚动：右侧详情面板外包 `ScrollView`（`content-width = 窗口宽度`，不产生横向滚动），预演 / 终局统计、差异列表与按钮在矮窗口下可通过滚轮到达。
+  - 640×420 预演按钮行横向溢出（「取消预演」右缘被裁）：`compact`（高度 < 520）下按钮改为纵向排列，宽窗口保持原横向行布局不变。
+  - 卡片固定高度导致文字压线 / 溢出边框（Debian 侧肉眼发现）：设备卡、已配对设备卡、映射卡、预演差异行、回收站行、冲突对话框行由 `height` 改为 `min-height`，内容更高时卡片随内容增长，长路径与三行文案不再越过边框。
+- 证据：
+  - `crates/fs` 新增 `restorable_tracks_the_restore_target`（副本存在 / 目标占用 / 目标移走 / 副本丢失四态）；
+  - `crates/engine/tests/m7_host.rs::strict_sync_trash_can_be_listed_and_restored_over_the_channel` 增加「重建同名文件 → `restorable == false` → 移走 → `restorable == true`」断言；
+  - 真机复验：回收站两行由「恢复」变为「目标已存在」；640×420 下详情面板出现滚动条且滚轮可达「预演」；1200×820 布局无回归（本地验收目录 `fix-*.png`）；
+  - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（310 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿。
+- 遗留（未在本轮修）：640×420 下「本次模式」下拉项文案在弹层内被省略（「严格（与源端一…）」）；自定义对话框 Esc 不关闭（M7f 项）；A 侧复验与双机完整重跑待执行，M7e 仍不能标为完成。
+
 **M7f 视觉与交互打磨（S–M，未开始）**：
 
 **目标**：在 M7e 功能验收之后统一视觉与交互细节，不改变同步语义、不新增协议。

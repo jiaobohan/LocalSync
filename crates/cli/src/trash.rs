@@ -73,19 +73,23 @@ fn list(args: &mut Arguments) -> Result<(), CliError> {
 }
 
 fn print_entry(root: &std::path::Path, entry: &TrashEntry) {
-    let original = platform::decode_path(&entry.original_path)
+    let original_relative = platform::decode_path(&entry.original_path);
+    let original = original_relative
+        .as_ref()
         .map(|relative| root.join(relative).display().to_string())
         .unwrap_or_else(|_| "<路径损坏>".to_owned());
-    let trash = platform::decode_path(&entry.trash_path);
+    let trash_relative = platform::decode_path(&entry.trash_path);
+    // 与宿主 / fs 一致：可撤销 = 副本存在且原路径空闲；目标占用时单独标出原因。
     let state = if entry.restored_at.is_some() {
         "已恢复"
-    } else if trash
-        .as_ref()
-        .is_ok_and(|relative| localsync_fs::trash_exists(root, relative))
-    {
-        "可撤销"
     } else {
-        "缺失"
+        match (original_relative.as_ref(), trash_relative.as_ref()) {
+            (Ok(original), Ok(trash)) if localsync_fs::restore_available(root, original, trash) => {
+                "可撤销"
+            }
+            (Ok(_), Ok(trash)) if localsync_fs::trash_exists(root, trash) => "目标已存在",
+            _ => "缺失",
+        }
     };
     let kind = match entry.kind {
         localsync_proto::EntryKind::File => "文件",
@@ -105,7 +109,7 @@ fn print_entry(root: &std::path::Path, entry: &TrashEntry) {
         "已过期".to_owned()
     };
     println!(
-        "  #{:<6} {state:<4} {kind}  {original}  {} 字节  {deleted}  {expiry}",
+        "  #{:<6} {state:<6} {kind}  {original}  {} 字节  {deleted}  {expiry}",
         entry.trash_id, entry.size
     );
 }

@@ -185,10 +185,19 @@ pub fn remove_trash(root: &Path, trash_relative: &Path) -> Result<bool, FsError>
     Ok(true)
 }
 
-/// 回收站落点是否仍然存在（`trash list` 展示 `missing` 用）。
+/// 回收站落点是否仍然存在（`trash list` 的 `缺失` 判定用）。
 #[must_use]
 pub fn trash_exists(root: &Path, trash_relative: &Path) -> bool {
     root.join(trash_relative).symlink_metadata().is_ok()
+}
+
+/// 回收站条目当前是否可以恢复：副本存在且原路径空闲。
+///
+/// 与 [`restore_from_trash`] 的拒绝条件共用同一条规则；界面据此禁用恢复按钮，
+/// 并在已恢复的位置显示「目标已存在」。目标不可访问（非 NotFound）同样视为不可恢复。
+#[must_use]
+pub fn restore_available(root: &Path, original_relative: &Path, trash_relative: &Path) -> bool {
+    trash_exists(root, trash_relative) && root.join(original_relative).symlink_metadata().is_err()
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, FsError> {
@@ -394,6 +403,39 @@ mod tests {
         assert!(archived.starts_with(Path::new(EXCLUDED_DIR).join(CONFLICT_DIR)));
         assert!(root.0.join(&archived).exists());
         assert!(!root.0.join("a.txt").exists());
+    }
+
+    #[test]
+    fn restorable_tracks_the_restore_target() {
+        let root = TempRoot::new("restorable");
+        root.write("nested/a.txt", b"hello");
+        let moved = move_to_trash(&root.0, &path("nested/a.txt"), 6_000).unwrap();
+        assert!(restore_available(
+            &root.0,
+            &moved.original_relative,
+            &moved.trash_relative
+        ));
+
+        root.write("nested/a.txt", b"occupied");
+        assert!(
+            !restore_available(&root.0, &moved.original_relative, &moved.trash_relative),
+            "目标已存在时不得标记为可恢复"
+        );
+
+        fs::remove_file(root.0.join("nested/a.txt")).unwrap();
+        assert!(restore_available(
+            &root.0,
+            &moved.original_relative,
+            &moved.trash_relative
+        ));
+
+        // 副本丢失时也不可恢复。
+        remove_trash(&root.0, &moved.trash_relative).unwrap();
+        assert!(!restore_available(
+            &root.0,
+            &moved.original_relative,
+            &moved.trash_relative
+        ));
     }
 
     #[test]

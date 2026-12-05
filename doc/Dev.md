@@ -1172,7 +1172,7 @@ cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
 
 - 「处理冲突」对话框：逐项三选项、批量选择、草稿与已提交分离；全部选择后才能保存 / 执行；保留本地会落待定。
 - 严格删除确认对话框：方向、首次严格同步标记、完整待删清单；确认后才发送 `SyncExecute`，取消零写入。
-- 「回收站」页签：按映射合并 `Trash` 事件，打开页签自动请求 `TrashList`，恢复按钮按 `restorable` 禁用；目标已存在时显示原因。
+- 「回收站」页签：按映射合并 `Trash` 事件，打开页签自动请求 `TrashList`；恢复按钮按 `restorable` 禁用，目标已存在时显示原因。`restorable` 的唯一判定是 `fs::restore_available`（副本存在且原路径空闲），与 `restore_from_trash` 的拒绝条件同源；CLI `trash list` 复用同一判定，状态为 `可撤销` / `目标已存在` / `缺失`。
 - 冲突 / 删除确认 / 映射对话框互斥由遮罩层保证；入站会话期间回收站刷新与恢复禁用。
 
 **门禁**：

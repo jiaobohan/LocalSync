@@ -29,5 +29,5 @@ pub use transfer::{
 };
 pub use trash::{
     CONFLICT_DIR, MovedEntry, TRASH_DIR, archive_conflict, move_to_trash, remove_trash,
-    restore_from_trash, trash_exists,
+    restore_available, restore_from_trash, trash_exists,
 };

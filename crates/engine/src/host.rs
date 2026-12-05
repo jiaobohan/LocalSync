@@ -24,7 +24,7 @@ use std::{
 
 use localsync_diff::ConflictChoice;
 use localsync_discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
-use localsync_fs::trash_exists;
+use localsync_fs::restore_available;
 use localsync_identity::Identity;
 use localsync_pairing::{
     AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, derive_short_code,
@@ -1453,10 +1453,14 @@ impl Host {
             let views: Vec<TrashView> = entries
                 .into_iter()
                 .map(|entry| {
-                    let restorable = platform::decode_path(&entry.trash_path)
+                    // 能用 "恢复" 的唯一条件：副本存在且原路径空闲（与 fs 层拒绝条件同源）。
+                    let restorable = platform::decode_path(&entry.original_path)
                         .ok()
+                        .zip(platform::decode_path(&entry.trash_path).ok())
                         .zip(root.as_ref())
-                        .is_some_and(|(trash, root)| trash_exists(root, &trash));
+                        .is_some_and(|((original, trash), root)| {
+                            restore_available(root, &original, &trash)
+                        });
                     TrashView {
                         trash_id: entry.trash_id,
                         mapping_id: entry.mapping_id,
