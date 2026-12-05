@@ -20,7 +20,7 @@
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 已完成（2026-12-04） |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 已完成（2026-12-04） |
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 已完成（2026-12-04） |
-| M7 | 桌面 UI | Slint 三平台构建与界面 | L | 未开始 |
+| M7 | 桌面 UI | Slint 三平台构建与界面 | L | 进行中（2026-12-04） |
 | M8 | Android | 胶水层、前台服务、存储模型 | L | 未开始 |
 | M9 | 发布准备 | 许可、打包、文档 | S | 未开始 |
 
@@ -102,7 +102,7 @@
   - 错误短码限速：`AttemptGate` 单测覆盖阈值、冷却递增 / 封顶、冷却内不叠加、成功清零、按设备隔离；CLI 在 `PairConfirm` 不匹配时记失败并回 `Fault{Unauthorized}`；
   - 私钥落盘：Windows 上 `identity.key` 为 310 字节 DPAPI 密文（非 PKCS#8 明文），解保护后才能重建身份；
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace` / `build --all-targets` 全绿；`cargo check -p localsync-platform --target x86_64-pc-windows-msvc` 通过。
-- **已知限制**：Debian 私钥目前是 `0700` 目录 + `0600` 文件，尚未接入 Secret Service（见第七节风险）。
+- **已知限制（M2 当时）**：Debian 私钥是 `0700` 目录 + `0600` 文件。已于 2026-12-04 接入 Secret Service（见 M7b 前置定案与 `doc/Dev.md` 第十六节）。
 
 ### M3 映射与清单（M）
 
@@ -258,6 +258,36 @@
 
 **退出标准**：真实目录完成一次同步，冲突与删除均可在界面内处理完毕。
 
+**切片**（顺序即依赖）：
+
+| 切片 | 内容 | 前置 | 状态 |
+|---|---|---|---|
+| M7a | 引擎用户面：预演 / 执行拆分、命令 / 事件通道、会话宿主 | — | 已完成（2026-12-04） |
+| M7b | `crates/ui` Slint 骨架，Windows + Debian 构建跑通 | M7a | 未开始 |
+| M7c | 设备列表、发现、配对与信任展示 | M7b | 未开始 |
+| M7d | 映射管理 / 授权、差异预演视图、同步进度 | M7c | 未开始 |
+| M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 未开始 |
+
+**M7a 边界**：命令 / 事件通道的契约写在 `doc/Design.md` 第五节；会话状态机新增 `Prepared`（`doc/StateMachine.md` 第六节）。宿主负责独占引擎、发现、端点、连接与会话状态，CLI 与 UI 都只发命令收事件，不再各自持有会话。M7a 不引入 Slint 依赖，用无界面集成测试驱动完整会话。
+
+**进度（2026-12-04，M7a 已完成）**：
+
+- 契约：`doc/Design.md` 第五节补命令 / 事件边界与确认往返；`doc/StateMachine.md` 第六节把 `Plan` 之后拆为 `Prepared`，确认与冲突选择改成事件 / 命令往返。
+- 代码：
+  - 预演 / 执行拆分：`Engine::prepare_sync`（全扫 → 取清单 → 计划，零用户数据写入）与 `Engine::execute_sync`（按预演快照 + 用户选择执行 + 校验）；`cancel_sync` 释放严格方向；`sync_mapping` 保留为 CLI 兼容入口（Prepare → 同步确认回调 → Execute）；`restore_trash` 收敛回收站撤销，CLI 与宿主共用。
+  - 用户面宿主 `engine::host`：`HostHandle` + `HostCommand` + `HostEvent`，线程内独占身份、Store、端点、mDNS、会话与预演结果；覆盖连接、配对（短码事件 + 确认命令）、对账、映射增删 / 授权、预演、执行、进度、回收站列表 / 撤销；信任闸门与拒绝逻辑与 CLI 一致。
+- 证据：
+  - `crates/engine/tests/m7_preview.rs`（3 个用例）：预演不写用户数据与回收站；取消释放严格租约后可重新预演；执行时传入的冲突选择生效；宽松模式不删除；第二轮预演不确认、执行零动作。
+  - `crates/engine/tests/m7_host.rs`（3 个用例）：两个宿主经命令 / 事件通道完成配对（两端短码一致）、映射创建 / 对账 / 接受、预演、执行与断开；未配对设备被拒绝；严格删除后可列出回收站并撤销恢复。
+  - 门禁：`cargo fmt --check` / `clippy --workspace --all-targets -D warnings` / `test --workspace`（283 passed / 0 failed / 1 ignored）/ `build --all-targets` 全绿，记录见 `doc/Dev.md` 第十五节；M6 的 18 个模式用例保持全绿。
+- 已知边界：同一时刻只处理一条会话；出站连接期间不服务对端反向请求（与 CLI `pull` 一致）；宿主不内置自动重连；入站服务期间不处理 UI 命令；进度事件逐条转发、由 UI 合并；严格删除确认以 `Preview.confirmation` + 显式 `Execute` 为准，宿主不二次弹窗。
+
+**M7b 前置定案（2026-12-04）**：
+
+- Slint 许可：**GPLv3**。仓库添加 `LICENSE`（GNU GPL v3）与 `license = "GPL-3.0-only"`；`slint` 依赖在 M7b 按 GPLv3 引入。
+- Debian 私钥保护：**Secret Service**。Linux 桌面走登录钥匙环（静态加密）；没有可用钥匙环时回退 `0700` + `0600` 并由调用方告警，保护级别通过 `IdentityStore::protection()` / `HostEvent::Ready.key_protection` 暴露。
+- 实现与证据见 `doc/Dev.md` 第十六节。
+
 ### M8 Android（L）
 
 **目标**：真机与桌面互通。
@@ -270,7 +300,7 @@
 
 **目标**：可安装、合规、可支持。
 
-**交付**：Slint 许可选定；MSI / deb / APK 打包与签名；Windows 防火墙规则预置；用户文档与排障引导。
+**交付**：MSI / deb / APK 打包与签名；Windows 防火墙规则预置；用户文档与排障引导；GPLv3 合规检查（许可已于 2026-12-04 选定，`LICENSE` 与各 crate 的 `license.workspace` 已就位）。
 
 **退出标准**：三端安装包可装可跑，许可合规。
 
@@ -340,13 +370,14 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 | UDP 实测是否可用 | 已定（2026-12-04）：Windows ↔ Debian 经 mDNS 发现后 QUIC 建连成功，UDP 可用，**不降级** TCP + TLS | 传输层是否降级 TCP + TLS |
 | Slint IME / SAF 验证结论 | 已定（2026-12-04）：Slint 在 Android 16 真机通过（IME / 通知 / 前台服务 / mtime / 监听）；SAF 仍不在范围内 | M7 / M8 的 UI 方案 |
 | 默认同步模式 | 已定（2026-12-04）：**宽松**（`mappings.default_mode = 0`） | 用户首启体验；严格模式需显式 `--mode strict` / 映射默认值 |
-| Slint 许可 | M7 前 | 发布合规 |
+| Slint 许可 | 已定（2026-12-04）：**GPLv3**，仓库 `LICENSE` + `license = "GPL-3.0-only"` | 发布合规、依赖与分发口径 |
+| Debian 私钥保护 | 已定（2026-12-04）：**Secret Service**，无钥匙环时回退 `0600` + 告警 | 私钥静态保护与 UI 展示 |
 | 双 CLI 手工验收时机 | 已定（2026-12-04）：延后到 M7，与 GUI 真实目录验收合并 | v0.1 / v0.2 发布门槛 |
 
 ## 七、风险与缓冲
 
 - **v1 只支持 IPv4 局域网**：发现层过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号）；IPv6-only 网络不支持，二期再评估；
-- **Debian 私钥保护**：当前仅 `0700` 目录 + `0600` 文件，未接 Secret Service；接入前不得对外宣称“系统级安全存储”，M7 前必须定案；
+- **Debian 私钥保护**：已接 Secret Service（登录钥匙环，静态加密）；无 D-Bus / 无钥匙环的环境回退 `0700` + `0600` 并告警，此时不得宣称“系统级安全存储”。真实 Debian 桌面 / SSH / 无钥匙环三条路径需在 M7e 前实机验证；
 - **映射删除的推断风险**：创建端数据库回滚会让对端在连续两次完整列表后删除镜像映射（基线可重建，不涉及文件删除）；若真实环境出现误删事故，再改为显式墓碑消息；
 - 关键路径上最可能失控的是 **M4（差异引擎）** 与 **M8（Android）**，各自预留独立缓冲；
 - **M4 未通过不进入 M5**：差异引擎的错误会污染传输与 UI 的判断；

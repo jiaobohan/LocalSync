@@ -3,6 +3,7 @@ name = "localsync-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 传输层：QUIC 建连、SPKI 固定、双向握手、连接仲裁"
 publish = false
 

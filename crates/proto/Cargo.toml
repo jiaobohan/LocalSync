@@ -3,6 +3,7 @@ name = "localsync-proto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 协议契约：消息、编解码、路径编码、版本与能力协商"
 publish = false
 

@@ -13,15 +13,17 @@ crates/
 │                       TLS exporter 导出、每文件数据流与帧（M1/M2/M5）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
 ├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
-├── platform/           数据目录、私钥安全存储、路径编解码、根路径归一化、mtime 容差、
-│                       文件监听（inotify / ReadDirectoryChangesW）、原子替换 / mtime / 剩余空间（M2–M5）
+├── platform/           数据目录、私钥安全存储（DPAPI / Secret Service / 0600 回退）、
+│                       路径编解码、根路径归一化、mtime 容差、文件监听
+│                       （inotify / ReadDirectoryChangesW）、原子替换 / mtime / 剩余空间（M2–M5、M7）
 ├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存、
 │                       哈希缓存与基线、同步记录（M2–M5）
 ├── fs/                 全量扫描、BLAKE3 哈希缓存、规范清单摘要、折叠碰撞、
 │                       拉取临时文件 / 原子落盘 / 落盘前校验（M4/M5）
 ├── diff/               四类差异分类、动作矩阵、计划合并与稳定排序（M4）
 ├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划、
-│                       文件拉取执行器与只读文件源（M3–M5）
+│                       文件拉取执行器与只读文件源（M3–M5）、
+│                       预演 / 执行拆分与命令 / 事件宿主（M7）
 └── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
 
 tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
@@ -107,6 +109,13 @@ cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocap
                                                                    # 1 GiB 中断两次验收
 ```
 
+M7 的针对性回归：
+
+```bash
+cargo test -p localsync-engine --test m7_preview --offline  # 预演零写盘 / 取消释放方向 / 执行应用选择
+cargo test -p localsync-engine --test m7_host --offline     # 命令 / 事件通道：配对、对账、同步、回收站
+```
+
 M6 的针对性回归：
 
 ```bash
@@ -132,15 +141,16 @@ cargo test -p localsync-store --offline trash              # 索引事务 / 待�
 | `rustls` | 0.23.47 | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
 | `rustls-pki-types` | 1.16.0 | `transport` | 证书 / 私钥 DER 类型（rustls 的公开类型层） |
 | `socket2` | 0.6.5 | `transport` | 显式设置 UDP 收发缓冲（std 无此 API；Windows 默认 64 KB 会卡吞吐） |
-| `tokio` | 1.54.1 | `transport`、`cli` 及后续 | 异步运行时；`macros` / `signal` 供 CLI 与测试使用 |
+| `tokio` | 1.54.1 | `transport`、`engine`、`cli` | 异步运行时；`engine` 的宿主用 `rt-multi-thread` + `macros`，`cli` 另用 `signal` |
 | `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
 | `ring` | 0.17.14 | `pairing`、`engine` | HKDF-SHA256 短码派生；`engine` 用 `SystemRandom` 生成 `mapping_id`；与 `rustls` 的 ring 后端同版本，不新增编译树 |
 | `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI；M4 起提供 `ReadDirectoryChangesW` / `CancelIoEx` / `CreateEventW`（overlapped 监听）；M5 起提供 `ReplaceFileW` / `MoveFileExW` / `GetDiskFreeSpaceExW`；全仓库唯一 `unsafe` 边界 |
 | `rustix` | 1.1.6（`fs` + `event`） | `platform`（`cfg(unix)`） | M4 的 inotify 监听；M5 的 `statvfs` 剩余空间探测；安全封装、无 `unsafe`，Linux / Android 同一实现 |
+| `secret-service` | 5.1.0（zbus 5.13） | `platform`（Linux 桌面） | Secret Service 私钥存储；`crypto-rust` + `rt-async-io`，使用阻塞 API，不引入 tokio 运行时；Android / Windows 不编译 |
 
-尚未引入：`slint`（M7，`ui`）。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
+尚未引入：`slint`（M7b，`ui`；许可已定 GPLv3）。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
 
@@ -176,7 +186,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
 | 代理误配：`~/.gitconfig` 的 `http.proxy=127.0.0.1:7897` 指向未运行的本地代理，cargo 也会读它 | 访问 crates.io 报 `Failed to connect ... over proxy 127.0.0.1` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器删该文件或改回代理地址 |
-| 仅 `x86_64-pc-windows-msvc` target | 无法在本机交叉验证 Debian / Android 构建 | M7 / M8 前补 target 与交叉构建环境 |
+| 本机只有 Windows 与 Android target；`x86_64-unknown-linux-gnu` std 已装，但缺少 Linux C 工具链 | `ring` / SQLite 的交叉构建需要 `x86_64-linux-gnu-gcc`，本机无法完成 Debian 全量 check | `platform` 的 Secret Service 适配已用独立临时 crate 对 `secret-service` API 做过编译验证；M7b / M7e 必须在 Debian 原生环境构建并做钥匙环实测 |
 | 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号） | v1 只承诺 IPv4 局域网；IPv6-only 网络列入二期评估 |
 | Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`（API 30+），全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |
 
@@ -843,3 +853,55 @@ sqlite3 "$Data\localsync.db" "select log_id,mode,status,verify_diff from sync_lo
 | 10 | 反向同步 | 反向严格同步后两端一致（源端为真值） |
 
 > G2 同时发起的仲裁由 `crates/engine/tests/m6_modes.rs::simultaneous_strict_sync_keeps_only_the_smaller_device_direction` 覆盖；CLI 的 `pull` 只发起连接、不 accept 入站连接，两个 `pull` 进程不能直接互连，因此不作为双机手工项。
+
+## 十五、M7a 门禁记录（2026-12-04）
+
+**范围**：引擎侧用户面，不含 Slint。`Engine::prepare_sync` / `execute_sync`、`HostHandle` 命令 / 事件通道、宿主（发现、入站信任闸门、出站配对 / 对账 / 预演 / 执行、本地映射与回收站）。
+
+```bash
+cargo fmt --all -- --check                                   通过
+cargo clippy --workspace --all-targets --offline -D warnings  通过
+cargo test --workspace --offline                              通过（283 passed / 0 failed / 1 ignored）
+cargo build --workspace --all-targets --offline               通过
+```
+
+M7a 新增证据：
+
+- `crates/engine/tests/m7_preview.rs`（3 个用例）：预演不写用户数据与回收站；取消释放严格方向后可以重新预演；执行时传入的冲突选择生效；宽松模式不删除。第二轮预演不触发确认、执行零动作。
+- `crates/engine/tests/m7_host.rs`（3 个用例）：两个宿主经命令 / 事件通道完成短码配对（两端短码一致）、映射创建 / 对账 / 接受、预演、执行与断开；未配对设备被拒绝；严格同步删除后可列出回收站并撤销恢复。
+- M6 的 18 个模式用例与全量门禁保持全绿；CLI 只把 `trash restore` 改为调用 `engine::restore_trash`，语义不变。
+
+**已知边界**：
+
+- 同一时刻只处理一条会话；出站连接期间不服务对端的反向请求（与 CLI `pull` 一致），对端会在自己的会话里超时重试；
+- 宿主不内置自动重连与退避，UI 负责重试；
+- 进度事件逐条转发、不合并；UI 层须按文件 / 百分比自行采样（`cli` 的 `pull` 已这么做）；
+- 严格删除确认以 UI 展示 `Preview.confirmation` 后显式发 `SyncExecute` 为准，宿主不再二次弹窗；
+- 入站服务期间不处理 UI 命令（宿主阻塞在 `Engine::serve`），需要断开才能操作本地映射；
+- 未接入 mDNS 的自动化测试用 `discovery = false` + `127.0.0.1`；真实网络仍由 CLI 与 M7e 验收覆盖。
+
+## 十六、M7b 前置：许可与私钥保护（2026-12-04）
+
+决策（`doc/Roadmap.md` 第六节）：
+
+- Slint 许可：**GPLv3**；仓库根新增 `LICENSE`（GNU GPL v3 全文），`Cargo.toml` 的 `[workspace.package]` 增加 `license = "GPL-3.0-only"`；
+- Debian 私钥保护：**Secret Service**；无钥匙环时回退 `0700` 目录 + `0600` 文件并告警。
+
+实现：
+
+- `crates/platform/src/keyring.rs`：Secret Service 阻塞适配，条目属性 `service=localsync` / `type=identity` / `dir=<数据目录路径字节>`，同一用户的不同 `--data-dir` 实例不共享身份；`create_item(..., replace = true)`；连接 / 集合 / 条目锁定会主动解锁，用户取消解锁按错误上抛；D-Bus 存在但没有钥匙环守护进程（`ServiceUnknown` / `NameHasNoOwner`）按不可用回退文件；
+- `crates/platform/src/storage.rs`：`IdentityStore` 新增 `protection()` 与 `file_only()`；钥匙环已有条目优先、旧文件迁移后删除、钥匙环失败不静默降级（测试用 `KeyringAccess` 假实现覆盖 6 条路径）；
+- `crates/cli`：启动告警改用 `IdentityStore::protection()`，只有 `FilePermissions` 才提示；
+- `crates/engine`：`HostEvent::Ready` 携带 `key_protection`，UI 可显示当前保护级别。
+
+证据：
+
+```bash
+cargo test -p localsync-platform --offline    通过（25 passed；含 7 个钥匙环迁移 / 降级 / 损坏用例）
+```
+
+**验证边界**：
+
+- D-Bus 适配层只做了编译验证（独立临时 crate，secret-service 5.1.0），未在真实 gnome-keyring / KWallet 上运行；
+- 本机无 Linux C 工具链，`cargo check --target x86_64-unknown-linux-gnu` 被 `ring` 的构建脚本挡住，不能作为 Debian 构建证据；
+- 必须在 Debian 桌面（有钥匙环）、SSH / 无 D-Bus、钥匙环锁定取消三条路径上手工验证后，才能把第七节风险项标为关闭。

@@ -3,23 +3,27 @@ name = "localsync-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "LocalSync 编排层：映射对账、清单交换、扫描编排与差异计划（M3/M4）"
+license.workspace = true
+description = "LocalSync 编排层：映射对账、清单交换、扫描编排、差异计划与用户面宿主（M3–M7）"
 publish = false
 
 [dependencies]
 localsync-diff = { path = "../diff" }
+localsync-discovery = { path = "../discovery" }
 localsync-fs = { path = "../fs" }
+localsync-identity = { path = "../identity" }
+localsync-pairing = { path = "../pairing" }
 localsync-platform = { path = "../platform" }
 localsync-proto = { path = "../proto" }
 localsync-store = { path = "../store" }
 localsync-transport = { path = "../transport" }
 ring = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 blake3 = { workspace = true }
-localsync-identity = { path = "../identity" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

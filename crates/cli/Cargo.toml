@@ -3,6 +3,7 @@ name = "localsync-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 双 CLI 联调工具（引擎先行阶段）"
 publish = false
 

@@ -1,6 +1,6 @@
 //! 编排层：映射对账、清单交换、扫描编排与差异计划。
 //!
-//! 范围（`doc/Roadmap.md` M3–M6）：
+//! 范围（`doc/Roadmap.md` M3–M7）：
 //! - 映射创建 / 接受 / 删除与双端镜像（`store` 负责事务）、本地根重叠预检；
 //! - `MappingsGet` / `MappingsListing` 对账；
 //! - `ManifestOpen` / `ManifestNotModified` / `ManifestBegin` / `ManifestChunk` /
@@ -11,15 +11,18 @@
 //! - 基线读取与 `diff::plan_mapping` 计划（[`Engine::plan`]）。
 //!
 //! - 文件传输与断点续传（M5，`transfer`）；
-//! - 严格 / 宽松会话执行、回收站、冲突三选项、G1–G4 与同步后一致性校验（M6，`transfer`）。
+//! - 严格 / 宽松会话执行、回收站、冲突三选项、G1–G4 与同步后一致性校验（M6，`transfer`）；
+//! - 预演 / 执行拆分与用户面宿主（M7，`host`）：命令 / 事件通道、连接、配对、
+//!   对账、预演、执行、回收站。
 //!
-//! 不实现：UI 与平台胶水（M7 / M8）。
+//! 不实现：界面渲染（`ui`）与平台胶水（M8）。
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod engine;
 mod error;
+mod host;
 mod local;
 mod manifest;
 mod receiver;
@@ -27,10 +30,18 @@ mod transfer;
 
 pub use engine::{Engine, ManifestOutcome, generate_mapping_id, generate_session_id};
 pub use error::{EngineError, ManifestSourceError, Result};
+pub use host::{
+    ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
+    KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewCounts,
+    PreviewItemView, ProgressView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView,
+};
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use manifest::{
     FixtureManifestSource, ManifestHeader, ManifestSource, ManifestStream, NoManifestSource,
     SnapshotStream,
 };
 pub use receiver::ManifestSummary;
-pub use transfer::{DeletePreview, PullOutcome, PullProgress, PullSummary, SyncTerminal};
+pub use transfer::{
+    DeletePreview, PreparedSync, PullOutcome, PullProgress, PullSummary, SyncTerminal,
+    restore_trash,
+};

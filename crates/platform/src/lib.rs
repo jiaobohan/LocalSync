@@ -5,8 +5,10 @@
 //!
 //! 私钥保护：
 //! - Windows：DPAPI（当前用户范围），文件内容是 DPAPI 密文；
-//! - Debian：`0700` 目录 + `0600` 文件，属于已知的 **临时** 方案，
-//!   Secret Service 接入在 `doc/Roadmap.md` 记录为待完成项；
+//! - Linux 桌面：Secret Service（登录钥匙环，静态加密）；没有可用的钥匙环时
+//!   回退 `0700` 目录 + `0600` 文件，并由调用方告警（保护级别见
+//!   [`KeyProtection`]）；
+//! - Android：`0700` + `0600` 文件（系统 Keystore 接入归 M8）；
 //! - 其它平台：显式拒绝，不静默降级。
 //!
 //! 私钥明文只在内存中短暂存在，**不**写日志、不进数据库。
@@ -14,6 +16,8 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(all(unix, not(target_os = "android")))]
+mod keyring;
 mod path;
 mod roots;
 mod secure;
@@ -32,25 +36,22 @@ pub use watch::{WATCH_FALLBACK_INTERVAL, Watcher, watch};
 
 use std::path::PathBuf;
 
-/// 当前平台实际使用的私钥保护方式。
+/// 当前实际使用的私钥保护方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyProtection {
     /// Windows DPAPI（绑定当前用户）。
     Dpapi,
+    /// Linux Secret Service（登录钥匙环，静态加密）。
+    SecretService,
     /// 仅文件权限：`0700` 目录 + `0600` 文件。
     FilePermissions,
 }
 
-/// 私钥保护方式（用于启动时告警，不暴露平台细节）。
-#[must_use]
-pub const fn key_protection() -> KeyProtection {
-    #[cfg(windows)]
-    {
-        KeyProtection::Dpapi
-    }
-    #[cfg(not(windows))]
-    {
-        KeyProtection::FilePermissions
+impl KeyProtection {
+    /// 是否由操作系统的密钥存储保护（DPAPI / Secret Service）。
+    #[must_use]
+    pub const fn is_system_key_store(self) -> bool {
+        matches!(self, Self::Dpapi | Self::SecretService)
     }
 }
 
@@ -80,6 +81,9 @@ pub enum PlatformError {
 
     #[error("私钥文件损坏，拒绝覆盖现有密钥：{detail}")]
     CorruptKeyFile { detail: String },
+
+    #[error("系统钥匙环不可用：{detail}")]
+    SecretService { detail: String },
 
     #[error("根路径非法：{detail}")]
     InvalidRootPath { detail: String },

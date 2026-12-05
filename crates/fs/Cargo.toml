@@ -3,6 +3,7 @@ name = "localsync-fs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 文件系统层：扫描、哈希缓存、清单摘要与监听（M4）"
 publish = false
 

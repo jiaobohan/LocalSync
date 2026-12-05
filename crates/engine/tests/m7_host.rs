@@ -1,0 +1,395 @@
+//! M7 用户面宿主：命令 / 事件通道驱动的双端配对、映射对账与宽松同步。
+//!
+//! 不依赖 mDNS（`HostConfig.discovery = false`），两端用 `127.0.0.1` 直连，
+//! 与 UI 使用同一条命令 / 事件通道。
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, UNIX_EPOCH},
+};
+
+use localsync_engine::{
+    HostCommand, HostConfig, HostEvent, HostHandle, HostTarget, MappingView, SyncTerminalView,
+};
+use localsync_proto::{PeerName, SyncMode};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let unique = format!(
+        "localsync-m7-host-{label}-{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let path = std::env::temp_dir().join(unique);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn host(data_dir: &Path, name: &str) -> HostHandle {
+    HostHandle::spawn(HostConfig {
+        data_dir: data_dir.to_path_buf(),
+        peer_name: PeerName::new(name).unwrap(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discovery: false,
+    })
+    .unwrap()
+}
+
+async fn next(handle: &mut HostHandle) -> HostEvent {
+    tokio::time::timeout(Duration::from_secs(15), handle.next_event())
+        .await
+        .expect("等待宿主事件超时")
+        .expect("宿主已停止")
+}
+
+async fn wait_for(
+    handle: &mut HostHandle,
+    label: &str,
+    predicate: impl Fn(&HostEvent) -> bool,
+) -> HostEvent {
+    loop {
+        let event = next(handle).await;
+        if predicate(&event) {
+            return event;
+        }
+        if let HostEvent::Error { detail } = &event {
+            panic!("等待 {label} 时宿主报错：{detail}");
+        }
+    }
+}
+
+fn mappings(event: &HostEvent) -> Option<&[MappingView]> {
+    match event {
+        HostEvent::Mappings(mappings) => Some(mappings),
+        _ => None,
+    }
+}
+
+async fn pair(a: &mut HostHandle, b: &mut HostHandle) {
+    let a_addr = a.listen_addr();
+    a.send(HostCommand::Pair { target: None });
+    b.send(HostCommand::Pair {
+        target: Some(HostTarget::Direct(a_addr)),
+    });
+
+    let code_a = wait_for(a, "A 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let code_b = wait_for(b, "B 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let (HostEvent::PairCode { code: code_a, .. }, HostEvent::PairCode { code: code_b, .. }) =
+        (code_a, code_b)
+    else {
+        panic!("两端都应收到短码");
+    };
+    assert_eq!(code_a, code_b, "同一条连接派生的短码必须一致");
+
+    a.send(HostCommand::PairRespond { accept: true });
+    b.send(HostCommand::PairRespond { accept: true });
+
+    wait_for(a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    wait_for(b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+}
+
+async fn connect(handle: &mut HostHandle, addr: std::net::SocketAddr) {
+    handle.send(HostCommand::Connect {
+        target: HostTarget::Direct(addr),
+    });
+    let event = wait_for(
+        handle,
+        "连接建立",
+        |event| matches!(event, HostEvent::Connected(connection) if connection.trusted),
+    )
+    .await;
+    assert!(matches!(event, HostEvent::Connected(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn hosts_pair_and_sync_over_the_channel() {
+    let a_data = temp_dir("data-a");
+    let b_data = temp_dir("data-b");
+    let a_root = temp_dir("root-a");
+    let b_root = temp_dir("root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    pair(&mut a, &mut b).await;
+
+    // A 创建映射并把 root-a 授权给 B。
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    // B 连接 A：对账后应出现待接受镜像。
+    let a_addr = a.listen_addr();
+    connect(&mut b, a_addr).await;
+    let event = wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    assert!(mappings(&event).is_some());
+
+    // B 接受映射。
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    fs::write(a_root.join("remote.txt"), b"from source").unwrap();
+    fs::write(b_root.join("local.txt"), b"local only").unwrap();
+
+    // 预演：只读，目标目录不变。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+    });
+    let event = wait_for(&mut b, "B 的预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert_eq!(preview.mapping_id, mapping_id);
+    assert_eq!(preview.counts.remote_only, 1);
+    assert_eq!(preview.counts.retains, 1);
+    assert!(preview.confirmation.is_none(), "宽松模式不需要删除确认");
+    assert!(!b_root.join("remote.txt").exists(), "预演不得写盘");
+
+    // 执行：拉取 remote.txt，保留 local.txt。
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "B 的同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.mapping_id, mapping_id);
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(summary.pulled_files, 1);
+    assert_eq!(summary.deleted_files, 0);
+    assert_eq!(fs::read(b_root.join("remote.txt")).unwrap(), b"from source");
+    assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
+
+    // 断开后两端都应收到会话结束。
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    wait_for(&mut a, "A 会话结束", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn untrusted_peer_is_rejected() {
+    let a_data = temp_dir("reject-a");
+    let b_data = temp_dir("reject-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    b.send(HostCommand::Connect {
+        target: HostTarget::Direct(a.listen_addr()),
+    });
+    wait_for(
+        &mut b,
+        "未配对被拒绝",
+        |event| matches!(event, HostEvent::Error { detail } if detail.contains("配对")),
+    )
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
+    let a_data = temp_dir("trash-a");
+    let b_data = temp_dir("trash-b");
+    let a_root = temp_dir("trash-root-a");
+    let b_root = temp_dir("trash-root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+        mode: SyncMode::Strict,
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    fs::write(a_root.join("remote.txt"), b"from source").unwrap();
+    fs::write(b_root.join("local.txt"), b"local only").unwrap();
+
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Strict,
+    });
+    let event = wait_for(&mut b, "B 的严格预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    let confirmation = preview.confirmation.expect("首次严格同步必须确认");
+    assert!(confirmation.first_strict_sync);
+    assert_eq!(confirmation.deletions.len(), 1);
+
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "B 的严格同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(summary.deleted_files, 1);
+    assert!(!b_root.join("local.txt").exists());
+
+    b.send(HostCommand::TrashList {
+        mapping_id: Some(mapping_id),
+    });
+    let event = wait_for(
+        &mut b,
+        "B 的回收站列表",
+        |event| matches!(event, HostEvent::Trash { entries, .. } if !entries.is_empty()),
+    )
+    .await;
+    let HostEvent::Trash { entries, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].original, PathBuf::from("local.txt"));
+    assert!(entries[0].restorable);
+    let trash_id = entries[0].trash_id;
+
+    b.send(HostCommand::TrashRestore { trash_id });
+    let event = wait_for(
+        &mut b,
+        "B 的回收站撤销",
+        |event| matches!(event, HostEvent::Trash { entries, .. } if entries.is_empty()),
+    )
+    .await;
+    assert!(matches!(event, HostEvent::Trash { .. }));
+    assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}

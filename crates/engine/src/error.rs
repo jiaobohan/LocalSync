@@ -25,6 +25,12 @@ pub enum EngineError {
     #[error("平台：{0}")]
     Platform(#[from] localsync_platform::PlatformError),
 
+    #[error("发现：{0}")]
+    Discovery(#[from] localsync_discovery::DiscoveryError),
+
+    #[error("配对：{0}")]
+    Pairing(#[from] localsync_pairing::PairingError),
+
     #[error("IO 错误：{0}")]
     Io(#[from] std::io::Error),
 

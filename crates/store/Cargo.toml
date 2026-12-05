@@ -3,6 +3,7 @@ name = "localsync-store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 持久化：SQLite schema、信任库、迁移"
 publish = false
 

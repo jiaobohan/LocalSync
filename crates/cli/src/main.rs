@@ -1043,10 +1043,12 @@ fn open_store(profile: &Profile) -> Result<Store, CliError> {
 }
 
 fn load_identity(profile: &Profile) -> Result<Identity, CliError> {
-    if localsync_platform::key_protection() != localsync_platform::KeyProtection::Dpapi {
-        eprintln!("警告：私钥仅受文件权限保护（0700 目录 + 0600 文件），系统级密钥存储尚未接入");
+    let mut store = IdentityStore::new(&profile.data_dir);
+    let identity = store.load_or_create()?;
+    if !store.protection().is_system_key_store() {
+        eprintln!("警告：私钥仅受文件权限保护（0700 目录 + 0600 文件），系统级密钥存储不可用");
     }
-    Ok(IdentityStore::new(&profile.data_dir).load_or_create()?)
+    Ok(identity)
 }
 
 fn now_ms() -> i64 {

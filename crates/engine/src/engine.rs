@@ -506,6 +506,31 @@ impl Engine {
         ))
     }
 
+    /// 用调用方提供的本机条目生成计划（预演 / 执行使用同一份快照）。
+    ///
+    /// 预演时固定快照与源端清单，执行时按用户选择重新判定，避免两次读取
+    /// 之间发生变化导致展示与执行不一致。
+    pub(crate) fn plan_from_entries(
+        &self,
+        mapping_id: MappingId,
+        local: &[ManifestEntry],
+        remote: &[ManifestEntry],
+        mode: SyncMode,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
+    ) -> Result<MappingPlan> {
+        let style = self.scanning_style().ok_or(EngineError::ScanningDisabled)?;
+        let baselines = self.baselines(mapping_id)?;
+        Ok(plan_mapping(
+            local,
+            remote,
+            |key| baselines.get(key).copied(),
+            style,
+            mode,
+            |key| choices.get(key).copied().or(default_choice),
+        ))
+    }
+
     /// 为全部已接受映射启动文件监听，返回启动成功的条数。
     ///
     /// 失败（平台不支持 / 不可用）不报错：正确性地板是全扫，监听只是触发器。

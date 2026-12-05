@@ -12,15 +12,20 @@
 //! M6 起本模块还执行严格 / 宽松的完整会话：覆盖前入回收站、严格删除、
 //! 冲突三选项、类型变化、G2 方向互斥、G3 删除确认与同步后一致性校验。
 //! `pull_mapping` 是 M5 兼容入口（跳过 G3）；CLI 使用 [`Engine::sync_mapping`]。
+//! M7 起同一会话拆为 [`Engine::prepare_sync`]（预演，零用户数据写入）与
+//! [`Engine::execute_sync`]（执行 + 校验），宿主据此把确认与冲突选择变成事件 / 命令往返。
 
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 
-use localsync_diff::{Action, ChangeSide, ConflictChoice, DiffClass, PlannedItem};
+use localsync_diff::{
+    Action, ChangeSide, ConflictChoice, DiffClass, MappingPlan, PlanSummary, PlannedItem,
+};
 use localsync_fs::{
     FileSink, FsError, MAX_FILE_BYTES, PullTarget, archive_conflict, cleanup_stale_temps,
     ensure_directory, file_stamp, move_to_trash, remove_trash, restore_from_trash,
@@ -30,12 +35,13 @@ use localsync_proto::{
     Capabilities, Digest, Fault, FaultCode, FileAbort, FileAccept, FileDone, FileOpen,
     MAX_FILE_CHUNK_BYTES, ManifestEntry, MappingId, Msg, PathBytes, PathKey, SyncMode,
 };
-use localsync_store::{BaselineRecord, BaselineStatus, NewTrashEntry, SyncLogId};
+use localsync_store::{BaselineRecord, BaselineStatus, NewTrashEntry, Store, SyncLogId};
 use localsync_transport::Session;
 
 use crate::{
     Engine, EngineError, Result,
     engine::{StrictPhase, truncate_detail},
+    local::LocalSnapshot,
 };
 
 /// 单次拉取进度。每收到一块回调一次；路径是协议原始字节。
@@ -122,6 +128,63 @@ pub struct PullSummary {
     pub verify_diff: u64,
     /// 会话终局。
     pub terminal: SyncTerminal,
+}
+
+/// 预演结果：已完成全扫、清单拉取与计划，等待用户确认 / 选择后再执行。
+///
+/// 预演不写用户数据；`remote` 是预演时固定下来的源端清单，执行时按它重新
+/// 应用冲突选择，避免预览与执行之间源端变化导致动作与展示不一致。
+#[derive(Debug, Clone)]
+pub struct PreparedSync {
+    /// 映射。
+    pub mapping_id: MappingId,
+    /// 本次同步模式。
+    pub mode: SyncMode,
+    /// 预设计划（未应用用户选择，冲突保持为 `Conflict`）。
+    pub plan: MappingPlan,
+    /// 本机条目总数（G3 阈值展示用）。
+    pub total_entries: usize,
+    /// 是否是该映射的首次严格同步。
+    pub first_strict_sync: bool,
+    /// 预演时固定的本机快照（执行时不再重扫）。
+    local: Arc<LocalSnapshot>,
+    /// 预演时固定的源端清单。
+    remote: Vec<ManifestEntry>,
+}
+
+impl PreparedSync {
+    /// G3 需要确认时返回待删清单；宽松模式或未触发阈值时返回 `None`。
+    ///
+    /// 阈值与 `doc/StateMachine.md` 第五节一致：首次严格同步，或待删条目
+    /// 超过 100，或超过本机条目总数的 10%。
+    #[must_use]
+    pub fn delete_preview(&self) -> Option<DeletePreview> {
+        if self.mode != SyncMode::Strict {
+            return None;
+        }
+        let deletions: Vec<PathBytes> = self
+            .plan
+            .items
+            .iter()
+            .filter(|item| item.action == Action::TrashLocal)
+            .filter_map(|item| item.local.as_ref().map(|local| local.path.clone()))
+            .collect();
+        let need_confirm = self.first_strict_sync
+            || deletions.len() > 100
+            || deletions.len().saturating_mul(10) > self.total_entries;
+        need_confirm.then_some(DeletePreview {
+            mapping_id: self.mapping_id,
+            deletions,
+            total_entries: self.total_entries,
+            first_strict_sync: self.first_strict_sync,
+        })
+    }
+
+    /// 预设计划的统计（界面展示 / 日志用）。
+    #[must_use]
+    pub fn plan_summary(&self) -> PlanSummary {
+        self.plan.summary
+    }
 }
 
 enum PullAttempt {
@@ -394,11 +457,14 @@ impl Engine {
         }))
     }
 
-    /// 执行一次同步会话：全扫本机 → 强制拉取完整清单 → `diff` 计划 → 执行 → 校验。
+    /// 执行一次同步会话：预演（全扫 → 取清单 → 计划）→ G3 确认 → 执行 → 校验。
     ///
     /// `confirm` 是 G3 的用户确认回调；严格模式首次同步或待删条目超过阈值时调用，
     /// 返回 `false` 即取消（不做任何写操作）。`choices` 只对冲突生效；未提供选择的
     /// 冲突会落为待定，绝不默认覆盖。
+    ///
+    /// 界面接入应改用 [`Self::prepare_sync`] + [`Self::execute_sync`]，把确认与
+    /// 冲突选择变成事件 / 命令往返；本方法是 CLI 的兼容入口。
     #[allow(clippy::too_many_arguments)]
     pub async fn sync_mapping(
         &mut self,
@@ -411,22 +477,106 @@ impl Engine {
         confirm: &mut dyn FnMut(&DeletePreview) -> bool,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
-        if mode == SyncMode::Strict {
+        let prepared = self.prepare_sync(session, mapping_id, mode).await?;
+        if let Some(preview) = prepared.delete_preview() {
+            if !confirm(&preview) {
+                self.cancel_sync(&prepared);
+                return Err(EngineError::SyncCancelled);
+            }
+        }
+        self.execute_sync(session, prepared, choices, default_choice, log_id, progress)
+            .await
+    }
+
+    /// 预演一次同步：全扫本机 → 强制拉取完整清单 → 生成计划，返回可展示的结果。
+    ///
+    /// **不写用户数据**：只允许扫描缓存、代数与清单摘要落库。严格模式在此抢占
+    /// 方向租约；取消时调用 [`Self::cancel_sync`]，执行结束会自动释放。
+    pub async fn prepare_sync(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+    ) -> Result<PreparedSync> {
+        let strict = mode == SyncMode::Strict;
+        if strict {
             self.begin_strict(session, mapping_id)?;
         }
+        let prepared = self.prepare_sync_inner(session, mapping_id, mode).await;
+        if prepared.is_err() && strict {
+            self.end_strict(mapping_id);
+        }
+        prepared
+    }
+
+    async fn prepare_sync_inner(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+    ) -> Result<PreparedSync> {
+        self.authorize_mapping(session, mapping_id)?;
+        // G1：扫描不完整时 refresh_local 直接失败，绝不基于残缺视图删除。
+        let snapshot = self.refresh_local(mapping_id)?;
+        let (_, remote) = self
+            .fetch_manifest_with_entries(session, mapping_id)
+            .await?;
+        self.set_strict_phase(mapping_id, StrictPhase::Planning);
+        // 预演阶段还没有用户选择：冲突保留为 Conflict，执行前再按选择重算。
+        let plan = self.plan_from_entries(
+            mapping_id,
+            &snapshot.entries,
+            &remote,
+            mode,
+            &HashMap::<PathKey, ConflictChoice>::new(),
+            None,
+        )?;
+        let first_strict_sync =
+            mode == SyncMode::Strict && !self.store().has_successful_strict_sync(mapping_id)?;
+        Ok(PreparedSync {
+            mapping_id,
+            mode,
+            plan,
+            total_entries: snapshot.entries.len(),
+            first_strict_sync,
+            local: Arc::new(snapshot),
+            remote,
+        })
+    }
+
+    /// 取消预演结果并释放严格方向租约（未执行时使用）。
+    pub fn cancel_sync(&mut self, prepared: &PreparedSync) {
+        if prepared.mode == SyncMode::Strict {
+            self.end_strict(prepared.mapping_id);
+        }
+    }
+
+    /// 执行预演结果：按用户选择重新生成计划 → 执行 → 校验。
+    ///
+    /// 无论成功失败，严格方向租约都在返回前释放。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_sync(
+        &mut self,
+        session: &Session,
+        prepared: PreparedSync,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
+        log_id: Option<SyncLogId>,
+        progress: &mut dyn FnMut(PullProgress),
+    ) -> Result<PullSummary> {
+        let mapping_id = prepared.mapping_id;
+        let strict = prepared.mode == SyncMode::Strict;
         let result = self
-            .sync_mapping_inner(
+            .execute_sync_inner(
                 session,
-                mapping_id,
-                mode,
+                &prepared,
                 choices,
                 default_choice,
                 log_id,
-                confirm,
                 progress,
             )
             .await;
-        if mode == SyncMode::Strict {
+        if strict {
             self.end_strict(mapping_id);
         }
         result
@@ -460,55 +610,31 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn sync_mapping_inner(
+    async fn execute_sync_inner(
         &mut self,
         session: &Session,
-        mapping_id: MappingId,
-        mode: SyncMode,
+        prepared: &PreparedSync,
         choices: &HashMap<PathKey, ConflictChoice>,
         default_choice: Option<ConflictChoice>,
         log_id: Option<SyncLogId>,
-        confirm: &mut dyn FnMut(&DeletePreview) -> bool,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
-        let mapping = self.authorize_mapping(session, mapping_id)?;
+        let mapping = self.authorize_mapping(session, prepared.mapping_id)?;
+        let mapping_id = prepared.mapping_id;
+        let mode = prepared.mode;
         let root = platform::root_from_bytes(&mapping.local_root)?;
         let _ = cleanup_stale_temps(&root);
         self.cleanup_expired_trash(mapping_id, &root)?;
 
-        // G1：扫描不完整时 refresh_local 直接失败，绝不基于残缺视图删除。
-        let snapshot = self.refresh_local(mapping_id)?;
-        let (_, entries) = self
-            .fetch_manifest_with_entries(session, mapping_id)
-            .await?;
-        self.set_strict_phase(mapping_id, StrictPhase::Planning);
-        let plan = self.plan_with_default(mapping_id, &entries, mode, choices, default_choice)?;
-
-        if mode == SyncMode::Strict {
-            // G3：首次严格同步即使没有待删条目也要确认方向；之后只在待删条目
-            // 超过 100 或本机条目总数的 10% 时再次确认。
-            let first_strict_sync = !self.store().has_successful_strict_sync(mapping_id)?;
-            let deletions: Vec<PathBytes> = plan
-                .items
-                .iter()
-                .filter(|item| item.action == Action::TrashLocal)
-                .filter_map(|item| item.local.as_ref().map(|local| local.path.clone()))
-                .collect();
-            let need_confirm = first_strict_sync
-                || deletions.len() > 100
-                || deletions.len().saturating_mul(10) > snapshot.entries.len();
-            if need_confirm {
-                let preview = DeletePreview {
-                    mapping_id,
-                    deletions,
-                    total_entries: snapshot.entries.len(),
-                    first_strict_sync,
-                };
-                if !confirm(&preview) {
-                    return Err(EngineError::SyncCancelled);
-                }
-            }
-        }
+        // 用户选择在执行前才确定：用预演时固定的本机快照与源端清单重新生成动作。
+        let plan = self.plan_from_entries(
+            mapping_id,
+            &prepared.local.entries,
+            &prepared.remote,
+            mode,
+            choices,
+            default_choice,
+        )?;
 
         self.set_strict_phase(mapping_id, StrictPhase::Executing);
         let mut baselines = self.baselines(mapping_id)?;
@@ -1143,4 +1269,38 @@ fn now_ms() -> i64 {
         Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
         Err(_) => 0,
     }
+}
+
+/// 撤销一条回收站记录：把内容移回原路径并标记已恢复。
+///
+/// 目标已存在时 [`restore_from_trash`] 会拒绝，不覆盖任何现有文件。CLI 与宿主
+/// 共用这一个实现，避免撤销语义分叉。
+///
+/// # Errors
+///
+/// 记录不存在 / 已恢复、映射已删除、路径损坏或目标已存在时返回错误。
+pub fn restore_trash(
+    store: &mut Store,
+    trash_id: i64,
+    now_ms: i64,
+) -> Result<localsync_store::TrashEntry> {
+    let entry = store
+        .trash_entry(trash_id)?
+        .ok_or_else(|| EngineError::TransferState {
+            detail: format!("回收站记录 {trash_id} 不存在"),
+        })?;
+    if entry.restored_at.is_some() {
+        return Err(EngineError::TransferState {
+            detail: format!("回收站记录 {trash_id} 已经恢复过"),
+        });
+    }
+    let record = store
+        .mapping(entry.mapping_id)?
+        .ok_or(EngineError::UnknownMapping(entry.mapping_id))?;
+    let root = platform::root_from_bytes(&record.local_root)?;
+    let original = platform::decode_path(&entry.original_path)?;
+    let trash = platform::decode_path(&entry.trash_path)?;
+    restore_from_trash(&root, &original, &trash)?;
+    store.mark_trash_restored(trash_id, now_ms)?;
+    Ok(entry)
 }

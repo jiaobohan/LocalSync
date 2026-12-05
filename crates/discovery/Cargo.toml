@@ -3,6 +3,7 @@ name = "localsync-discovery"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 发现层：mDNS 服务注册、浏览、TXT 解析"
 publish = false
 

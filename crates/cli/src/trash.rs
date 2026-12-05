@@ -120,24 +120,13 @@ fn restore(args: &mut Arguments) -> Result<(), CliError> {
     let profile = profile(args)?;
     let mut store = open_store(&profile)?;
 
-    let entry = store
-        .trash_entry(trash_id)?
-        .ok_or_else(|| CliError::Message(format!("回收站记录 {trash_id} 不存在")))?;
-    if entry.restored_at.is_some() {
-        return Err(CliError::Message(format!(
-            "回收站记录 {trash_id} 已经恢复过"
-        )));
-    }
+    let entry = localsync_engine::restore_trash(&mut store, trash_id, crate::now_ms())
+        .map_err(|error| CliError::Message(error.to_string()))?;
     let record = store
         .mapping(entry.mapping_id)?
         .ok_or_else(|| CliError::Message(format!("映射 {} 已删除", entry.mapping_id)))?;
     let root = platform::root_from_bytes(&record.local_root)?;
     let original = platform::decode_path(&entry.original_path)?;
-    let trash = platform::decode_path(&entry.trash_path)?;
-
-    localsync_fs::restore_from_trash(&root, &original, &trash)
-        .map_err(|error| CliError::Message(error.to_string()))?;
-    store.mark_trash_restored(trash_id, crate::now_ms())?;
     println!(
         "已恢复 #{} → {}",
         entry.trash_id,

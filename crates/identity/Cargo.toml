@@ -3,6 +3,7 @@ name = "localsync-identity"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 设备身份：Ed25519 密钥对、自签证书、SPKI 指纹"
 publish = false
 

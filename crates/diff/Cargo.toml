@@ -3,6 +3,7 @@ name = "localsync-diff"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "LocalSync 差异引擎：四类差异分类、动作决策与折叠碰撞（M4）"
 publish = false
 
