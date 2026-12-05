@@ -652,8 +652,7 @@ impl Engine {
             })
             .map(|item| item.key.as_bytes().to_vec())
             .collect();
-        for index in 0..plan.items.len() {
-            let item = plan.items[index].clone();
+        for item in &plan.items {
             if is_blocked_descendant(item.key.as_bytes(), &blocked) {
                 continue;
             }
@@ -727,7 +726,7 @@ impl Engine {
                     summary.retained_local += 1;
                 }
                 Action::Conflict | Action::MarkPending => {
-                    self.mark_pending_item(mapping_id, &item)?;
+                    self.mark_pending_item(mapping_id, item)?;
                     summary.pending += 1;
                     if item.action == Action::MarkPending {
                         summary.conflicts_resolved += 1;
@@ -1256,7 +1255,17 @@ fn is_blocked_descendant(key: &[u8], blocked: &[Vec<u8>]) -> bool {
 fn entry_exists(path: &Path) -> Result<bool, FsError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        // `NotADirectory`：祖先不是目录（例如父目录已被整目录归档后又写成文件），
+        // 此时该路径不可能存在，与 Windows 的 `ERROR_PATH_NOT_FOUND` 同义。
+        // 两者都按“不存在”处理，否则同一份计划在 Windows 绿、在 Linux 失败。
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(source) => Err(FsError::Io {
             path: path.display().to_string(),
             source,
@@ -1303,4 +1312,43 @@ pub fn restore_trash(
     restore_from_trash(&root, &original, &trash)?;
     store.mark_trash_restored(trash_id, now_ms)?;
     Ok(entry)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf, process};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "localsync-engine-{label}-{}-{}",
+                process::id(),
+                now_ms()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn path_below_a_file_is_treated_as_missing() {
+        let dir = TempDir::new("entry-exists");
+        let file = dir.0.join("node");
+        fs::write(&file, b"file").unwrap();
+
+        assert!(entry_exists(&file).unwrap());
+        // 祖先不是目录时该路径不可能存在。Linux 返回 `NotADirectory`，Windows
+        // 返回 `NotFound`；调用方按"不存在"跳过，不能因此让整轮同步失败。
+        assert!(!entry_exists(&file.join("child.txt")).unwrap());
+    }
 }

@@ -96,7 +96,7 @@ impl IdentityStore {
         if !self.file_only {
             #[cfg(all(unix, not(target_os = "android")))]
             {
-                if let Some(keyring) = keyring::open(&self.dir)? {
+                if let Some(keyring) = crate::keyring::open(&self.dir)? {
                     return self.load_with_keyring(Some(keyring.as_ref()));
                 }
             }

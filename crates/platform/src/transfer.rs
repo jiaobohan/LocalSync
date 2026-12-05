@@ -56,9 +56,8 @@ pub fn available_space(path: &Path) -> Result<u64> {
     #[cfg(unix)]
     {
         let stat = rustix::fs::statvfs(path).map_err(std::io::Error::from)?;
-        let block = u64::try_from(stat.f_frsize).unwrap_or(0);
-        let available = u64::try_from(stat.f_bavail).unwrap_or(0);
-        Ok(block.saturating_mul(available))
+        // `rustix::fs::StatVfs` 的字段在所有平台上已规整为 `u64`。
+        Ok(stat.f_frsize.saturating_mul(stat.f_bavail))
     }
 
     #[cfg(windows)]
