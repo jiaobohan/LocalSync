@@ -83,6 +83,8 @@ export component MainWindow inherits Window {
 
     // 页签：0 = 设备，1 = 映射。
     in property <int> tab: 0;
+    // 回收站页内提示（入站服务期间刷新不可用）：不占用全局状态行。
+    in property <string> trash-notice: "";
 
     // 映射管理。
     in property <[MappingRow]> mappings;
@@ -355,852 +357,900 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.tab == 0 : HorizontalBox {
-            horizontal-stretch: 1;
-            spacing: 12px;
-
-            VerticalBox {
+        // 页签内容的容器：`if` 条件元素本身不参与布局伸展，直接挂在根 VerticalBox 下时
+        // 会按内容高度撑出窗口，矮窗口下底部按钮就被窗口边缘裁掉。包一层可伸展容器，
+        // 条件元素的竖直伸展才真正生效（ScrollView 也才能拿到有界视口）。
+        VerticalBox {
+                vertical-stretch: 1;
                 horizontal-stretch: 1;
+
+                if root.tab == 0 : HorizontalBox {
+                horizontal-stretch: 1;
+                // 根布局是 VerticalBox：不给纵向 stretch，页签内容会按内容高度撑出窗口，
+                // 矮窗口下底部按钮会被窗口边缘裁切。
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                VerticalBox {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: "发现的设备";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Palette.foreground;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "等待对端配对…";
+                            enabled: root.actions-enabled;
+                            clicked => { root.wait-pair(); }
+                        }
+                    }
+
+                    if root.peers.length == 0 : Text {
+                        text: "尚未发现设备。让另一台设备在同一 WiFi 下运行 LocalSync，或直接让对端发起配对。";
+                        color: Palette.foreground;
+                        opacity: 0.6;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        vertical-stretch: 1;
+                    }
+
+                    if root.peers.length > 0 : ListView {
+                        for peer in root.peers : VerticalBox {
+                            padding-bottom: 8px;
+                            Rectangle {
+                                // 最小窗口下收紧卡片，保证至少一张设备卡完整可见；内容更高时随内容增长。
+                                min-height: root.compact ? 64px : 88px;
+                                background: Palette.alternate-background;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                border-radius: 6px;
+
+                                HorizontalBox {
+                                    padding: 10px;
+                                    spacing: 10px;
+
+                                    VerticalBox {
+                                        horizontal-stretch: 1;
+                                        spacing: 3px;
+
+                                        HorizontalBox {
+                                            spacing: 6px;
+                                            Text {
+                                                text: peer.title;
+                                                font-weight: 600;
+                                                color: Palette.foreground;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Rectangle {
+                                                height: 18px;
+                                                width: 56px;
+                                                border-radius: 9px;
+                                                background: peer.trusted ? Palette.accent-background : transparent;
+                                                border-width: peer.trusted ? 0px : 1px;
+                                                border-color: Palette.border;
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: peer.trusted ? "已配对" : "未配对";
+                                                    font-size: 11px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                    color: peer.trusted ? Palette.accent-foreground : Palette.foreground;
+                                                }
+                                            }
+                                        }
+                                        if !root.compact : Text {
+                                            text: peer.host;
+                                            font-size: 12px;
+                                            color: Palette.foreground;
+                                            opacity: 0.7;
+                                            overflow: elide;
+                                        }
+                                        if !root.compact : Text {
+                                            text: peer.addresses;
+                                            font-size: 12px;
+                                            color: Palette.foreground;
+                                            opacity: 0.7;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    VerticalBox {
+                                        alignment: center;
+                                        Button {
+                                            text: peer.trusted ? "连接" : "配对";
+                                            primary: true;
+                                            enabled: root.actions-enabled;
+                                            clicked => {
+                                                if (peer.trusted) {
+                                                    root.connect-peer(peer.prefix, peer.title);
+                                                } else {
+                                                    root.pair-peer(peer.prefix, peer.title);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Tooltip {
+                                    VerticalBox {
+                                        spacing: 2px;
+                                        Text {
+                                            text: peer.title;
+                                            color: Palette.foreground;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: peer.host;
+                                            color: Palette.foreground;
+                                            font-size: 12px;
+                                        }
+                                        Text {
+                                            text: peer.addresses;
+                                            color: Palette.foreground;
+                                            font-size: 12px;
+                                        }
+                                        Text {
+                                            text: peer.trusted ? "已配对，可直接连接。" : "尚未配对：先核对短码完成配对。";
+                                            color: Palette.foreground;
+                                            font-size: 12px;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    background: Palette.border;
+                }
+
+                VerticalBox {
+                    width: 236px;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        spacing: 6px;
+                        Text {
+                            text: "已配对设备";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Palette.foreground;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: "\{root.trusted.length}";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Palette.foreground;
+                            opacity: 0.6;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.trusted.length == 0 : Text {
+                        text: "还没有已配对设备。配对成功后，设备会出现在这里，之后可直接连接。";
+                        color: Palette.foreground;
+                        opacity: 0.6;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-stretch: 1;
+                    }
+
+                    if root.trusted.length > 0 : ListView {
+                        for device in root.trusted : VerticalBox {
+                            padding-bottom: 6px;
+                            Rectangle {
+                                min-height: root.compact ? 56px : 68px;
+                                background: Palette.alternate-background;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                border-radius: 6px;
+
+                                VerticalBox {
+                                    padding: 8px;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: device.title;
+                                        font-weight: 600;
+                                        color: Palette.foreground;
+                                        overflow: elide;
+                                    }
+                                    if !root.compact : Text {
+                                        text: device.id;
+                                        font-size: 11px;
+                                        color: Palette.foreground;
+                                        opacity: 0.6;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: device.seen;
+                                        font-size: 11px;
+                                        color: Palette.foreground;
+                                        opacity: 0.6;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Tooltip {
+                                    VerticalBox {
+                                        spacing: 2px;
+                                        Text {
+                                            text: device.title;
+                                            color: Palette.foreground;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "设备 ID：" + device.id-full;
+                                            color: Palette.foreground;
+                                            font-size: 12px;
+                                        }
+                                        Text {
+                                            text: device.paired;
+                                            color: Palette.foreground;
+                                            font-size: 12px;
+                                        }
+                                        if device.addr != "" : Text {
+                                            text: "最近地址：" + device.addr;
+                                            color: Palette.foreground;
+                                            font-size: 12px;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.tab == 1 : HorizontalBox {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                VerticalBox {
+                    width: 272px;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: "映射";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Palette.foreground;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "创建映射";
+                            enabled: root.trusted-names.length > 0 && root.mapping-actions-enabled;
+                            clicked => {
+                                root.dialog = "create";
+                                root.dialog-title = "创建映射";
+                                root.dialog-hint = "把本机目录授权给已配对设备；对端接受后即可互相拉取。";
+                                root.mapping-root = "";
+                                root.create-peer-index = 0;
+                                root.create-mode-index = 0;
+                                root.dialog-error = "";
+                                root.dialog-busy = false;
+                            }
+                        }
+                    }
+
+                    if root.connected && !root.outbound : Text {
+                        text: "对端发起会话中：本机正在提供只读服务；映射与同步操作在会话结束后可用。";
+                        font-size: 11px;
+                        color: root.warning-color;
+                        wrap: word-wrap;
+                    }
+
+                    if root.mappings.length == 0 : Text {
+                        text: "还没有映射。创建映射需要一个已配对设备和一个本机目录。";
+                        color: Palette.foreground;
+                        opacity: 0.6;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    if root.mappings.length > 0 : ListView {
+                        for mapping in root.mappings : VerticalBox {
+                            padding-bottom: 6px;
+                            Rectangle {
+                                min-height: 76px;
+                                background: Palette.alternate-background;
+                                border-width: mapping.selected ? 2px : 1px;
+                                border-color: mapping.selected ? Palette.accent-background : Palette.border;
+                                border-radius: 6px;
+
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: !root.previewing && !root.syncing;
+                                    clicked => { root.select-mapping(mapping.id); }
+                                }
+
+                                VerticalBox {
+                                    padding: 8px;
+                                    spacing: 2px;
+
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text {
+                                            text: mapping.title;
+                                            font-weight: 600;
+                                            color: Palette.foreground;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Text {
+                                            text: mapping.state;
+                                            font-size: 11px;
+                                            color: mapping.state == "已就绪" ? Palette.accent-background : Palette.foreground;
+                                            opacity: mapping.state == "已就绪" ? 1 : 0.6;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: mapping.root;
+                                        font-size: 12px;
+                                        color: Palette.foreground;
+                                        opacity: 0.7;
+                                        overflow: elide;
+                                        Tooltip {
+                                            VerticalBox {
+                                                Text {
+                                                    text: mapping.root;
+                                                    color: Palette.foreground;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: mapping.meta;
+                                        font-size: 11px;
+                                        color: Palette.foreground;
+                                        opacity: 0.6;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    background: Palette.border;
+                }
+
+                // 详情面板内容比窗口高时整体滚动：640×420 下预演统计、差异列表与按钮仍可达。
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    content-width: self.width;
+                    VerticalBox {
+                        width: 100%;
+                        spacing: 8px;
+
+                        if root.preview-open : VerticalBox {
+                            spacing: 8px;
+
+                            HorizontalBox {
+                                spacing: 8px;
+                                Text {
+                                    text: root.preview-title;
+                                    font-size: 18px;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.preview-mode;
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    opacity: 0.7;
+                                    vertical-alignment: center;
+                                }
+                                Button {
+                                    text: "返回";
+                                    enabled: !root.syncing;
+                                    clicked => { root.leave-preview(); }
+                                }
+                            }
+
+                            if !root.compact : Text {
+                                text: root.preview-counts-line1;
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                                font-size: 13px;
+                            }
+                            if !root.compact : Text {
+                                text: root.preview-counts-line2;
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                                font-size: 13px;
+                            }
+                            if root.compact : Text {
+                                text: root.preview-counts-compact;
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                                font-size: 13px;
+                            }
+                            if root.preview-warning != "" : Text {
+                                text: root.preview-warning;
+                                color: root.warning-color;
+                                wrap: word-wrap;
+                                font-size: 12px;
+                            }
+
+                            if root.syncing : VerticalBox {
+                                spacing: 4px;
+                                ProgressIndicator {
+                                    progress: root.progress;
+                                }
+                                Text {
+                                    text: root.progress-label;
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                }
+                            }
+
+                            if root.summary-open : Text {
+                                text: root.summary-text;
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                                font-size: 12px;
+                            }
+
+                            // 紧凑（矮窗口）下按钮列排，避免三枚按钮在窄面板里被横向裁掉。
+                            if !root.compact : HorizontalBox {
+                                spacing: 8px;
+                                if root.conflict-total > 0 : Button {
+                                    text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
+                                    enabled: !root.syncing;
+                                    clicked => { root.open-conflicts(); }
+                                }
+                                Button {
+                                    text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
+                                    primary: true;
+                                    enabled: root.can-execute;
+                                    clicked => { root.execute-sync(); }
+                                }
+                                Button {
+                                    text: "取消预演";
+                                    enabled: !root.syncing;
+                                    clicked => { root.leave-preview(); }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.preview-note;
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            if root.compact : VerticalBox {
+                                spacing: 6px;
+                                if root.conflict-total > 0 : Button {
+                                    text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
+                                    enabled: !root.syncing;
+                                    clicked => { root.open-conflicts(); }
+                                }
+                                Button {
+                                    text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
+                                    primary: true;
+                                    enabled: root.can-execute;
+                                    clicked => { root.execute-sync(); }
+                                }
+                                Button {
+                                    text: "取消预演";
+                                    enabled: !root.syncing;
+                                    clicked => { root.leave-preview(); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Palette.border;
+                            }
+
+                            if !root.compact : Text {
+                                text: "逐项差异（一致项未列出）";
+                                font-size: 12px;
+                                color: Palette.foreground;
+                                opacity: 0.6;
+                            }
+
+                            if root.preview-items.length == 0 : Text {
+                                text: "没有需要处理的差异。";
+                                color: Palette.foreground;
+                                opacity: 0.6;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                vertical-stretch: 1;
+                            }
+
+                            // 不在 ScrollView 内嵌套 ListView：行交给外层 ScrollView 滚动，
+                            // 避免双层滚动条，也避免列表被压成一条后吞掉滚轮事件。
+                            if root.preview-items.length > 0 : VerticalBox {
+                                for item in root.preview-items : VerticalBox {
+                                    padding-bottom: 4px;
+                                    Rectangle {
+                                        min-height: 44px;
+                                        background: Palette.alternate-background;
+                                        border-width: 1px;
+                                        border-color: Palette.border;
+                                        border-radius: 4px;
+
+                                        HorizontalBox {
+                                            padding: 6px;
+                                            spacing: 8px;
+                                            VerticalBox {
+                                                horizontal-stretch: 1;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: item.path;
+                                                    color: Palette.foreground;
+                                                    overflow: elide;
+                                                    font-size: 13px;
+                                                    Tooltip {
+                                                        VerticalBox {
+                                                            Text {
+                                                                text: item.path;
+                                                                color: Palette.foreground;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: item.detail;
+                                                    font-size: 11px;
+                                                    color: item.warning ? root.warning-color : Palette.foreground;
+                                                    opacity: item.warning ? 1 : 0.65;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            Text {
+                                                text: item.size;
+                                                font-size: 11px;
+                                                color: Palette.foreground;
+                                                opacity: 0.6;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !root.preview-open && root.selected-mapping != "" : VerticalBox {
+                            spacing: 6px;
+
+                            HorizontalBox {
+                                spacing: 8px;
+                                Text {
+                                    text: root.selected-title;
+                                    font-size: 18px;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.selected-state;
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                text: root.selected-root;
+                                color: Palette.foreground;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: root.selected-meta;
+                                font-size: 12px;
+                                color: Palette.foreground;
+                                opacity: 0.6;
+                                wrap: word-wrap;
+                            }
+
+                            if root.selected-pending : VerticalBox {
+                                spacing: 6px;
+                                Rectangle {
+                                    height: 1px;
+                                    background: Palette.border;
+                                }
+                                Text {
+                                    text: "选择本机目录以接受该映射：";
+                                    color: Palette.foreground;
+                                }
+                                LineEdit {
+                                    text <=> root.mapping-root;
+                                    placeholder-text: "本机目录绝对路径";
+                                }
+                                HorizontalBox {
+                                    alignment: end;
+                                    Button {
+                                        text: "选择目录并接受";
+                                        primary: true;
+                                        enabled: root.mapping-root != "" && root.mapping-actions-enabled;
+                                        clicked => {
+                                            root.dialog = "accept";
+                                            root.dialog-title = "接受映射：" + root.selected-title;
+                                            root.dialog-hint = "为对端创建的映射选择本机目录；接受后双方都可作为源端被拉取。";
+                                            root.dialog-error = "";
+                                            root.dialog-busy = false;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.selected-ready : VerticalBox {
+                                spacing: 6px;
+                                Rectangle {
+                                    height: 1px;
+                                    background: Palette.border;
+                                }
+                                // 窄窗口：模式行分两行，否则「预演」会被面板右缘/滚动条挤出。
+                                if root.width < 720px : VerticalBox {
+                                    spacing: 6px;
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "本次模式";
+                                            color: Palette.foreground;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            model: ["宽松（只增不删）", "严格（与源端一致）"];
+                                            current-index <=> root.sync-mode-index;
+                                            enabled: !root.syncing && !root.previewing;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    Button {
+                                        text: root.previewing ? "正在预演……" : "预演";
+                                        primary: true;
+                                        enabled: root.selected-can-preview;
+                                        clicked => { root.preview-mapping(); }
+                                    }
+                                }
+                                if root.width >= 720px : HorizontalBox {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "本次模式";
+                                        color: Palette.foreground;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        model: ["宽松（只增不删）", "严格（与源端一致）"];
+                                        current-index <=> root.sync-mode-index;
+                                        enabled: !root.syncing && !root.previewing;
+                                        horizontal-stretch: 0;
+                                    }
+                                    Button {
+                                        text: root.previewing ? "正在预演……" : "预演";
+                                        primary: true;
+                                        enabled: root.selected-can-preview;
+                                        clicked => { root.preview-mapping(); }
+                                    }
+                                }
+                                if !root.compact : Text {
+                                    text: "预演只读：全扫本机、取对端清单并生成计划，不写入任何用户文件。";
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    wrap: word-wrap;
+                                }
+                                if !root.selected-can-preview && !root.previewing : Text {
+                                    text: "预演与同步需要先在「设备」页连接该映射的对端设备。";
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            if root.selected-revoked : Text {
+                                text: "授权已撤销：该映射不能预演或同步。";
+                                color: Palette.foreground;
+                                opacity: 0.7;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                            }
+
+                            HorizontalBox {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                                if root.selected-created : Button {
+                                    text: "撤销授权";
+                                    enabled: root.mapping-actions-enabled;
+                                    clicked => {
+                                        root.dialog = "revoke";
+                                        root.dialog-title = "撤销授权：" + root.selected-title;
+                                        root.dialog-hint = "撤销后该映射不可再同步；本机文件不受影响。";
+                                        root.dialog-error = "";
+                                        root.dialog-busy = false;
+                                    }
+                                }
+                                if root.selected-created : Button {
+                                    text: "删除映射";
+                                    enabled: root.mapping-actions-enabled;
+                                    clicked => {
+                                        root.dialog = "delete";
+                                        root.dialog-title = "删除映射：" + root.selected-title;
+                                        root.dialog-hint = "删除映射并撤销本端授权；不会删除任何文件。";
+                                        root.dialog-error = "";
+                                        root.dialog-busy = false;
+                                    }
+                                }
+                                if !root.selected-created : Text {
+                                    text: "镜像映射由创建端删除。";
+                                    font-size: 12px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if !root.preview-open && root.selected-mapping == "" : VerticalBox {
+                            padding-top: 24px;
+                            Text {
+                                text: "选择左侧映射查看详情；待接受的映射需要先选择本机目录。";
+                                color: Palette.foreground;
+                                opacity: 0.6;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.tab == 2 : VerticalBox {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
                 spacing: 6px;
 
                 HorizontalBox {
                     spacing: 8px;
                     Text {
-                        text: "发现的设备";
+                        text: "回收站";
                         font-size: 16px;
                         font-weight: 600;
                         color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "\{root.trash.length} 条";
+                        font-size: 12px;
+                        color: Palette.foreground;
+                        opacity: 0.6;
                         vertical-alignment: center;
                     }
                     Rectangle {
                         horizontal-stretch: 1;
                     }
                     Button {
-                        text: "等待对端配对…";
-                        enabled: root.actions-enabled;
-                        clicked => { root.wait-pair(); }
+                        text: "刷新";
+                        enabled: root.mapping-actions-enabled;
+                        clicked => { root.refresh-trash(); }
                     }
                 }
 
-                if root.peers.length == 0 : Text {
-                    text: "尚未发现设备。让另一台设备在同一 WiFi 下运行 LocalSync，或直接让对端发起配对。";
+                Text {
+                    text: "删除与覆盖前的旧版本保存在这里；恢复会放回原路径，目标已存在时拒绝覆盖。";
+                    font-size: 12px;
                     color: Palette.foreground;
                     opacity: 0.6;
                     wrap: word-wrap;
+                }
+
+                if root.trash-notice != "" : Text {
+                    text: root.trash-notice;
+                    font-size: 12px;
+                    color: root.warning-color;
+                    wrap: word-wrap;
+                }
+
+                if root.trash.length == 0 : Text {
+                    text: "回收站为空。";
+                    color: Palette.foreground;
+                    opacity: 0.6;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     vertical-stretch: 1;
                 }
 
-                if root.peers.length > 0 : ListView {
-                    for peer in root.peers : VerticalBox {
-                        padding-bottom: 8px;
+                if root.trash.length > 0 : ListView {
+                    for entry in root.trash : VerticalBox {
+                        padding-bottom: 6px;
                         Rectangle {
-                            // 最小窗口下收紧卡片，保证至少一张设备卡完整可见；内容更高时随内容增长。
-                            min-height: root.compact ? 64px : 88px;
+                            min-height: 64px;
                             background: Palette.alternate-background;
                             border-width: 1px;
                             border-color: Palette.border;
                             border-radius: 6px;
 
                             HorizontalBox {
-                                padding: 10px;
-                                spacing: 10px;
+                                padding: 8px;
+                                spacing: 8px;
 
                                 VerticalBox {
                                     horizontal-stretch: 1;
-                                    spacing: 3px;
+                                    spacing: 2px;
 
-                                    HorizontalBox {
-                                        spacing: 6px;
-                                        Text {
-                                            text: peer.title;
-                                            font-weight: 600;
-                                            color: Palette.foreground;
-                                            overflow: elide;
-                                            horizontal-stretch: 1;
-                                        }
-                                        Rectangle {
-                                            height: 18px;
-                                            width: 56px;
-                                            border-radius: 9px;
-                                            background: peer.trusted ? Palette.accent-background : transparent;
-                                            border-width: peer.trusted ? 0px : 1px;
-                                            border-color: Palette.border;
-                                            Text {
-                                                width: 100%;
-                                                height: 100%;
-                                                text: peer.trusted ? "已配对" : "未配对";
-                                                font-size: 11px;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                                color: peer.trusted ? Palette.accent-foreground : Palette.foreground;
+                                    Text {
+                                        text: entry.title;
+                                        font-weight: 600;
+                                        color: Palette.foreground;
+                                        overflow: elide;
+                                        Tooltip {
+                                            VerticalBox {
+                                                Text {
+                                                    text: entry.title;
+                                                    color: Palette.foreground;
+                                                }
                                             }
                                         }
                                     }
-                                    if !root.compact : Text {
-                                        text: peer.host;
-                                        font-size: 12px;
+                                    Text {
+                                        text: entry.detail;
+                                        font-size: 11px;
                                         color: Palette.foreground;
-                                        opacity: 0.7;
-                                        overflow: elide;
-                                    }
-                                    if !root.compact : Text {
-                                        text: peer.addresses;
-                                        font-size: 12px;
-                                        color: Palette.foreground;
-                                        opacity: 0.7;
+                                        opacity: 0.65;
                                         overflow: elide;
                                     }
                                 }
 
                                 VerticalBox {
                                     alignment: center;
-                                    Button {
-                                        text: peer.trusted ? "连接" : "配对";
-                                        primary: true;
-                                        enabled: root.actions-enabled;
-                                        clicked => {
-                                            if (peer.trusted) {
-                                                root.connect-peer(peer.prefix, peer.title);
-                                            } else {
-                                                root.pair-peer(peer.prefix, peer.title);
-                                            }
-                                        }
+                                    if entry.restorable : Button {
+                                        text: "恢复";
+                                        enabled: root.mapping-actions-enabled;
+                                        clicked => { root.trash-restore(entry.id); }
                                     }
-                                }
-                            }
-
-                            Tooltip {
-                                VerticalBox {
-                                    spacing: 2px;
-                                    Text {
-                                        text: peer.title;
-                                        color: Palette.foreground;
-                                        font-weight: 600;
-                                    }
-                                    Text {
-                                        text: peer.host;
-                                        color: Palette.foreground;
-                                        font-size: 12px;
-                                    }
-                                    Text {
-                                        text: peer.addresses;
-                                        color: Palette.foreground;
-                                        font-size: 12px;
-                                    }
-                                    Text {
-                                        text: peer.trusted ? "已配对，可直接连接。" : "尚未配对：先核对短码完成配对。";
-                                        color: Palette.foreground;
-                                        font-size: 12px;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                width: 1px;
-                background: Palette.border;
-            }
-
-            VerticalBox {
-                width: 236px;
-                spacing: 6px;
-
-                HorizontalBox {
-                    spacing: 6px;
-                    Text {
-                        text: "已配对设备";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Palette.foreground;
-                        horizontal-stretch: 1;
-                    }
-                    Text {
-                        text: "\{root.trusted.length}";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        vertical-alignment: center;
-                    }
-                }
-
-                if root.trusted.length == 0 : Text {
-                    text: "还没有已配对设备。配对成功后，设备会出现在这里，之后可直接连接。";
-                    color: Palette.foreground;
-                    opacity: 0.6;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    vertical-stretch: 1;
-                }
-
-                if root.trusted.length > 0 : ListView {
-                    for device in root.trusted : VerticalBox {
-                        padding-bottom: 6px;
-                        Rectangle {
-                            min-height: root.compact ? 56px : 68px;
-                            background: Palette.alternate-background;
-                            border-width: 1px;
-                            border-color: Palette.border;
-                            border-radius: 6px;
-
-                            VerticalBox {
-                                padding: 8px;
-                                spacing: 2px;
-
-                                Text {
-                                    text: device.title;
-                                    font-weight: 600;
-                                    color: Palette.foreground;
-                                    overflow: elide;
-                                }
-                                if !root.compact : Text {
-                                    text: device.id;
-                                    font-size: 11px;
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: device.seen;
-                                    font-size: 11px;
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                    overflow: elide;
-                                }
-                            }
-
-                            Tooltip {
-                                VerticalBox {
-                                    spacing: 2px;
-                                    Text {
-                                        text: device.title;
-                                        color: Palette.foreground;
-                                        font-weight: 600;
-                                    }
-                                    Text {
-                                        text: "设备 ID：" + device.id-full;
-                                        color: Palette.foreground;
-                                        font-size: 12px;
-                                    }
-                                    Text {
-                                        text: device.paired;
-                                        color: Palette.foreground;
-                                        font-size: 12px;
-                                    }
-                                    if device.addr != "" : Text {
-                                        text: "最近地址：" + device.addr;
-                                        color: Palette.foreground;
-                                        font-size: 12px;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if root.tab == 1 : HorizontalBox {
-            horizontal-stretch: 1;
-            spacing: 12px;
-
-            VerticalBox {
-                width: 272px;
-                spacing: 6px;
-
-                HorizontalBox {
-                    spacing: 8px;
-                    Text {
-                        text: "映射";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Palette.foreground;
-                        vertical-alignment: center;
-                    }
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "创建映射";
-                        enabled: root.trusted-names.length > 0 && root.mapping-actions-enabled;
-                        clicked => {
-                            root.dialog = "create";
-                            root.dialog-title = "创建映射";
-                            root.dialog-hint = "把本机目录授权给已配对设备；对端接受后即可互相拉取。";
-                            root.mapping-root = "";
-                            root.create-peer-index = 0;
-                            root.create-mode-index = 0;
-                            root.dialog-error = "";
-                            root.dialog-busy = false;
-                        }
-                    }
-                }
-
-                if root.connected && !root.outbound : Text {
-                    text: "对端发起会话中：本机正在提供只读服务；映射与同步操作在会话结束后可用。";
-                    font-size: 11px;
-                    color: root.warning-color;
-                    wrap: word-wrap;
-                }
-
-                if root.mappings.length == 0 : Text {
-                    text: "还没有映射。创建映射需要一个已配对设备和一个本机目录。";
-                    color: Palette.foreground;
-                    opacity: 0.6;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-
-                if root.mappings.length > 0 : ListView {
-                    for mapping in root.mappings : VerticalBox {
-                        padding-bottom: 6px;
-                        Rectangle {
-                            min-height: 76px;
-                            background: Palette.alternate-background;
-                            border-width: mapping.selected ? 2px : 1px;
-                            border-color: mapping.selected ? Palette.accent-background : Palette.border;
-                            border-radius: 6px;
-
-                            TouchArea {
-                                width: 100%;
-                                height: 100%;
-                                enabled: !root.previewing && !root.syncing;
-                                clicked => { root.select-mapping(mapping.id); }
-                            }
-
-                            VerticalBox {
-                                padding: 8px;
-                                spacing: 2px;
-
-                                HorizontalBox {
-                                    spacing: 6px;
-                                    Text {
-                                        text: mapping.title;
-                                        font-weight: 600;
-                                        color: Palette.foreground;
-                                        overflow: elide;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Text {
-                                        text: mapping.state;
+                                    if !entry.restorable : Text {
+                                        text: "目标已存在";
                                         font-size: 11px;
-                                        color: mapping.state == "已就绪" ? Palette.accent-background : Palette.foreground;
-                                        opacity: mapping.state == "已就绪" ? 1 : 0.6;
+                                        color: root.warning-color;
                                         vertical-alignment: center;
                                     }
-                                }
-                                Text {
-                                    text: mapping.root;
-                                    font-size: 12px;
-                                    color: Palette.foreground;
-                                    opacity: 0.7;
-                                    overflow: elide;
-                                    Tooltip {
-                                        VerticalBox {
-                                            Text {
-                                                text: mapping.root;
-                                                color: Palette.foreground;
-                                            }
-                                        }
-                                    }
-                                }
-                                Text {
-                                    text: mapping.meta;
-                                    font-size: 11px;
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                    overflow: elide;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                width: 1px;
-                background: Palette.border;
-            }
-
-            // 详情面板内容比窗口高时整体滚动：640×420 下预演统计、差异列表与按钮仍可达。
-            ScrollView {
-                horizontal-stretch: 1;
-                content-width: self.width;
-                VerticalBox {
-                    width: 100%;
-                    spacing: 8px;
-
-                    if root.preview-open : VerticalBox {
-                        spacing: 8px;
-
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text {
-                                text: root.preview-title;
-                                font-size: 18px;
-                                font-weight: 600;
-                                color: Palette.foreground;
-                                overflow: elide;
-                                horizontal-stretch: 1;
-                            }
-                            Text {
-                                text: root.preview-mode;
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                opacity: 0.7;
-                                vertical-alignment: center;
-                            }
-                            Button {
-                                text: "返回";
-                                enabled: !root.syncing;
-                                clicked => { root.leave-preview(); }
-                            }
-                        }
-
-                        if !root.compact : Text {
-                            text: root.preview-counts-line1;
-                            color: Palette.foreground;
-                            wrap: word-wrap;
-                            font-size: 13px;
-                        }
-                        if !root.compact : Text {
-                            text: root.preview-counts-line2;
-                            color: Palette.foreground;
-                            wrap: word-wrap;
-                            font-size: 13px;
-                        }
-                        if root.compact : Text {
-                            text: root.preview-counts-compact;
-                            color: Palette.foreground;
-                            wrap: word-wrap;
-                            font-size: 13px;
-                        }
-                        if root.preview-warning != "" : Text {
-                            text: root.preview-warning;
-                            color: root.warning-color;
-                            wrap: word-wrap;
-                            font-size: 12px;
-                        }
-
-                        if root.syncing : VerticalBox {
-                            spacing: 4px;
-                            ProgressIndicator {
-                                progress: root.progress;
-                            }
-                            Text {
-                                text: root.progress-label;
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                overflow: elide;
-                            }
-                        }
-
-                        if root.summary-open : Text {
-                            text: root.summary-text;
-                            color: Palette.foreground;
-                            wrap: word-wrap;
-                            font-size: 12px;
-                        }
-
-                        // 紧凑（矮窗口）下按钮列排，避免三枚按钮在窄面板里被横向裁掉。
-                        if !root.compact : HorizontalBox {
-                            spacing: 8px;
-                            if root.conflict-total > 0 : Button {
-                                text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
-                                enabled: !root.syncing;
-                                clicked => { root.open-conflicts(); }
-                            }
-                            Button {
-                                text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
-                                primary: true;
-                                enabled: root.can-execute;
-                                clicked => { root.execute-sync(); }
-                            }
-                            Button {
-                                text: "取消预演";
-                                enabled: !root.syncing;
-                                clicked => { root.leave-preview(); }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-                            Text {
-                                text: root.preview-note;
-                                font-size: 11px;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                        if root.compact : VerticalBox {
-                            spacing: 6px;
-                            if root.conflict-total > 0 : Button {
-                                text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
-                                enabled: !root.syncing;
-                                clicked => { root.open-conflicts(); }
-                            }
-                            Button {
-                                text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
-                                primary: true;
-                                enabled: root.can-execute;
-                                clicked => { root.execute-sync(); }
-                            }
-                            Button {
-                                text: "取消预演";
-                                enabled: !root.syncing;
-                                clicked => { root.leave-preview(); }
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1px;
-                            background: Palette.border;
-                        }
-
-                        if !root.compact : Text {
-                            text: "逐项差异（一致项未列出）";
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                        }
-
-                        if root.preview-items.length == 0 : Text {
-                            text: "没有需要处理的差异。";
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            vertical-stretch: 1;
-                        }
-
-                        if root.preview-items.length > 0 : ListView {
-                            for item in root.preview-items : VerticalBox {
-                                padding-bottom: 4px;
-                                Rectangle {
-                                    min-height: 44px;
-                                    background: Palette.alternate-background;
-                                    border-width: 1px;
-                                    border-color: Palette.border;
-                                    border-radius: 4px;
-
-                                    HorizontalBox {
-                                        padding: 6px;
-                                        spacing: 8px;
-                                        VerticalBox {
-                                            horizontal-stretch: 1;
-                                            spacing: 1px;
-                                            Text {
-                                                text: item.path;
-                                                color: Palette.foreground;
-                                                overflow: elide;
-                                                font-size: 13px;
-                                                Tooltip {
-                                                    VerticalBox {
-                                                        Text {
-                                                            text: item.path;
-                                                            color: Palette.foreground;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Text {
-                                                text: item.detail;
-                                                font-size: 11px;
-                                                color: item.warning ? root.warning-color : Palette.foreground;
-                                                opacity: item.warning ? 1 : 0.65;
-                                                overflow: elide;
-                                            }
-                                        }
-                                        Text {
-                                            text: item.size;
-                                            font-size: 11px;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !root.preview-open && root.selected-mapping != "" : VerticalBox {
-                        spacing: 6px;
-
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text {
-                                text: root.selected-title;
-                                font-size: 18px;
-                                font-weight: 600;
-                                color: Palette.foreground;
-                                overflow: elide;
-                                horizontal-stretch: 1;
-                            }
-                            Text {
-                                text: root.selected-state;
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Text {
-                            text: root.selected-root;
-                            color: Palette.foreground;
-                            wrap: word-wrap;
-                        }
-
-                        Text {
-                            text: root.selected-meta;
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            wrap: word-wrap;
-                        }
-
-                        if root.selected-pending : VerticalBox {
-                            spacing: 6px;
-                            Rectangle {
-                                height: 1px;
-                                background: Palette.border;
-                            }
-                            Text {
-                                text: "选择本机目录以接受该映射：";
-                                color: Palette.foreground;
-                            }
-                            LineEdit {
-                                text <=> root.mapping-root;
-                                placeholder-text: "本机目录绝对路径";
-                            }
-                            HorizontalBox {
-                                alignment: end;
-                                Button {
-                                    text: "选择目录并接受";
-                                    primary: true;
-                                    enabled: root.mapping-root != "" && root.mapping-actions-enabled;
-                                    clicked => {
-                                        root.dialog = "accept";
-                                        root.dialog-title = "接受映射：" + root.selected-title;
-                                        root.dialog-hint = "为对端创建的映射选择本机目录；接受后双方都可作为源端被拉取。";
-                                        root.dialog-error = "";
-                                        root.dialog-busy = false;
-                                    }
-                                }
-                            }
-                        }
-
-                        if root.selected-ready : VerticalBox {
-                            spacing: 6px;
-                            Rectangle {
-                                height: 1px;
-                                background: Palette.border;
-                            }
-                            HorizontalBox {
-                                spacing: 8px;
-                                Text {
-                                    text: "本次模式";
-                                    color: Palette.foreground;
-                                    vertical-alignment: center;
-                                }
-                                ComboBox {
-                                    model: ["宽松（只增不删）", "严格（与源端一致）"];
-                                    current-index <=> root.sync-mode-index;
-                                    enabled: !root.syncing && !root.previewing;
-                                    horizontal-stretch: 0;
-                                }
-                                Button {
-                                    text: root.previewing ? "正在预演……" : "预演";
-                                    primary: true;
-                                    enabled: root.selected-can-preview;
-                                    clicked => { root.preview-mapping(); }
-                                }
-                            }
-                            if !root.compact : Text {
-                                text: "预演只读：全扫本机、取对端清单并生成计划，不写入任何用户文件。";
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                                wrap: word-wrap;
-                            }
-                            if !root.selected-can-preview && !root.previewing : Text {
-                                text: "预演与同步需要先在「设备」页连接该映射的对端设备。";
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        if root.selected-revoked : Text {
-                            text: "授权已撤销：该映射不能预演或同步。";
-                            color: Palette.foreground;
-                            opacity: 0.7;
-                            wrap: word-wrap;
-                        }
-
-                        Rectangle {
-                            vertical-stretch: 1;
-                        }
-
-                        HorizontalBox {
-                            spacing: 8px;
-                            Rectangle {
-                                horizontal-stretch: 1;
-                            }
-                            if root.selected-created : Button {
-                                text: "撤销授权";
-                                enabled: root.mapping-actions-enabled;
-                                clicked => {
-                                    root.dialog = "revoke";
-                                    root.dialog-title = "撤销授权：" + root.selected-title;
-                                    root.dialog-hint = "撤销后该映射不可再同步；本机文件不受影响。";
-                                    root.dialog-error = "";
-                                    root.dialog-busy = false;
-                                }
-                            }
-                            if root.selected-created : Button {
-                                text: "删除映射";
-                                enabled: root.mapping-actions-enabled;
-                                clicked => {
-                                    root.dialog = "delete";
-                                    root.dialog-title = "删除映射：" + root.selected-title;
-                                    root.dialog-hint = "删除映射并撤销本端授权；不会删除任何文件。";
-                                    root.dialog-error = "";
-                                    root.dialog-busy = false;
-                                }
-                            }
-                            if !root.selected-created : Text {
-                                text: "镜像映射由创建端删除。";
-                                font-size: 12px;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    if !root.preview-open && root.selected-mapping == "" : VerticalBox {
-                        padding-top: 24px;
-                        Text {
-                            text: "选择左侧映射查看详情；待接受的映射需要先选择本机目录。";
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            wrap: word-wrap;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-            }
-        }
-
-        if root.tab == 2 : VerticalBox {
-            horizontal-stretch: 1;
-            spacing: 6px;
-
-            HorizontalBox {
-                spacing: 8px;
-                Text {
-                    text: "回收站";
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: Palette.foreground;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: "\{root.trash.length} 条";
-                    font-size: 12px;
-                    color: Palette.foreground;
-                    opacity: 0.6;
-                    vertical-alignment: center;
-                }
-                Rectangle {
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    text: "刷新";
-                    enabled: root.mapping-actions-enabled;
-                    clicked => { root.refresh-trash(); }
-                }
-            }
-
-            Text {
-                text: "删除与覆盖前的旧版本保存在这里；恢复会放回原路径，目标已存在时拒绝覆盖。";
-                font-size: 12px;
-                color: Palette.foreground;
-                opacity: 0.6;
-                wrap: word-wrap;
-            }
-
-            if root.trash.length == 0 : Text {
-                text: "回收站为空。";
-                color: Palette.foreground;
-                opacity: 0.6;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                vertical-stretch: 1;
-            }
-
-            if root.trash.length > 0 : ListView {
-                for entry in root.trash : VerticalBox {
-                    padding-bottom: 6px;
-                    Rectangle {
-                        min-height: 64px;
-                        background: Palette.alternate-background;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        border-radius: 6px;
-
-                        HorizontalBox {
-                            padding: 8px;
-                            spacing: 8px;
-
-                            VerticalBox {
-                                horizontal-stretch: 1;
-                                spacing: 2px;
-
-                                Text {
-                                    text: entry.title;
-                                    font-weight: 600;
-                                    color: Palette.foreground;
-                                    overflow: elide;
-                                    Tooltip {
-                                        VerticalBox {
-                                            Text {
-                                                text: entry.title;
-                                                color: Palette.foreground;
-                                            }
-                                        }
-                                    }
-                                }
-                                Text {
-                                    text: entry.detail;
-                                    font-size: 11px;
-                                    color: Palette.foreground;
-                                    opacity: 0.65;
-                                    overflow: elide;
-                                }
-                            }
-
-                            VerticalBox {
-                                alignment: center;
-                                if entry.restorable : Button {
-                                    text: "恢复";
-                                    enabled: root.mapping-actions-enabled;
-                                    clicked => { root.trash-restore(entry.id); }
-                                }
-                                if !entry.restorable : Text {
-                                    text: "目标已存在";
-                                    font-size: 11px;
-                                    color: root.warning-color;
-                                    vertical-alignment: center;
                                 }
                             }
                         }

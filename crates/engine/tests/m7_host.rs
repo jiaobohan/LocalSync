@@ -224,16 +224,24 @@ async fn hosts_pair_and_sync_over_the_channel() {
     assert_eq!(fs::read(b_root.join("remote.txt")).unwrap(), b"from source");
     assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
 
-    // 断开后两端都应收到会话结束。
+    // 断开后两端都应收到会话结束；主动断开方的文案要能区分“本机主动”与“对端结束”。
     b.send(HostCommand::Disconnect);
-    wait_for(&mut b, "B 断开", |event| {
+    let event = wait_for(&mut b, "B 断开", |event| {
         matches!(event, HostEvent::Disconnected { .. })
     })
     .await;
-    wait_for(&mut a, "A 会话结束", |event| {
+    let HostEvent::Disconnected { detail, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(detail, "本机主动断开");
+    let event = wait_for(&mut a, "A 会话结束", |event| {
         matches!(event, HostEvent::Disconnected { .. })
     })
     .await;
+    let HostEvent::Disconnected { detail, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(detail, "对端结束会话");
 
     drop(a);
     drop(b);

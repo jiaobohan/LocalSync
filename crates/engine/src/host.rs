@@ -916,7 +916,8 @@ impl Host {
                     finish_session(&session).await;
                     self.emit(HostEvent::Disconnected {
                         peer: info.peer_device_id,
-                        detail: "已断开".to_owned(),
+                        // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
+                        detail: "本机主动断开".to_owned(),
                     });
                     break;
                 }

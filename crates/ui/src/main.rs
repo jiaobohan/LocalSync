@@ -327,13 +327,10 @@ fn wire_callbacks(
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
         }
-        if index == 2 {
-            if window.get_mapping_actions_enabled() {
-                request_trash(&window, &handle, &mut shared.borrow_mut());
-            } else {
-                window.set_status("对端发起会话中，回收站刷新将在会话结束后可用".into());
-            }
+        if index == 2 && window.get_mapping_actions_enabled() {
+            request_trash(&window, &handle, &mut shared.borrow_mut());
         }
+        refresh_trash_notice(&window);
     });
 
     let weak = window.as_weak();
@@ -441,7 +438,8 @@ fn wire_callbacks(
             return;
         };
         if !window.get_mapping_actions_enabled() {
-            window.set_status("对端发起会话中，回收站刷新将在会话结束后可用".into());
+            // 入站服务期间刷新不可用：提示落在回收站页内，不覆盖全局状态行。
+            refresh_trash_notice(&window);
             return;
         }
         request_trash(&window, &handle, &mut shared.borrow_mut());
@@ -1091,6 +1089,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status("宿主已停止".into());
         }
     }
+
+    // 页内提示随状态事件重算：状态行只由会话事件驱动，页面级提示不得滞留在其他页签。
+    refresh_trash_notice(window);
 }
 
 /// 清空预演视图但不向宿主发取消命令（宿主已结束会话 / 映射已删除）。
@@ -1267,6 +1268,17 @@ fn update_selected(window: &MainWindow, state: &UiState) {
 
 fn refresh_can_execute(window: &MainWindow, state: &UiState) {
     window.set_can_execute(can_execute(state));
+}
+
+/// 回收站页内提示：只在本页且当前会话不允许映射 / 回收站操作时出现。
+/// 全局状态行只由连接 / 同步等会话事件驱动，页面级提示不得覆盖它。
+fn refresh_trash_notice(window: &MainWindow) {
+    let notice = if window.get_tab() == 2 && !window.get_mapping_actions_enabled() {
+        "对端发起会话中，回收站刷新将在会话结束后可用"
+    } else {
+        ""
+    };
+    window.set_trash_notice(notice.into());
 }
 
 /// 预演结果可执行：冲突已全部选择、映射仍有效、会话是本端主动拨号。
@@ -2056,6 +2068,59 @@ mod tests {
         });
         assert!(!harness.window.get_connected());
         assert!(!harness.window.get_connecting());
+    }
+
+    #[test]
+    fn trash_tab_keeps_connection_status_and_uses_page_notice() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        // 入站服务中：本机不参与同步，映射操作禁用。
+        harness.apply(connection_event(0xab, "peer", false));
+        assert_eq!(
+            harness.window.get_status(),
+            "对端已连接：peer（192.168.1.20:47001）"
+        );
+
+        // 打开「回收站」页签：提示落在页内，不抢状态行。
+        harness.window.set_tab(2);
+        harness.apply(HostEvent::Mappings(vec![accepted]));
+        assert_eq!(
+            harness.window.get_status(),
+            "对端已连接：peer（192.168.1.20:47001）"
+        );
+        assert_eq!(
+            harness.window.get_trash_notice(),
+            "对端发起会话中，回收站刷新将在会话结束后可用"
+        );
+
+        // 离开「回收站」页签：页内提示清空，状态行仍然不变。
+        harness.window.set_tab(0);
+        harness.apply(HostEvent::Peers(vec![displayed_peer(
+            0xab,
+            "peer",
+            "192.168.1.20:47001",
+        )]));
+        assert_eq!(harness.window.get_trash_notice(), "");
+        assert_eq!(
+            harness.window.get_status(),
+            "对端已连接：peer（192.168.1.20:47001）"
+        );
+    }
+
+    #[test]
+    fn disconnected_status_names_the_local_initiator() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(connected_event(0xab, "peer"));
+        harness.apply(HostEvent::Disconnected {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            detail: "本机主动断开".to_owned(),
+        });
+        assert_eq!(harness.window.get_status(), "已断开：本机主动断开");
     }
 
     #[test]
