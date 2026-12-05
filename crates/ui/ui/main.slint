@@ -1,0 +1,103 @@
+// M7b 界面骨架：只展示引擎宿主已经提供的真实数据（设备、发现、保护级别），
+// 配对 / 映射 / 差异 / 冲突 / 回收站界面按 M7c–M7e 接入。
+//
+// 线程模型：Slint 在主线程；`HostHandle` 自带宿主线程与 tokio 运行时。
+// UI 用 100ms 定时器非阻塞取事件，不直接接触引擎或会话。
+
+import { VerticalBox, HorizontalBox, Button, ScrollView } from "std-widgets.slint";
+
+export struct PeerRow {
+    title: string,
+    detail: string,
+}
+
+export component MainWindow inherits Window {
+    title: "LocalSync";
+    width: 800px;
+    height: 560px;
+
+    in property <string> device-id: "—";
+    in property <string> listen: "—";
+    in property <string> protection: "—";
+    in property <string> status: "正在启动……";
+    in property <[PeerRow]> peers;
+
+    callback quit();
+
+    VerticalBox {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "LocalSync";
+            font-size: 24px;
+            font-weight: 700;
+        }
+        Text {
+            text: "M7b 界面骨架：设备与发现来自真实宿主；配对、映射与同步界面在后续切片接入。";
+            color: #666;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
+            height: 1px;
+            background: #ddd;
+        }
+
+        HorizontalBox {
+            spacing: 24px;
+            Text { text: "设备 " + root.device-id; }
+            Text { text: "监听 " + root.listen; }
+            Text { text: "私钥保护 " + root.protection; }
+        }
+
+        Text {
+            text: root.status;
+            color: #0a6;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: "发现的设备";
+            font-size: 16px;
+            font-weight: 600;
+        }
+
+        ScrollView {
+            VerticalBox {
+                spacing: 6px;
+                for peer in root.peers : Rectangle {
+                    background: #f5f5f5;
+                    border-radius: 6px;
+                    VerticalBox {
+                        padding: 8px;
+                        spacing: 2px;
+                        Text {
+                            text: peer.title;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: peer.detail;
+                            color: #666;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.peers.length == 0 : Text {
+                    text: "尚未发现设备。让另一台设备在同一 WiFi 下运行 LocalSync 即可。";
+                    color: #999;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        HorizontalBox {
+            alignment: end;
+            Button {
+                text: "退出";
+                clicked => { root.quit(); }
+            }
+        }
+    }
+}

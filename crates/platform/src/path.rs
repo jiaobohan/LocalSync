@@ -114,15 +114,16 @@ pub fn decode_relative_path(path: &PathBytes) -> Result<PathBuf> {
             }
             PathEncoding::Raw => {
                 let bytes = path.as_bytes();
-                if bytes.len() % 2 != 0 {
+                if !bytes.len().is_multiple_of(2) {
                     return Err(PlatformError::InvalidPathEncoding {
                         detail: "Windows 原始路径必须是 UTF-16LE 字节",
                     });
                 }
-                let wide: Vec<u16> = bytes
-                    .chunks_exact(2)
+                let (pairs, _rest) = bytes.as_chunks::<2>();
+                let wide: Vec<u16> = pairs
+                    .iter()
                     .map(|pair| {
-                        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+                        let unit = u16::from_le_bytes(*pair);
                         if unit == u16::from(b'/') { 0x5C } else { unit }
                     })
                     .collect();
@@ -153,15 +154,13 @@ pub fn decode_path(bytes: &[u8]) -> Result<PathBuf> {
         use std::os::windows::ffi::OsStringExt as _;
 
         use crate::PlatformError;
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             return Err(PlatformError::InvalidPathEncoding {
                 detail: "Windows 路径字节数必须为偶数（UTF-16 code unit）",
             });
         }
-        let wide: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, _rest) = bytes.as_chunks::<2>();
+        let wide: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         Ok(PathBuf::from(OsString::from_wide(&wide)))
     }
 

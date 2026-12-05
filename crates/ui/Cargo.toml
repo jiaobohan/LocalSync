@@ -1,0 +1,39 @@
+[package]
+name = "localsync-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalSync 桌面界面（Slint，M7）"
+publish = false
+
+[[bin]]
+name = "localsync-ui"
+path = "src/main.rs"
+
+[dependencies]
+localsync-engine = { path = "../engine" }
+localsync-platform = { path = "../platform" }
+localsync-proto = { path = "../proto" }
+slint = { workspace = true, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "renderer-software",
+] }
+
+[build-dependencies]
+slint-build.workspace = true
+
+# Slint 生成代码带 `#[allow(unsafe_code)]`，不能与 workspace 的 forbid 共存。
+# 与 platform 一样逐条复刻 workspace 规则，只把 unsafe 放宽到 deny。
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "warn"
+dbg_macro = "warn"

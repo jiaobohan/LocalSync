@@ -400,10 +400,10 @@ async fn handle_trusted_session(
 
     tokio::select! {
         result = engine.serve(session) => {
-            if let Err(error) = result {
-                if !is_connection_closed(&error) {
-                    return Err(error.into());
-                }
+            if let Err(error) = result
+                && !is_connection_closed(&error)
+            {
+                return Err(error.into());
             }
         }
         _ = tokio::signal::ctrl_c() => {

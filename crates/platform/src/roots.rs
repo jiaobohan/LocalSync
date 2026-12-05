@@ -171,8 +171,9 @@ fn encode_component(segment: &std::ffi::OsStr) -> Result<Vec<u8>> {
                 break;
             }
         }
-        for pair in bytes.chunks_exact_mut(2) {
-            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        let (pairs, _rest) = bytes.as_chunks_mut::<2>();
+        for pair in pairs {
+            let unit = u16::from_le_bytes(*pair);
             let folded = if unit <= 0x7f {
                 (unit as u8).to_ascii_lowercase() as u16
             } else {

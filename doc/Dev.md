@@ -24,12 +24,13 @@ crates/
 ├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划、
 │                       文件拉取执行器与只读文件源（M3–M5）、
 │                       预演 / 执行拆分与命令 / 事件宿主（M7）
-└── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
+├── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
+└── ui/                 Slint 桌面骨架：设备 / 私钥保护 / 发现列表（M7b）
 
 tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
 ```
 
-尚未开始的 crate（`ui`）**不建空壳**：按路标在对应里程碑新增，避免提前实现。
+`ui` 只通过 `HostHandle` 的命令 / 事件通道与引擎交互；配对、映射、差异、冲突与回收站界面按 M7c–M7e 接入。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -38,8 +39,8 @@ tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不
 | 项 | 现状 |
 | --- | --- |
 | rustc / cargo | 1.99.1 |
-| edition | 2024（`rust-version = 1.85`） |
-| 已装 target | `x86_64-pc-windows-msvc`、`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android` |
+| edition | 2024（`rust-version = 1.92`，Slint 1.18 的 MSRV） |
+| 已装 target | `x86_64-pc-windows-msvc`、`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`、`x86_64-unknown-linux-gnu`（std；无 Linux C 工具链） |
 | Android SDK | `C:\Users\14383\AppData\Local\Android\Sdk`（`ANDROID_HOME`） |
 | Android 包 | `cmdline-tools;19.0`、`platform-tools;37.0.3`（adb）、`platforms;android-35`、`build-tools;35.0.0`、`ndk;27.3.13750724`（r27d） |
 | `ANDROID_NDK_HOME` | `%ANDROID_HOME%\ndk\27.3.13750724` |
@@ -114,6 +115,8 @@ M7 的针对性回归：
 ```bash
 cargo test -p localsync-engine --test m7_preview --offline  # 预演零写盘 / 取消释放方向 / 执行应用选择
 cargo test -p localsync-engine --test m7_host --offline     # 命令 / 事件通道：配对、对账、同步、回收站
+cargo build -p localsync-ui --offline                       # Slint 骨架（Windows）
+cargo test -p localsync-ui --offline                        # 视图 DTO / 标签 / 设备名
 ```
 
 M6 的针对性回归：
@@ -149,6 +152,8 @@ cargo test -p localsync-store --offline trash              # 索引事务 / 待�
 | `windows-sys` | 0.61.2 | `platform`（`cfg(windows)`） | DPAPI；M4 起提供 `ReadDirectoryChangesW` / `CancelIoEx` / `CreateEventW`（overlapped 监听）；M5 起提供 `ReplaceFileW` / `MoveFileExW` / `GetDiskFreeSpaceExW`；全仓库唯一 `unsafe` 边界 |
 | `rustix` | 1.1.6（`fs` + `event`） | `platform`（`cfg(unix)`） | M4 的 inotify 监听；M5 的 `statvfs` 剩余空间探测；安全封装、无 `unsafe`，Linux / Android 同一实现 |
 | `secret-service` | 5.1.0（zbus 5.13） | `platform`（Linux 桌面） | Secret Service 私钥存储；`crypto-rust` + `rt-async-io`，使用阻塞 API，不引入 tokio 运行时；Android / Windows 不编译 |
+| `slint` | 1.18.1（精确版本） | `ui` | GPLv3 桌面 UI；`default-features = false` + `backend-winit` + `renderer-software`；MSRV 1.92，Android 后端在 M8 单独启用 |
+| `slint-build` | 1.18.1（精确版本） | `ui`（build-dependencies） | 编译 `ui/main.slint` |
 
 尚未引入：`slint`（M7b，`ui`；许可已定 GPLv3）。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
 
@@ -337,7 +342,7 @@ git clone /tmp/localsync.bundle localsync && cd localsync
 sudo apt update && sudo apt install -y build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
 source "$HOME/.cargo/env"
-rustc --version          # 必须 >= 1.85（edition 2024）；Debian apt 自带的多半过旧
+rustc --version          # 必须 >= 1.92（edition 2024 + Slint 1.18）；Debian apt 自带的多半过旧
 cargo build --release -p localsync-cli
 ```
 
@@ -905,3 +910,28 @@ cargo test -p localsync-platform --offline    通过（25 passed；含 7 个钥�
 - D-Bus 适配层只做了编译验证（独立临时 crate，secret-service 5.1.0），未在真实 gnome-keyring / KWallet 上运行；
 - 本机无 Linux C 工具链，`cargo check --target x86_64-unknown-linux-gnu` 被 `ring` 的构建脚本挡住，不能作为 Debian 构建证据；
 - 必须在 Debian 桌面（有钥匙环）、SSH / 无 D-Bus、钥匙环锁定取消三条路径上手工验证后，才能把第七节风险项标为关闭。
+
+## 十七、M7b 门禁记录（2026-12-04）
+
+**范围**：`crates/ui` Slint 骨架。只展示宿主真实提供的设备、监听地址、私钥保护与发现列表；配对、映射、差异、冲突、回收站界面留到 M7c–M7e。Slint 1.18.1（精确版本），`backend-winit` + `renderer-software`，与 T1 真机验证的版本一致。
+
+```bash
+cargo fmt --all -- --check                                    通过
+cargo clippy --workspace --all-targets --offline -D warnings   通过
+cargo test --workspace --offline                               通过（286 passed / 0 failed / 1 ignored）
+cargo build --workspace --all-targets --offline                通过
+cargo build -p localsync-ui --offline                          通过（target/debug/localsync-ui.exe）
+cargo test -p localsync-ui --offline                           通过（3 个用例）
+```
+
+M7b 证据：
+
+- `crates/ui`：`HostHandle` 启动、100ms 定时器非阻塞取事件、设备 / 保护级别 / 发现列表展示、退出时停止宿主；
+- 单元测试：`peer_rows` 名称与地址映射、`protection_label` / `terminal_label` 全分支、默认设备名非空且 ≤64 字节；
+- 启动冒烟：`LOCALSYNC_DATA_DIR=<临时目录> localsync-ui.exe` 运行 6 秒未 panic（超时终止），数据目录生成 `identity.key`（Windows DPAPI）与 `localsync.db`。
+
+**证据边界**：
+
+- 未做人工视觉验收（窗口渲染 / 中文显示 / 缩放）——留给 M7b 的桌面验收；
+- Debian 构建未完成：本机缺少 Linux C 工具链，且 Slint 的 winit 后端需要目标系统的图形开发库；必须在 Debian 原生环境 `cargo build -p localsync-ui` 后再标记 M7b 完成；
+- 同一提交顺带修掉了新版 clippy 在 `platform` / `discovery` / `engine` / `cli` 报出的等价写法（`as_chunks`、`is_multiple_of`、合并 `if let`），不改变行为。

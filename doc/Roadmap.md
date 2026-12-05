@@ -263,7 +263,7 @@
 | 切片 | 内容 | 前置 | 状态 |
 |---|---|---|---|
 | M7a | 引擎用户面：预演 / 执行拆分、命令 / 事件通道、会话宿主 | — | 已完成（2026-12-04） |
-| M7b | `crates/ui` Slint 骨架，Windows + Debian 构建跑通 | M7a | 未开始 |
+| M7b | `crates/ui` Slint 骨架，Windows + Debian 构建跑通 | M7a | 进行中（Windows 构建通过，Debian 待验） |
 | M7c | 设备列表、发现、配对与信任展示 | M7b | 未开始 |
 | M7d | 映射管理 / 授权、差异预演视图、同步进度 | M7c | 未开始 |
 | M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 未开始 |
@@ -287,6 +287,13 @@
 - Slint 许可：**GPLv3**。仓库添加 `LICENSE`（GNU GPL v3）与 `license = "GPL-3.0-only"`；`slint` 依赖在 M7b 按 GPLv3 引入。
 - Debian 私钥保护：**Secret Service**。Linux 桌面走登录钥匙环（静态加密）；没有可用钥匙环时回退 `0700` + `0600` 并由调用方告警，保护级别通过 `IdentityStore::protection()` / `HostEvent::Ready.key_protection` 暴露。
 - 实现与证据见 `doc/Dev.md` 第十六节。
+
+**进度（2026-12-04，M7b 进行中）**：
+
+- `crates/ui`：Slint 骨架，显示设备 ID、监听地址、私钥保护级别、发现列表与状态行；通过 `HostHandle` 命令 / 事件通道启动宿主，100ms 定时器非阻塞取事件，退出时停止 mDNS / 端点并等待宿主线程收尾。
+- 依赖：`slint = "=1.18.1"`（`backend-winit` + `renderer-software`，与 T1 真机验证版本一致），workspace MSRV 由 1.85 上调到 1.92。
+- 证据：`cargo build -p localsync-ui` / `cargo test -p localsync-ui`（3 个用例）通过；`LOCALSYNC_DATA_DIR=<临时目录> localsync-ui.exe` 运行 6 秒无 panic；全量门禁 286 passed / 0 failed / 1 ignored，见 `doc/Dev.md` 第十七节。
+- 待完成：Debian 原生环境构建（本机缺 Linux C 工具链）与 Windows / Debian 人工视觉验收（中文、缩放、窗口生命周期）。
 
 ### M8 Android（L）
 

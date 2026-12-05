@@ -478,11 +478,11 @@ impl Engine {
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
         let prepared = self.prepare_sync(session, mapping_id, mode).await?;
-        if let Some(preview) = prepared.delete_preview() {
-            if !confirm(&preview) {
-                self.cancel_sync(&prepared);
-                return Err(EngineError::SyncCancelled);
-            }
+        if let Some(preview) = prepared.delete_preview()
+            && !confirm(&preview)
+        {
+            self.cancel_sync(&prepared);
+            return Err(EngineError::SyncCancelled);
         }
         self.execute_sync(session, prepared, choices, default_choice, log_id, progress)
             .await
@@ -997,15 +997,15 @@ impl Engine {
                 .await;
             }
         };
-        if self.local_snapshot(mapping_id).is_none() {
-            if let Err(error) = self.refresh_local(mapping_id) {
-                return send_file_abort(
-                    session,
-                    FaultCode::Internal,
-                    &format!("源端扫描失败：{error}"),
-                )
-                .await;
-            }
+        if self.local_snapshot(mapping_id).is_none()
+            && let Err(error) = self.refresh_local(mapping_id)
+        {
+            return send_file_abort(
+                session,
+                FaultCode::Internal,
+                &format!("源端扫描失败：{error}"),
+            )
+            .await;
         }
         let Some(snapshot) = self.local_snapshot(mapping_id) else {
             return send_file_abort(session, FaultCode::Internal, "源端清单尚未就绪").await;

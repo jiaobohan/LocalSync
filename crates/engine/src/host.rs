@@ -70,7 +70,8 @@ fn hex_prefix(text: &str) -> Option<[u8; 8]> {
         return None;
     }
     let mut bytes = [0_u8; 8];
-    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+    let (pairs, _rest) = text.as_bytes().as_chunks::<2>();
+    for (index, chunk) in pairs.iter().enumerate() {
         let high = (chunk[0] as char).to_digit(16)?;
         let low = (chunk[1] as char).to_digit(16)?;
         bytes[index] = u8::try_from(high * 16 + low).ok()?;

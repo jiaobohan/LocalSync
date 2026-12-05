@@ -176,7 +176,8 @@ pub fn parse_device_id_prefix(text: &str) -> Option<[u8; DEVICE_ID_PREFIX_BYTES]
         return None;
     }
     let mut out = [0_u8; DEVICE_ID_PREFIX_BYTES];
-    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+    let (pairs, _rest) = text.as_bytes().as_chunks::<2>();
+    for (index, chunk) in pairs.iter().enumerate() {
         let high = hex_digit(chunk[0])?;
         let low = hex_digit(chunk[1])?;
         out[index] = (high << 4) | low;
