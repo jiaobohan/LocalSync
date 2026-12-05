@@ -34,6 +34,7 @@ pub use host::{
     ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
     KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewCounts,
     PreviewItemView, ProgressView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView,
+    TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use manifest::{

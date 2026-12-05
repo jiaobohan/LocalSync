@@ -2562,6 +2562,8 @@ dependencies = [
 name = "localsync-ui"
 version = "0.1.0"
 dependencies = [
+ "i-slint-backend-testing",
+ "image",
  "localsync-engine",
  "localsync-platform",
  "localsync-proto",

@@ -393,3 +393,71 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     let _ = fs::remove_dir_all(&a_root);
     let _ = fs::remove_dir_all(&b_root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn trusted_devices_are_reported_at_startup_and_after_pairing() {
+    let a_data = temp_dir("trust-a");
+    let b_data = temp_dir("trust-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+
+    // 启动时信任列表为空，且不阻塞其他事件。
+    let event = wait_for(&mut a, "A 的初始信任列表", |event| {
+        matches!(event, HostEvent::Trusted(_))
+    })
+    .await;
+    assert!(matches!(&event, HostEvent::Trusted(list) if list.is_empty()));
+    let event = wait_for(&mut b, "B 的初始信任列表", |event| {
+        matches!(event, HostEvent::Trusted(_))
+    })
+    .await;
+    assert!(matches!(&event, HostEvent::Trusted(list) if list.is_empty()));
+
+    pair(&mut a, &mut b).await;
+
+    // 配对成功后双方都应收到含对端完整 ID 与展示名的信任列表（Paired 之后）。
+    let event = wait_for(
+        &mut a,
+        "A 配对后的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+    let HostEvent::Trusted(list) = event else {
+        unreachable!();
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].device_id, b.device_id());
+    assert_eq!(list[0].name, "b");
+    assert!(list[0].paired_at.is_some(), "配对时间必须入库");
+
+    let event = wait_for(
+        &mut b,
+        "B 配对后的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+    let HostEvent::Trusted(list) = event else {
+        unreachable!();
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].device_id, a.device_id());
+    assert_eq!(list[0].name, "a");
+    assert!(list[0].paired_at.is_some());
+
+    // 建立一次会话后，信任列表应刷新最近连接时间与地址。
+    connect(&mut b, a.listen_addr()).await;
+    let event = wait_for(&mut b, "B 连接后的信任列表", |event| {
+        matches!(event, HostEvent::Trusted(list) if list.iter().any(|device| device.last_seen_at.is_some()))
+    })
+    .await;
+    let HostEvent::Trusted(list) = event else {
+        unreachable!();
+    };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].last_addr.is_some());
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}

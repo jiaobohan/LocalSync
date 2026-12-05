@@ -1003,6 +1003,8 @@ M7b 证据：
 - 原生 Wayland 截图包含系统标题栏与默认 winit 图标；应用图标与品牌化留到 M7f / M9；
 - 同一提交顺带修掉了新版 clippy 在 `platform` / `discovery` / `engine` / `cli` 报出的等价写法（`as_chunks`、`is_multiple_of`、合并 `if let`），不改变行为。
 
+**M7b 收尾（2026-12-05）**：其余骨架项经用户复核通过，M7b 标为完成；Windows 真实系统 150% DPI 与深色原生标题栏转入 M7f 统一验收（第十八节清单保持未勾选）。
+
 ## 十八、M7f 视觉验收清单（未开始）
 
 目标：M7e 功能验收完成后，在 Windows 11 + Debian 各跑一轮，每项留截图，不改变同步语义。
@@ -1034,3 +1036,61 @@ M7b 证据：
 - [ ] Tab 焦点顺序合理，Enter / Esc 行为一致；
 - [ ] 危险操作（严格删除 / 覆盖）有明确视觉区分与二次确认；
 - [ ] 界面中不出现占位控件、假数据或未接线的按钮。
+
+## 十九、M7c 门禁记录（2026-12-05）
+
+**范围**：设备发现、配对短码与信任展示。只扩展引擎用户面事件与 `crates/ui`，不新增协议消息、不改同步语义；映射、差异、冲突与回收站界面仍属 M7d–M7e。
+
+**契约变更**：
+
+- `HostEvent::Trusted(Vec<TrustedDeviceView>)`，`TrustedDeviceView` 带完整 `DeviceId`、展示名、`paired_at`、`last_seen_at`、`last_addr`；
+- 宿主启动时（`Ready` / `Mappings` 之后）、每次配对成功后、以及建立会话后（刷新最近连接时间 / 地址）下发；未配对 / 已撤销设备不进入列表；
+- 发现列表 `PeerView` 仍只携带 8 字节前缀，UI 用前缀与信任列表匹配后显示「已配对」；前缀不作身份使用。说明见 `doc/Design.md` 第五节。
+
+**UI**：
+
+- 发现卡片：信任徽标、「配对 / 连接」按钮（按信任状态二选一），连接 / 配对进行中禁用；
+- 「等待对端配对…」入口：让对端发起配对，沿用 M7a 的宿主语义；
+- 配对浮层：短码按 3 + 3 分组，确认 / 取消后进入「等待对端确认 / 正在取消」状态；确认前不可关闭；配对期间发现事件不覆盖短码状态行；等待模式下一次配对失败后浮层保留并允许继续等待（与 CLI 语义一致），取消后关闭；主动拨号失败则关闭浮层；
+- 已配对设备列表：短 ID + tooltip 完整 ID、配对时间、最近连接时间与地址（相对时间）；
+- 会话条：已连接时显示对端名与「断开」。
+
+**测试与门禁**：
+
+```bash
+cargo fmt --all -- --check                                    通过
+cargo clippy --workspace --all-targets --offline -- -D warnings 通过
+cargo test --workspace --offline                               通过（296 passed / 0 failed / 2 ignored；ignored = M5 1 GiB 手动用例 + M7c 截图生成器）
+cargo build --workspace --all-targets --offline                通过
+```
+
+- 引擎：`crates/engine/tests/m7_host.rs` 新增 `trusted_devices_are_reported_at_startup_and_after_pairing`（启动空列表；配对后双端各一条，完整 ID / 名称 / 配对时间；建立会话后刷新最近连接时间与地址）；
+- UI：`crates/ui` 11 个用例，其中 `pairing_and_trust_events_drive_the_window_state` 用无头 Slint 后端真实创建组件，驱动 `Ready → Peers → PairCode → Paired → Trusted → Connected → Disconnected` 并断言浮层、状态行、信任徽标与连接条；`wait_mode_keeps_overlay_after_failure_until_cancel` 覆盖等待模式失败 / 通用错误保留浮层、取消后关闭；其余覆盖前缀匹配、相对时间边界、短码分组、标签全分支；
+- 启动冒烟：两个实例（不同数据目录）同时运行 8 秒，窗口无 panic、stderr 为空。
+
+**测试依赖**：`crates/ui` 增加 dev-dependency `i-slint-backend-testing = "=1.18.1"`（`renderer-software`）与 `image = "0.25"`（仅 png），用于无头创建 Slint 组件、渲染布局截图与断言事件结果；版本必须与 `slint` 精确一致（crate 自身要求 `=x.y.z`），不进入发布产物。
+
+**无头布局截图**（软件渲染，非系统窗口；用于布局回归，不代表 Windows / Debian 原生外观）：
+
+- [空态 900×600](visual/m7c/empty-900x600.png)
+- [发现态 900×600](visual/m7c/discovered-900x600.png)
+- [发现态 640×420 最小窗口](visual/m7c/discovered-min-640x420.png)
+- [配对浮层 900×600](visual/m7c/pairing-900x600.png)
+- [配对浮层 640×420 最小窗口](visual/m7c/pairing-min-640x420.png)
+
+重新生成：
+
+```bash
+cargo test -p localsync-ui --offline render_m7c_screenshots -- --ignored
+# 输出到 target/m7c-screenshots/，再按需拷入 doc/visual/m7c/
+```
+
+截图检查发现并修复：最小窗口下发现卡片高度 88px 超过列表可用高度，卡片与按钮被裁切；改为 `root.height < 480px` 时卡片 64px、隐藏主机 / 地址两行（tooltip 仍可看），侧栏卡片 56px、隐藏短 ID 行；同时收紧外层 padding / spacing。
+
+**已知边界**：
+
+- 信任列表只读：宿主尚无解除配对 / 撤销信任命令；
+- 配对需要一端先进入等待模式，双机真实 GUI 配对与端到端操作并入 M7e 真机验收；
+- 配对后未再建立会话时「最近连接」显示「从未连接」（`paired_at` 与 `last_seen_at` 是两条独立记录）；
+- 相对时间为固定中文文案，未做本地化；未改动 M7f 的视觉检查项；
+- 配对浮层与信任列表只做了 900×600 / 640×420 的无头软件渲染截图，尚未在 Windows / Debian 系统内做人工视觉验收（100% / 150% / 深色），M7c 仍为进行中。

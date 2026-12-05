@@ -25,6 +25,14 @@ slint = { workspace = true, features = [
 [build-dependencies]
 slint-build.workspace = true
 
+# 无头测试后端：在单测里真实创建 Slint 组件并断言配对 / 信任事件的应用结果，
+# 不打开窗口；`renderer-software` 让 `take_snapshot` 可用于布局截图。
+# 版本必须与 slint 精确一致（crate 自身要求 `=x.y.z`）。
+[dev-dependencies]
+i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-software"] }
+# 仅用于把无头渲染结果写成 PNG 截图。
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
 # Slint 生成代码带 `#[allow(unsafe_code)]`，不能与 workspace 的 forbid 共存。
 # 与 platform 一样逐条复刻 workspace 规则，只把 unsafe 放宽到 deny。
 [lints.rust]

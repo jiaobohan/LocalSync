@@ -1,5 +1,5 @@
-// M7b 界面骨架：只展示引擎宿主已经提供的真实数据（设备、发现、保护级别），
-// 配对 / 映射 / 差异 / 冲突 / 回收站界面按 M7c–M7e 接入。
+// M7c 界面：设备发现、配对短码与已配对设备展示。
+// 映射 / 差异 / 冲突 / 回收站界面按 M7d–M7e 接入。
 //
 // 线程模型：Slint 在主线程；`HostHandle` 自带宿主线程与 tokio 运行时。
 // UI 用 100ms 定时器非阻塞取事件，不直接接触引擎或会话。
@@ -11,15 +11,27 @@
 import { VerticalBox, HorizontalBox, Button, ListView, Palette } from "std-widgets.slint";
 
 export struct PeerRow {
+    // 16 位十六进制设备 ID 前缀，用于 `HostTarget::parse`。
+    prefix: string,
     title: string,
     host: string,
     addresses: string,
+    trusted: bool,
+}
+
+export struct TrustedRow {
+    title: string,
+    id: string,
+    id-full: string,
+    paired: string,
+    seen: string,
+    addr: string,
 }
 
 export component MainWindow inherits Window {
     title: "LocalSync";
-    preferred-width: 800px;
-    preferred-height: 560px;
+    preferred-width: 900px;
+    preferred-height: 600px;
     min-width: 640px;
     min-height: 420px;
     background: Palette.background;
@@ -31,17 +43,38 @@ export component MainWindow inherits Window {
     in property <int> mapping-count: 0;
     in property <string> status: "正在启动……";
     in property <bool> status-error: false;
+    in property <bool> connected: false;
+    in property <string> connected-name: "";
+    in property <bool> connecting: false;
     in property <[PeerRow]> peers;
+    in property <[TrustedRow]> trusted;
+
+    // 配对浮层：`pair-code` 为空时表示还在等对端派生短码。
+    in property <bool> pairing: false;
+    in property <string> pair-title: "配对新设备";
+    in property <string> pair-code: "";
+    in property <string> pair-hint: "";
+    in property <bool> pair-busy: false;
+    // 等待对端模式下失败时保持浮层，可继续等待或取消；主动拨号失败则关闭。
+    in property <bool> pair-wait-mode: false;
+    in property <bool> pair-cancelling: false;
 
     callback quit();
+    callback connect-peer(prefix: string, title: string);
+    callback pair-peer(prefix: string, title: string);
+    callback wait-pair();
+    callback pair-respond(accept: bool);
+    callback pair-cancel();
+    callback disconnect();
 
+    property <bool> actions-enabled: !root.pairing && !root.connected && !root.connecting;
     property <brush> status-color: root.status-error
         ? (Palette.color-scheme == ColorScheme.dark ? #ff8a80 : #b3261e)
         : Palette.accent-background;
 
     VerticalBox {
-        padding: 16px;
-        spacing: 10px;
+        padding: 12px;
+        spacing: 8px;
 
         VerticalBox {
             spacing: 4px;
@@ -68,6 +101,7 @@ export component MainWindow inherits Window {
             spacing: 16px;
             VerticalBox {
                 spacing: 2px;
+                horizontal-stretch: 2;
                 Text {
                     text: "设备";
                     font-size: 12px;
@@ -137,76 +171,274 @@ export component MainWindow inherits Window {
             wrap: word-wrap;
         }
 
-        Text {
-            text: "发现的设备";
-            font-size: 16px;
-            font-weight: 600;
-            color: Palette.foreground;
-        }
-
-        if root.peers.length == 0 : Text {
-            text: "尚未发现设备。让另一台设备在同一 WiFi 下运行 LocalSync 即可。";
-            color: Palette.foreground;
-            opacity: 0.6;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            vertical-stretch: 1;
-        }
-
-        if root.peers.length > 0 : ListView {
-            for peer in root.peers : VerticalBox {
-                padding-bottom: 8px;
+        if root.connected : Rectangle {
+            height: 34px;
+            background: Palette.alternate-background;
+            border-radius: 4px;
+            HorizontalBox {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                Text {
+                    text: "已连接：" + root.connected-name;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
                 Rectangle {
-                    height: 76px;
-                    background: Palette.alternate-background;
-                    border-width: 1px;
-                    border-color: Palette.border;
-                    border-radius: 6px;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "断开";
+                    clicked => { root.disconnect(); }
+                }
+            }
+        }
 
-                    VerticalBox {
-                        padding: 8px;
-                        spacing: 2px;
+        HorizontalBox {
+            horizontal-stretch: 1;
+            spacing: 12px;
 
-                        Text {
-                            text: peer.title;
-                            font-weight: 600;
-                            color: Palette.foreground;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: peer.host;
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.7;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: peer.addresses;
-                            font-size: 12px;
-                            color: Palette.foreground;
-                            opacity: 0.7;
-                            overflow: elide;
+            VerticalBox {
+                horizontal-stretch: 1;
+                spacing: 6px;
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text {
+                        text: "发现的设备";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "等待对端配对…";
+                        enabled: root.actions-enabled;
+                        clicked => { root.wait-pair(); }
+                    }
+                }
+
+                if root.peers.length == 0 : Text {
+                    text: "尚未发现设备。让另一台设备在同一 WiFi 下运行 LocalSync，或直接让对端发起配对。";
+                    color: Palette.foreground;
+                    opacity: 0.6;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    vertical-stretch: 1;
+                }
+
+                if root.peers.length > 0 : ListView {
+                    for peer in root.peers : VerticalBox {
+                        padding-bottom: 8px;
+                        Rectangle {
+                            // 最小窗口下收紧卡片，保证至少一张设备卡完整可见。
+                            height: root.height >= 480px ? 88px : 64px;
+                            background: Palette.alternate-background;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            border-radius: 6px;
+
+                            HorizontalBox {
+                                padding: 10px;
+                                spacing: 10px;
+
+                                VerticalBox {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text {
+                                            text: peer.title;
+                                            font-weight: 600;
+                                            color: Palette.foreground;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Rectangle {
+                                            height: 18px;
+                                            width: 56px;
+                                            border-radius: 9px;
+                                            background: peer.trusted ? Palette.accent-background : transparent;
+                                            border-width: peer.trusted ? 0px : 1px;
+                                            border-color: Palette.border;
+                                            Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: peer.trusted ? "已配对" : "未配对";
+                                                font-size: 11px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                color: peer.trusted ? Palette.accent-foreground : Palette.foreground;
+                                            }
+                                        }
+                                    }
+                                    if root.height >= 480px : Text {
+                                        text: peer.host;
+                                        font-size: 12px;
+                                        color: Palette.foreground;
+                                        opacity: 0.7;
+                                        overflow: elide;
+                                    }
+                                    if root.height >= 480px : Text {
+                                        text: peer.addresses;
+                                        font-size: 12px;
+                                        color: Palette.foreground;
+                                        opacity: 0.7;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalBox {
+                                    alignment: center;
+                                    Button {
+                                        text: peer.trusted ? "连接" : "配对";
+                                        primary: true;
+                                        enabled: root.actions-enabled;
+                                        clicked => {
+                                            if (peer.trusted) {
+                                                root.connect-peer(peer.prefix, peer.title);
+                                            } else {
+                                                root.pair-peer(peer.prefix, peer.title);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Tooltip {
+                                VerticalBox {
+                                    spacing: 2px;
+                                    Text {
+                                        text: peer.title;
+                                        color: Palette.foreground;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: peer.host;
+                                        color: Palette.foreground;
+                                        font-size: 12px;
+                                    }
+                                    Text {
+                                        text: peer.addresses;
+                                        color: Palette.foreground;
+                                        font-size: 12px;
+                                    }
+                                    Text {
+                                        text: peer.trusted ? "已配对，可直接连接。" : "尚未配对：先核对短码完成配对。";
+                                        color: Palette.foreground;
+                                        font-size: 12px;
+                                    }
+                                }
+                            }
                         }
                     }
+                }
+            }
 
-                    Tooltip {
-                        VerticalBox {
-                            spacing: 2px;
-                            Text {
-                                text: peer.title;
-                                color: Palette.foreground;
-                                font-weight: 600;
+            Rectangle {
+                width: 1px;
+                background: Palette.border;
+            }
+
+            VerticalBox {
+                width: 236px;
+                spacing: 6px;
+
+                HorizontalBox {
+                    spacing: 6px;
+                    Text {
+                        text: "已配对设备";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: "\{root.trusted.length}";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                        opacity: 0.6;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.trusted.length == 0 : Text {
+                    text: "还没有已配对设备。配对成功后，设备会出现在这里，之后可直接连接。";
+                    color: Palette.foreground;
+                    opacity: 0.6;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+
+                if root.trusted.length > 0 : ListView {
+                    for device in root.trusted : VerticalBox {
+                        padding-bottom: 6px;
+                        Rectangle {
+                            height: root.height >= 480px ? 68px : 56px;
+                            background: Palette.alternate-background;
+                            border-width: 1px;
+                            border-color: Palette.border;
+                            border-radius: 6px;
+
+                            VerticalBox {
+                                padding: 8px;
+                                spacing: 2px;
+
+                                Text {
+                                    text: device.title;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                }
+                                if root.height >= 480px : Text {
+                                    text: device.id;
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: device.seen;
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.6;
+                                    overflow: elide;
+                                }
                             }
-                            Text {
-                                text: peer.host;
-                                color: Palette.foreground;
-                                font-size: 12px;
-                            }
-                            Text {
-                                text: peer.addresses;
-                                color: Palette.foreground;
-                                font-size: 12px;
+
+                            Tooltip {
+                                VerticalBox {
+                                    spacing: 2px;
+                                    Text {
+                                        text: device.title;
+                                        color: Palette.foreground;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "设备 ID：" + device.id-full;
+                                        color: Palette.foreground;
+                                        font-size: 12px;
+                                    }
+                                    Text {
+                                        text: device.paired;
+                                        color: Palette.foreground;
+                                        font-size: 12px;
+                                    }
+                                    if device.addr != "" : Text {
+                                        text: "最近地址：" + device.addr;
+                                        color: Palette.foreground;
+                                        font-size: 12px;
+                                    }
+                                }
                             }
                         }
                     }
@@ -214,11 +446,103 @@ export component MainWindow inherits Window {
             }
         }
 
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+        }
+
         HorizontalBox {
             alignment: end;
             Button {
                 text: "退出";
                 clicked => { root.quit(); }
+            }
+        }
+    }
+
+    // 配对浮层：遮住主界面，避免配对期间触发其他会话命令。
+    if root.pairing : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000066;
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 48px, 440px);
+            height: 300px;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 8px;
+
+            VerticalBox {
+                padding: 20px;
+                spacing: 10px;
+
+                Text {
+                    text: root.pair-title;
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+                Text {
+                    text: "请确认两台设备显示相同的 6 位短码。不一致时务必取消。";
+                    color: Palette.foreground;
+                    opacity: 0.75;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if root.pair-code == "" : Text {
+                    text: "等待短码……";
+                    font-size: 24px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    opacity: 0.6;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    vertical-stretch: 1;
+                }
+
+                if root.pair-code != "" : Text {
+                    text: root.pair-code;
+                    font-size: 44px;
+                    font-weight: 700;
+                    letter-spacing: 6px;
+                    color: Palette.foreground;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    vertical-stretch: 1;
+                }
+
+                Text {
+                    text: root.pair-hint;
+                    color: Palette.foreground;
+                    opacity: 0.7;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalBox {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: "取消";
+                        enabled: !root.pair-busy;
+                        clicked => { root.pair-cancel(); }
+                    }
+                    Button {
+                        text: "短码一致，确认";
+                        primary: true;
+                        enabled: root.pair-code != "" && !root.pair-busy;
+                        clicked => { root.pair-respond(true); }
+                    }
+                }
             }
         }
     }

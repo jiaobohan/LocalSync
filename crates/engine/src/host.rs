@@ -406,6 +406,21 @@ pub struct TrashView {
     pub restorable: bool,
 }
 
+/// 已配对设备视图（信任库中 `Trusted` 的记录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedDeviceView {
+    /// 设备 ID。
+    pub device_id: DeviceId,
+    /// 展示名。
+    pub name: String,
+    /// 配对完成时间（Unix 毫秒；旧记录可能为空）。
+    pub paired_at: Option<i64>,
+    /// 最近成功连接时间（Unix 毫秒）。
+    pub last_seen_at: Option<i64>,
+    /// 最近成功连接地址。
+    pub last_addr: Option<String>,
+}
+
 /// 连接建立视图。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionView {
@@ -446,6 +461,8 @@ pub enum HostEvent {
     },
     /// 发现列表变化。
     Peers(Vec<PeerView>),
+    /// 已配对设备列表（启动、配对成功后与会话建立后下发）。
+    Trusted(Vec<TrustedDeviceView>),
     /// 建立会话。
     Connected(ConnectionView),
     /// 会话结束。
@@ -725,6 +742,7 @@ impl Host {
             key_protection,
         });
         host.emit_mappings();
+        host.emit_trusted();
         Ok(host)
     }
 
@@ -867,6 +885,8 @@ impl Host {
             return;
         }
         self.emit(HostEvent::Connected(connection_view(&session, &info, true)));
+        // `note_connection` 已刷新最近连接时间 / 地址，同步给信任列表。
+        self.emit_trusted();
         if let Err(error) = self.engine.reconcile(&session).await {
             self.error(&error);
             session.close();
@@ -1040,6 +1060,7 @@ impl Host {
             return;
         }
         self.emit(HostEvent::Connected(connection_view(&session, &info, true)));
+        self.emit_trusted();
         if let Err(error) = self.engine.reconcile(&session).await {
             self.error(&error);
             session.close();
@@ -1247,6 +1268,7 @@ impl Host {
                 }
                 self.gate.record_success(peer);
                 self.emit(HostEvent::Paired { peer, name });
+                self.emit_trusted();
                 finish_session(session).await;
                 self.emit_mappings();
                 true
@@ -1369,6 +1391,28 @@ impl Host {
 
     fn emit_mappings(&self) {
         self.emit(HostEvent::Mappings(mapping_views(&self.engine)));
+    }
+
+    fn emit_trusted(&self) {
+        let records = match self.engine.store().devices() {
+            Ok(records) => records,
+            Err(error) => {
+                self.error(&error);
+                return;
+            }
+        };
+        let views = records
+            .into_iter()
+            .filter(|record| record.trust_state == TrustState::Trusted)
+            .map(|record| TrustedDeviceView {
+                device_id: record.device_id,
+                name: record.display_name,
+                paired_at: record.paired_at,
+                last_seen_at: record.last_seen_at,
+                last_addr: record.last_addr,
+            })
+            .collect();
+        self.emit(HostEvent::Trusted(views));
     }
 
     fn emit_trash(&self, mapping_id: Option<MappingId>) {
