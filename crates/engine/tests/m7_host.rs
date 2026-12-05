@@ -119,7 +119,10 @@ async fn connect(handle: &mut HostHandle, addr: std::net::SocketAddr) {
         |event| matches!(event, HostEvent::Connected(connection) if connection.trusted),
     )
     .await;
-    assert!(matches!(event, HostEvent::Connected(_)));
+    let HostEvent::Connected(connection) = event else {
+        unreachable!();
+    };
+    assert!(connection.outbound, "主动拨号端必须标记为出站会话");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -446,6 +449,13 @@ async fn trusted_devices_are_reported_at_startup_and_after_pairing() {
 
     // 建立一次会话后，信任列表应刷新最近连接时间与地址。
     connect(&mut b, a.listen_addr()).await;
+    // 服务端收到的是入站会话，本地命令在会话期间不会被处理。
+    wait_for(
+        &mut a,
+        "A 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
     let event = wait_for(&mut b, "B 连接后的信任列表", |event| {
         matches!(event, HostEvent::Trusted(list) if list.iter().any(|device| device.last_seen_at.is_some()))
     })

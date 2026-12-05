@@ -1081,8 +1081,9 @@ cargo build --workspace --all-targets --offline                通过
 重新生成：
 
 ```bash
-cargo test -p localsync-ui --offline render_m7c_screenshots -- --ignored
-# 输出到 target/m7c-screenshots/，再按需拷入 doc/visual/m7c/
+cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
+# 输出到 target/m7-screenshots/，再按需拷入 doc/visual/m7c/
+# 注意：M7d 起布局有变化（退出移入标题栏、紧凑模式），重新生成的 M7c 截图与本节存档的 M7c 提交时截图略有差异
 ```
 
 截图检查发现并修复：最小窗口下发现卡片高度 88px 超过列表可用高度，卡片与按钮被裁切；改为 `root.height < 480px` 时卡片 64px、隐藏主机 / 地址两行（tooltip 仍可看），侧栏卡片 56px、隐藏短 ID 行；同时收紧外层 padding / spacing。
@@ -1094,3 +1095,65 @@ cargo test -p localsync-ui --offline render_m7c_screenshots -- --ignored
 - 配对后未再建立会话时「最近连接」显示「从未连接」（`paired_at` 与 `last_seen_at` 是两条独立记录）；
 - 相对时间为固定中文文案，未做本地化；未改动 M7f 的视觉检查项；
 - 配对浮层与信任列表只做了 900×600 / 640×420 的无头软件渲染截图，尚未在 Windows / Debian 系统内做人工视觉验收（100% / 150% / 深色），M7c 仍为进行中。
+
+## 二十、M7d 门禁记录（2026-12-05）
+
+**范围**：映射管理 / 授权、差异预演视图、同步进度。复用 M7a 已有的命令 / 事件；仅给 `ConnectionView` 增加 `outbound` 方向标记（不新增协议消息、不改会话语义）。冲突三选项、G3 删除确认、回收站撤销仍属 M7e。
+
+**UI**：
+
+- 页签「设备 / 映射」：页签与退出按钮在标题栏，断开按钮内联在状态行；最小窗口下由 `compact` 属性切换紧凑布局；
+- 入站会话（`outbound = false`）期间宿主不处理本地命令，UI 禁用创建 / 接受 / 删除 / 撤销与预演，并显示「对端发起会话中」提示；
+- 映射列表与详情：对端名、根目录、默认模式、创建端、代数、摘要、状态；待接受映射提供目录输入；
+- 创建 / 接受 / 删除 / 撤销授权对话框：确认前可取消；发送后保持打开，成功由 `Mappings` 事件关闭，失败在对话框内显示原因并保留输入；
+- 预演：宽松 / 严格单次覆盖；统计行与逐项差异（一致项折叠）；G3 待确认或存在冲突时禁用执行并提示 M7e；
+- 执行：仅在无 G3 且无冲突时开放；进度条 + 当前文件字节 / 续传起点；终局显示汇总；
+- `compact` 由 Rust 定时器按窗口逻辑高度（< 520px）维护，避免在布局内部绑定 `root.height` 产生 Slint binding loop。
+
+**门禁**：
+
+```bash
+cargo fmt --all -- --check                                    通过
+cargo clippy --workspace --all-targets --offline -- -D warnings 通过
+cargo test --workspace --offline                               通过（307 passed / 0 failed / 2 ignored；ignored = M5 1 GiB 手动用例 + M7 截图生成器）
+cargo build --workspace --all-targets --offline                通过
+```
+
+**测试**：
+
+- UI 22 个用例（新增 11 个）：`inbound_session_disables_mapping_actions`、`mapping_rows_label_state_origin_and_selection`、`selecting_pending_mapping_shows_accept_state`、`preview_blocks_execute_for_confirmation_and_conflicts`、`progress_and_finish_update_sync_state`、`dialog_keeps_input_on_error_and_closes_after_mappings`、`dialog_command_maps_ui_fields_to_commands`、`disconnect_clears_preview_and_connect_permission`、`preview_rows_skip_same_and_mark_destructive_actions`、`format_bytes_covers_units`、`parse_mapping_id_roundtrips_hex`；
+- 启动冒烟：两个实例（不同数据目录）同时运行 8 秒，窗口无 panic、stderr 为空。
+
+**无头布局截图**（软件渲染，非系统窗口）：
+
+- [映射列表与详情](visual/m7d/mappings.png)
+- [待接受映射](visual/m7d/pending-accept.png)
+- [预演结果](visual/m7d/preview.png)
+- [同步进度](visual/m7d/progress.png)
+- [同步终局](visual/m7d/finished.png)
+- [创建映射对话框](visual/m7d/create-dialog.png)
+- [接受映射对话框](visual/m7d/accept-dialog.png)
+- [640×420 映射列表紧凑模式](visual/m7d/mappings-min-640x420.png)
+- [640×420 预演紧凑模式](visual/m7d/preview-min-640x420.png)
+
+重新生成：
+
+```bash
+cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
+# 输出到 target/m7-screenshots/，M7c 与 M7d 截图会一起生成
+```
+
+**布局检查中发现并修复**：
+
+- 会话条与状态行的“已连接”信息重复，且占用 34px 高度；改为断开按钮内联在状态行，退出移入标题栏；
+- 窗口 640×420 下映射详情底部操作被裁切；进入紧凑模式时隐藏副标题 / 元信息 / 预演说明并收紧间距；
+- 最初用 `root.height` 条件切换紧凑布局，Slint 报告 binding loop 警告；改为 Rust 定时器维护 `compact` 属性，布局不再依赖自身高度。
+
+**已知边界**：
+
+- 严格首次同步（G3）与冲突需要 M7e 的确认 / 三选项，本轮只能预演不能执行；
+- 不提供原生目录选择（路径手输），不提供执行期取消（宿主在 `execute_sync` 期间不处理命令，UI 仅在预演阶段提供取消）；
+- 映射默认模式创建后不可修改，只能单次覆盖；撤销授权只对创建端展示，镜像映射删除由创建端发起；
+- 入站会话期间不能执行本地映射 / 同步操作，需对端结束会话或本端断开；这是 M7a 串行宿主语义的体现，UI 已显式禁用并提示；
+- 未在 Windows / Debian 系统内做人工视觉验收，双机真实同步（含映射创建 / 接受 / 预演 / 执行）并入 M7e；
+- 无新增依赖，沿用 M7c 的 dev-dependencies。

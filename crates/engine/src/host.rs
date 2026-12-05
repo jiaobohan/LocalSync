@@ -432,6 +432,9 @@ pub struct ConnectionView {
     pub address: SocketAddr,
     /// 是否已配对。
     pub trusted: bool,
+    /// 本端是否主动拨号。`false` 表示对端发起，本端正在提供入站服务，
+    /// 期间宿主不处理其他 UI 命令。
+    pub outbound: bool,
 }
 
 /// 私钥保护方式（用户面 DTO）。
@@ -884,7 +887,9 @@ impl Host {
             reject_unauthorized(&session, "设备尚未配对：请先配对").await;
             return;
         }
-        self.emit(HostEvent::Connected(connection_view(&session, &info, true)));
+        self.emit(HostEvent::Connected(connection_view(
+            &session, &info, true, true,
+        )));
         // `note_connection` 已刷新最近连接时间 / 地址，同步给信任列表。
         self.emit_trusted();
         if let Err(error) = self.engine.reconcile(&session).await {
@@ -1059,7 +1064,9 @@ impl Host {
             reject_unauthorized(&session, "设备尚未配对：请先配对").await;
             return;
         }
-        self.emit(HostEvent::Connected(connection_view(&session, &info, true)));
+        self.emit(HostEvent::Connected(connection_view(
+            &session, &info, true, false,
+        )));
         self.emit_trusted();
         if let Err(error) = self.engine.reconcile(&session).await {
             self.error(&error);
@@ -1653,12 +1660,18 @@ fn summary_view(mapping_id: MappingId, summary: &crate::PullSummary) -> SyncSumm
     }
 }
 
-fn connection_view(session: &Session, info: &SessionInfo, trusted: bool) -> ConnectionView {
+fn connection_view(
+    session: &Session,
+    info: &SessionInfo,
+    trusted: bool,
+    outbound: bool,
+) -> ConnectionView {
     ConnectionView {
         peer: info.peer_device_id,
         name: info.peer_name.to_string(),
         address: session.remote_address(),
         trusted,
+        outbound,
     }
 }
 
