@@ -918,7 +918,7 @@ cargo test -p localsync-platform --offline    通过（25 passed；含 7 个钥�
 ```bash
 cargo fmt --all -- --check                                    通过
 cargo clippy --workspace --all-targets --offline -- -D warnings 通过
-cargo test --workspace --offline                               通过（286 passed / 0 failed / 1 ignored）
+cargo test --workspace --offline                               通过（Debian 286 / Windows 289，均 0 failed / 1 ignored）
 cargo build --workspace --all-targets --offline                通过
 cargo build -p localsync-ui --offline                          通过（Debian：target/debug/localsync-ui；Windows：target/debug/localsync-ui.exe）
 cargo test -p localsync-ui --offline                           通过（5 个用例）
@@ -967,10 +967,37 @@ M7b 证据：
 - [200% 深色模式](visual/m7b/debian-x11-200-dark-peers.png)
 - [Wayland 200% 已发现设备](visual/m7b/debian-wayland-200-peers.png)
 
+### Windows 验收（部分，2026-12-05）
+
+**环境**：Windows 11 24H2（build 26100）x86_64，rustc 1.99.1，系统 DPI 96（100%）；深色测试临时把 `AppsUseLightTheme` 切到 0，截图后已恢复为 1。
+
+**门禁**：fmt / clippy `-D warnings` / `cargo test --workspace`（289 passed / 0 failed / 1 ignored）/ `build --all-targets` / Android NDK check 全绿。
+
+**人工检查**：
+
+- 100% 空态与发现态正常；两个实例可互相发现（同时看到局域网内其他设备）；中文无缺字；
+- 窗口可缩放、最大化；最小窗口 640×420 下无重叠，设备 ID 省略 + tooltip 正常；
+- 深色模式：客户端区域随 `Palette` 切换；**Win32 原生标题栏仍为浅色**；
+- 字体回退：`SLINT_DEFAULT_FONT` 指向无中文字形的 `arial.ttf`，中文仍由系统字体回退渲染；
+- `SLINT_SCALE_FACTOR=1.5` 模拟 150%：窗口 1216×879，布局无重叠（非系统显示缩放）；
+- 键盘：Tab 后 Enter 退出、Esc 保持运行；标题栏关闭 2 秒内退出，无残留进程；
+- 私钥保护显示 `DPAPI`，无文件权限告警；无 panic / stderr 输出。
+
+**截图**：
+
+- [100% 空态](visual/m7b/windows-100-empty.png)
+- [100% 发现态](visual/m7b/windows-100-peers.png)
+- [150% 模拟缩放](visual/m7b/windows-150-simulated.png)
+- [深色客户端](visual/m7b/windows-dark-client.png)
+- [最小窗口 640×420](visual/m7b/windows-min-640x420.png)
+- [字体回退](visual/m7b/windows-font-fallback.png)
+
 **证据边界**：
 
-- Windows 11 的重新构建与人工视觉验收未执行（100% / 150% DPI、深色模式、Windows 字体回退）；M7b 仍为进行中；
-- 仅在 Debian 上执行了 100% / 200% 两档，未单独验证 150%；系统字体缺失时的回退未模拟；
+- Windows 真实系统 150% DPI 未验证：本轮用 `SLINT_SCALE_FACTOR=1.5` 覆盖缩放因子，验证布局路径，未覆盖 winit 的系统 DPI 感知与系统字体缩放；
+- Windows 深色模式下原生标题栏仍为浅色（客户端区正常），列为 M7f 视觉项；
+- Windows 键盘用 `WM_KEYDOWN` 合成事件验证，不是物理键盘；无头自动化未覆盖真实焦点链的视觉表现；
+- Debian 的 150% 同样未单独验证（只跑了 100% / 200%）；系统字体缺失的场景用“默认字体无中文字形”近似，不是真正缺字体；
 - 错误状态红色样式已接入但未由真实宿主错误触发截图；M7c–M7e 的配对、映射、同步、冲突、回收站状态尚不存在，不能提前按 M7f 清单验收；
 - 窗口关闭 / Enter 退出仅在空闲宿主上验证；入站会话进行中的退出仍受 M7a 的串行宿主边界约束，未在本轮覆盖；
 - 原生 Wayland 截图包含系统标题栏与默认 winit 图标；应用图标与品牌化留到 M7f / M9；
@@ -980,7 +1007,7 @@ M7b 证据：
 
 目标：M7e 功能验收完成后，在 Windows 11 + Debian 各跑一轮，每项留截图，不改变同步语义。
 
-> M7b 已在 Debian 覆盖其中适用于骨架的部分：`Palette` 单一颜色来源、中文、100% / 200%、深色、最小窗口、Tab / Enter / Esc、空态与发现态（见第十七节截图）。其余状态、Windows 与字体回退仍待 M7e 后统一验收；本节复选框保持未勾选。
+> M7b 已在 Debian 与 Windows 覆盖其中适用于骨架的部分：`Palette` 单一颜色来源、中文、100% / 200%（Windows 为 150% 模拟）、深色客户端、最小窗口、Tab / Enter / Esc、空态与发现态（见第十七节截图）。Windows 深色标题栏、最大化留白与其余功能状态仍待 M7e 后统一验收；本节复选框保持未勾选。
 
 ### 1. 主题与排版
 
