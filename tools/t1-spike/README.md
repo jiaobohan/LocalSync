@@ -17,7 +17,7 @@
 ## 构建
 
 ```bash
-export ANDROID_HOME="C:/Users/<you>/AppData/Local/Android/Sdk"
+export ANDROID_HOME="<Android SDK 目录>"
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.3.13750724"
 export ANDROID_NDK="$ANDROID_NDK_ROOT"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
@@ -27,8 +27,8 @@ export ANDROID_PLATFORM="android-35"
 # Slint Android 后端依赖 Skia 预编译包；本机直连 GitHub 被重置时，用代理先下载
 # 到本地目录并起一个只读 HTTP 服务（见 doc/Dev.md 第七节的代理说明）。
 # 首次构建：从报错里的 key 拼出文件名，用代理下载（本机直连 GitHub 会被重置）
-#   curl -x http://127.0.0.1:7897 -L -o /tmp/skia/0.153.3/skia-binaries-<key>.tar.gz #     https://github.com/rust-skia/skia-binaries/releases/download/0.153.3/skia-binaries-<key>.tar.gz
-#   (cd /tmp/skia && python -m http.server 8765)
+#   curl -x http://127.0.0.1:7897 -L -o "<本地 skia 缓存>/0.153.3/skia-binaries-<key>.tar.gz" #     https://github.com/rust-skia/skia-binaries/releases/download/0.153.3/skia-binaries-<key>.tar.gz
+#   (cd "<本地 skia 缓存>" && python -m http.server 8765)
 export SKIA_BINARIES_URL='http://127.0.0.1:8765/{tag}/skia-binaries-{key}.tar.gz'
 
 # 16 KB 页面对齐：cargo-apk 走 ndk-build，会覆盖 .cargo/config.toml 的 rustflags，
@@ -74,9 +74,11 @@ cargo test
 
 `cargo apk` 这条链没有 Kotlin/Java 层，因此通知与前台服务单独用一个最小 Java 工程验证：
 
+先设置 `ANDROID_HOME`、`JAVA_HOME` 与 `ANDROID_DEBUG_KEYSTORE`（分别指向本机 Android SDK、JDK 17 与调试签名库），再执行：
+
 ```bash
 cd notify-app
-ANDROID_HOME="C:/Users/<you>/AppData/Local/Android/Sdk" JAVA_HOME="C:/Program Files/Java/jdk-17" ./build.sh   # → out/t1notify.apk
+./build.sh   # → out/t1notify.apk
 ```
 
 验证点：`POST_NOTIFICATIONS`、通知展示、`contentIntent` 回跳、`dataSync` 前台服务与常驻通知。

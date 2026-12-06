@@ -334,7 +334,7 @@ mod tests {
             .create_mapping(
                 mapping,
                 localsync_proto::DeviceId::from_bytes(peer),
-                b"/tmp/root",
+                b"fixture/root",
                 SyncMode::Loose,
                 0,
             )

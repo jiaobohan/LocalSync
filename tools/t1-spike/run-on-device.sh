@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-SDK="${ANDROID_HOME:-${LOCALAPPDATA:-$HOME/AppData/Local}/Android/Sdk}"
+SDK="${ANDROID_HOME:?请设置 ANDROID_HOME 指向 Android SDK}"
 ADB="${ADB:-$SDK/platform-tools/adb.exe}"
 PACKAGE="dev.localsync.t1"
 ACTIVITY="$PACKAGE/android.app.NativeActivity"

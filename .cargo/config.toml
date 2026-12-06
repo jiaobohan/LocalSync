@@ -1,4 +1,4 @@
-# 本机 cargo 会读取 git 全局配置（~/.gitconfig 的 http.proxy），而该地址指向的
+# 本机 cargo 会读取全局 git 配置中的 http.proxy，而该地址指向的
 # 本地代理（127.0.0.1:7897）当前不一定在运行，导致访问 crates.io 全部失败。
 # 这里显式清空代理，让 cargo 直连。
 #

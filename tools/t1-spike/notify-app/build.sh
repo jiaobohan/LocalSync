@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SDK="${ANDROID_HOME:-${LOCALAPPDATA:-$HOME/AppData/Local}/Android/Sdk}"
+SDK="${ANDROID_HOME:?请设置 ANDROID_HOME 指向 Android SDK}"
 BT="$SDK/build-tools/35.0.0"
 JAR="$SDK/platforms/android-35/android.jar"
 JAVAC="${JAVA_HOME:-}"; JAVAC="${JAVAC:+$JAVAC/bin/}javac"
@@ -12,7 +12,7 @@ D8="$BT/d8.bat"; [ -f "$D8" ] || D8="$BT/d8"
 AAPT2="$BT/aapt2.exe"; [ -f "$AAPT2" ] || AAPT2="$BT/aapt2"
 ZIPALIGN="$BT/zipalign.exe"; [ -f "$ZIPALIGN" ] || ZIPALIGN="$BT/zipalign"
 APKSIGNER="$BT/apksigner.bat"; [ -f "$APKSIGNER" ] || APKSIGNER="$BT/apksigner"
-KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
+KEYSTORE="${ANDROID_DEBUG_KEYSTORE:?请设置 ANDROID_DEBUG_KEYSTORE 指向调试签名库}"
 
 OUT=out
 rm -rf "$OUT"

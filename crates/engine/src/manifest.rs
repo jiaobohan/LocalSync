@@ -208,7 +208,7 @@ mod tests {
         MappingRecord {
             mapping_id: id,
             peer_device_id: localsync_proto::DeviceId::from_bytes([9; 32]),
-            local_root: b"/tmp/root".to_vec(),
+            local_root: b"fixture/root".to_vec(),
             grant_id: None,
             default_mode: SyncMode::Loose,
             generation: 0,
