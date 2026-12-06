@@ -60,10 +60,11 @@ export struct ConflictRow {
 
 export component MainWindow inherits Window {
     title: "LocalSync";
-    preferred-width: 900px;
-    preferred-height: 600px;
-    min-width: 640px;
-    min-height: 420px;
+    // 手机端由系统窗口决定尺寸，不套用桌面的最小 / 首选尺寸。
+    preferred-width: root.mobile ? 360px : 900px;
+    preferred-height: root.mobile ? 760px : 600px;
+    min-width: root.mobile ? 0px : 640px;
+    min-height: root.mobile ? 0px : 420px;
     background: Palette.background;
 
     in property <string> device-id: "—";
@@ -77,8 +78,10 @@ export component MainWindow inherits Window {
     in property <string> connected-name: "";
     in property <bool> outbound: false;
     in property <bool> connecting: false;
-    // 由 Rust 按窗口逻辑高度维护；避免在布局内部绑定 root.height 造成循环。
+    // 由 Rust 按窗口逻辑尺寸维护；避免在布局内部绑定 root.height 造成循环。
     in property <bool> compact: false;
+    // Android 窄屏：设备 / 映射页切换为单栏（M8b）。
+    in property <bool> mobile: false;
     in property <[PeerRow]> peers;
     in property <[TrustedRow]> trusted;
 
@@ -178,6 +181,7 @@ export component MainWindow inherits Window {
     callback disconnect();
     callback switch-tab(index: int);
     callback select-mapping(id: string);
+    callback clear-mapping-selection();
     callback preview-mapping();
     callback execute-sync();
     callback leave-preview();
@@ -215,7 +219,7 @@ export component MainWindow inherits Window {
                 spacing: Theme.space-sm;
                 Text {
                     text: "LocalSync";
-                    font-size: Theme.font-display;
+                    font-size: root.mobile ? Theme.font-heading : Theme.font-display;
                     font-weight: 700;
                     color: Palette.foreground;
                     Tooltip {
@@ -276,7 +280,7 @@ export component MainWindow inherits Window {
                             clicked => { root.switch-tab(2); }
                         }
                     }
-                    Button {
+                    if !root.mobile : Button {
                         text: "退出";
                         clicked => { root.quit(); }
                     }
@@ -531,12 +535,12 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle {
+                if !root.mobile : Rectangle {
                     width: Theme.border-hairline;
                     background: Palette.border;
                 }
 
-                VerticalBox {
+                if !root.mobile : VerticalBox {
                     width: 236px;
                     spacing: Theme.space-md;
 
@@ -640,8 +644,10 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 spacing: Theme.space-2xl;
 
-                VerticalBox {
+                if !root.mobile || root.selected-mapping == "" : VerticalBox {
                     width: 272px;
+                    // 手机端只剩这一栏时吃掉全部宽度；桌面保持固定左栏。
+                    horizontal-stretch: root.mobile ? 1 : 0;
                     spacing: Theme.space-md;
 
                     HorizontalBox {
@@ -758,13 +764,13 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle {
+                if !root.mobile : Rectangle {
                     width: Theme.border-hairline;
                     background: Palette.border;
                 }
 
                 // 详情面板内容比窗口高时整体滚动：640×420 下预演统计、差异列表与按钮仍可达。
-                detail-scroll := ScrollView {
+                if !root.mobile || root.selected-mapping != "" : ScrollView {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
                     min-height: 0px;
@@ -987,6 +993,11 @@ export component MainWindow inherits Window {
 
                             HorizontalBox {
                                 spacing: Theme.space-lg;
+                                if root.mobile : Button {
+                                    text: "‹ 映射";
+                                    enabled: !root.previewing && !root.syncing;
+                                    clicked => { root.clear-mapping-selection(); }
+                                }
                                 Text {
                                     text: root.selected-title;
                                     font-size: Theme.font-heading;
@@ -1065,12 +1076,14 @@ export component MainWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     Button {
+                                        height: Theme.control-height;
                                         text: "宽松";
                                         primary: root.sync-mode-index == 0;
                                         enabled: !root.syncing && !root.previewing;
                                         clicked => { root.sync-mode-index = 0; }
                                     }
                                     Button {
+                                        height: Theme.control-height;
                                         text: "严格";
                                         primary: root.sync-mode-index == 1;
                                         enabled: !root.syncing && !root.previewing;
@@ -1080,6 +1093,7 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                     }
                                     Button {
+                                        height: Theme.control-height;
                                         text: root.previewing ? "正在预演……" : "预演";
                                         primary: true;
                                         enabled: root.selected-can-preview;
@@ -1400,7 +1414,8 @@ export component MainWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(parent.width - 48px, 460px);
-            height: Theme.dialog-panel-height;
+            // 手机端单列后内容更高；桌面保持原高度。
+            height: min(parent.height - 40px, root.mobile ? 440px : Theme.dialog-panel-height);
             background: Palette.background;
             border-width: Theme.border-hairline;
             border-color: Palette.border;
@@ -1438,37 +1453,42 @@ export component MainWindow inherits Window {
 
                     if root.dialog == "create" : VerticalBox {
                         spacing: Theme.space-md;
-                        HorizontalBox {
-                            spacing: Theme.space-lg;
-                            VerticalBox {
-                                horizontal-stretch: 1;
-                                spacing: Theme.space-2xs;
-                                Text {
-                                    text: "对端设备";
-                                    font-size: Theme.font-small;
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                }
-                                ComboBox {
-                                    model: root.trusted-names;
-                                    current-index <=> root.create-peer-index;
-                                    enabled: root.trusted-names.length > 0;
-                                }
+                        // 单列：手机宽度下两列会把「默认模式」文案挤成省略。
+                        VerticalBox {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space-2xs;
+                            Text {
+                                text: "对端设备";
+                                font-size: Theme.font-small;
+                                color: Palette.foreground;
+                                opacity: 0.6;
                             }
-                            VerticalBox {
-                                horizontal-stretch: 1;
-                                spacing: Theme.space-2xs;
-                                Text {
-                                    text: "默认模式";
-                                    font-size: Theme.font-small;
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                }
-                                ComboBox {
-                                    model: ["宽松（只增不删）", "严格（与源端一致）"];
-                                    current-index <=> root.create-mode-index;
-                                }
+                            ComboBox {
+                                model: root.trusted-names;
+                                current-index <=> root.create-peer-index;
+                                enabled: root.trusted-names.length > 0;
                             }
+                        }
+                        VerticalBox {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space-2xs;
+                            Text {
+                                text: "默认模式";
+                                font-size: Theme.font-small;
+                                color: Palette.foreground;
+                                opacity: 0.6;
+                            }
+                            ComboBox {
+                                model: ["宽松（只增不删）", "严格（与源端一致）"];
+                                current-index <=> root.create-mode-index;
+                            }
+                        }
+                        if root.trusted-names.length > 0 : Text {
+                            text: "创建后默认模式不可修改；单次同步可临时覆盖。";
+                            font-size: Theme.font-caption;
+                            color: Palette.foreground;
+                            opacity: 0.6;
+                            wrap: word-wrap;
                         }
                         if root.trusted-names.length == 0 : Text {
                             text: "还没有已配对设备，请先到「设备」页完成配对。";

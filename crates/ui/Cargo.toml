@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "LocalSync 桌面界面（Slint，M7）"
+description = "LocalSync 界面（Slint；Windows / Debian 桌面 + Android，M7–M8）"
 publish = false
+
+# 桌面 `main.rs` 只调用 `run_desktop`；Android 由 `android_main` 入口驱动同一套
+# 界面与宿主代码，因此 lib 同时产出 cdylib（APK 内的 .so）与 rlib（桌面 / 测试）。
+[lib]
+name = "localsync_ui_app"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "localsync-ui"
@@ -15,6 +21,8 @@ path = "src/main.rs"
 localsync-engine = { path = "../engine" }
 localsync-platform = { path = "../platform" }
 localsync-proto = { path = "../proto" }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 slint = { workspace = true, features = [
     "std",
     "compat-1-18",
@@ -22,6 +30,15 @@ slint = { workspace = true, features = [
     "renderer-software",
     # 读取当前 winit 窗口句柄，把 Windows 原生标题栏切到深色（M7f）。
     "unstable-winit-030",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android 后端固定走 Skia（i-slint-backend-android-activity 自带），不启用
+# winit / 桌面渲染器，避免把桌面合成器打进 APK。
+slint = { workspace = true, features = [
+    "std",
+    "compat-1-18",
+    "backend-android-activity-06",
 ] }
 
 [build-dependencies]
@@ -34,6 +51,48 @@ slint-build.workspace = true
 i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-software"] }
 # 仅用于把无头渲染结果写成 PNG 截图。
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+# M8a：先让界面壳在真机跑起来；Kotlin 胶水（权限 / 前台服务 / MulticastLock）
+# 在 M8c 接入，这里只声明运行时会用到的权限。
+[package.metadata.android]
+package = "dev.localsync"
+apk_name = "localsync"
+build_targets = ["aarch64-linux-android"]
+label = "LocalSync"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_WIFI_STATE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CHANGE_WIFI_MULTICAST_STATE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
+
+[package.metadata.android.sdk]
+min_sdk_version = 30
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "LocalSync"
+debuggable = true
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+extract_native_libs = true
 
 # Slint 生成代码带 `#[allow(unsafe_code)]`，不能与 workspace 的 forbid 共存。
 # 与 platform 一样逐条复刻 workspace 规则，只把 unsafe 放宽到 deny。

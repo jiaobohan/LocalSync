@@ -26,8 +26,9 @@ crates/
 │                       文件拉取执行器与只读文件源（M3–M5）、
 │                       预演 / 执行拆分与命令 / 事件宿主（M7）
 ├── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
-└── ui/                 Slint 桌面界面：设备 / 配对 / 映射 / 预演 / 冲突 / 回收站，
-                        视觉 token 在 `ui/theme.slint`（M7b–M7f）
+└── ui/                 Slint 界面：设备 / 配对 / 映射 / 预演 / 冲突 / 回收站；
+                        lib 同时产出桌面 bin 与 Android cdylib，视觉 token 在
+                        `ui/theme.slint`；窄屏走单栏（M7b–M8b）
 
 tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
 ```
@@ -110,6 +111,20 @@ cargo test -p localsync-platform --offline                        # 原子替换
 cargo test -p localsync-engine --test m5_transfer --offline       # 端到端拉取 / 续传 / 断线
 cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocapture
                                                                    # 1 GiB 中断两次验收
+```
+
+M8 的 Android 构建（M8a）：
+
+```bash
+export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+export ANDROID_D8_JAR="$ANDROID_HOME/build-tools/35.0.0/lib/d8.jar"
+# Skia 预编译包本地缓存（准备方式见第二节与第二十三节）
+export SKIA_BINARIES_URL='http://127.0.0.1:8765/{tag}/skia-binaries-{key}.tar.gz'
+export RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
+
+cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline
+cargo apk build --lib -p localsync-ui --target aarch64-linux-android
+# APK 产物位于 cargo-apk 输出目录（不入库）
 ```
 
 M7 的针对性回归：
@@ -1302,3 +1317,45 @@ cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs
 - Windows 真实系统 150% DPI 未验证（本轮仍为 `SLINT_SCALE_FACTOR` 模拟）；
 - 系统内逐项清单（连接 / 配对失败 / 回收站恢复 / 校验失败 / tooltip / Tab / Enter）尚未逐项截图；无头用例覆盖了布局与状态数据，不替代系统内人工验收；
 - M7e Debian 双机功能验收仍待执行，M7f 不能标记为完成。
+
+## 二十三、M8a / M8b 门禁记录（2026-12-06）
+
+**范围**：Android 构建链与界面骨架（M8a）、窄屏单栏布局（M8b）。不新增协议消息 / 宿主命令；桌面行为不变。M8c 的 Kotlin 胶水（权限、前台服务、`MulticastLock`、媒体库、日志导出）与真机验收仍未开始。
+
+**结构**：
+
+- `crates/ui` 拆为 lib + bin：`src/lib.rs` 持有界面与宿主编排，`src/main.rs` 仅调用 `run_desktop()`；lib 产出 `cdylib` + `rlib`，Windows / Debian 仍构建同一个 `localsync-ui` 可执行文件。
+- Android 入口 `android_main`：先取 `AndroidApp::internal_data_path()/localsync` 作为数据目录，再初始化 Slint Android 后端；FFI 边界用 `catch_unwind`，panic 不穿越。
+- Slint 依赖按目标拆分：桌面 `backend-winit` + `renderer-software` + `unstable-winit-030`；Android `backend-android-activity-06`（自带 Skia），不把 winit / 桌面合成器打进 APK。
+- `[package.metadata.android]`：`dev.localsync`、min SDK 30 / target 35、NativeActivity、`extract_native_libs`、权限（INTERNET / 网络与 Wi-Fi 状态 / 组播 / 全文件 / 通知 / 前台服务）。
+- 窄屏单栏：`mobile` 由 Rust 按 `cfg(target_os = "android")` 设置；设备页隐藏右侧「已配对设备」栏，映射页在列表 / 详情之间切换（详情标题行有「‹ 映射」返回），创建映射对话框改为单列，模式按钮固定 `Theme.control-height`；窗口 `min-*` 在手机端归零。
+- 紧凑判定扩展为 `mobile || 宽 < 720 || 高 < 520`，桌面 640 宽与手机端都走紧凑布局。
+
+**测试与证据**：
+
+```bash
+cargo fmt --all -- --check                                       通过
+cargo clippy --workspace --all-targets --offline -- -D warnings   通过
+cargo test --workspace --offline                                  通过（329 passed / 0 failed / 3 ignored）
+cargo build --workspace --all-targets --offline                   通过
+cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline   通过
+cargo apk build --lib -p localsync-ui --target aarch64-linux-android   通过
+```
+
+- APK 构建产物（不入库）：包名 `dev.localsync`，`android.app.lib_name=localsync_ui_app`；
+- `.so` 构建产物（不入库）：4 个 `LOAD` 段 `Align 0x4000`（16 KB）；
+- 新增 UI 用例：`clearing_mapping_selection_returns_to_list`、`mobile_layout_uses_single_pane`（360×760 进入紧凑、列表 / 详情切换）；
+- 手机端无头截图由 `render_m8_screenshots` 用例生成（产物不入库）；生成命令 `cargo test -p localsync-ui --offline render_m8_screenshots -- --ignored`。
+
+**Android 构建环境**（本机已验证）：
+
+- `ANDROID_JAR` / `ANDROID_D8_JAR` 必须显式给出，否则 `android-build` 找不到平台（见第七节）；
+- Skia 预编译包缓存在本机临时目录，用本地 HTTP 服务提供：`python -m http.server 8765 --directory <skia-cache>`，再设 `SKIA_BINARIES_URL`；直接 GitHub 可访问时也可省略；
+- `cargo apk` 会覆盖 `.cargo/config.toml` 的 rustflags，16 KB 对齐必须用 `RUSTFLAGS` 传入；已用 `llvm-readelf` 核对；
+- 本机当前未连接 Android 设备（`adb devices` 为空），APK 只完成构建与静态校验，**尚未安装启动**。
+
+**未完成 / 待验收**：
+
+- 真机安装、启动、日志与首屏布局（M8a / M8b 不能标记完成）；
+- Kotlin 胶水与前台服务 / 通知 / `MulticastLock` / Wi-Fi 绑定 / 媒体库刷新 / 日志导出（M8c）；
+- 设备侧 mDNS 发现、与桌面双向同步、国产 ROM 排障（M8d）。
