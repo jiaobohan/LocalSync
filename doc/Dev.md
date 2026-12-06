@@ -26,9 +26,10 @@ crates/
 │                       文件拉取执行器与只读文件源（M3–M5）、
 │                       预演 / 执行拆分与命令 / 事件宿主（M7）
 ├── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
-└── ui/                 Slint 界面：设备 / 配对 / 映射 / 预演 / 冲突 / 回收站；
-                        lib 同时产出桌面 bin 与 Android cdylib，视觉 token 在
-                        `ui/theme.slint`；窄屏走单栏（M7b–M8b）
+└── ui/                 Slint 设备中心界面：已连接设备 / 设备详情 / 目录同步详情 /
+                        本机公开目录 / 发现与配对 / 回收站；lib 同时产出桌面 bin 与
+                        Android cdylib，视觉 token 在 `ui/theme.slint`；窄屏走单栏
+                        （M7b–M8b，2026-12-06 设备中心重构）
 
 tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
 ```
@@ -1132,6 +1133,8 @@ cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored
 
 ## 二十、M7d 门禁记录（2026-12-05）
 
+> 历史记录：当时的「设备 / 映射」页签已在 2026-12-06 的设备中心重构中改为「设备 / 本机 / 发现 / 回收站」，映射列表移入设备详情；当前结构以第二十四节为准。
+
 **范围**：映射管理 / 授权、差异预演视图、同步进度。复用 M7a 已有的命令 / 事件；仅给 `ConnectionView` 增加 `outbound` 方向标记（不新增协议消息、不改会话语义）。冲突三选项、G3 删除确认、回收站撤销仍属 M7e。
 
 **UI**：
@@ -1331,6 +1334,8 @@ cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs
 
 ## 二十三、M8a / M8b 门禁记录（2026-12-06）
 
+> 历史记录：当时的页签与单栏切换描述已在 2026-12-06 设备中心重构中调整（设备 / 本机 / 发现 / 回收站）；当前结构以第二十四节为准。
+
 **范围**：Android 构建链与界面骨架（M8a）、窄屏单栏布局（M8b）。不新增协议消息 / 宿主命令；桌面行为不变。M8c 的 Kotlin 胶水（权限、前台服务、`MulticastLock`、媒体库、日志导出）与真机验收仍未开始。
 
 **结构**：
@@ -1370,3 +1375,39 @@ cargo apk build --lib -p localsync-ui --target aarch64-linux-android   通过
 - 真机安装、启动、日志与首屏布局（M8a / M8b 不能标记完成）；
 - Kotlin 胶水与前台服务 / 通知 / `MulticastLock` / Wi-Fi 绑定 / 媒体库刷新 / 日志导出（M8c）；
 - 设备侧 mDNS 发现、与桌面双向同步、国产 ROM 排障（M8d）。
+
+
+## 二十四、设备中心界面重构（2026-12-06）
+
+**范围**：把平铺的「设备 / 映射」页签改为设备中心导航；新增修改映射本机目录的能力。不新增协议消息、不改同步语义与状态机。
+
+**导航**：
+
+- 主界面「设备」只列已连接设备（名称、短 ID、地址、连接方向、目录映射数）；点击进入设备详情；
+- 设备详情按设备展示目录映射：对方公开 / 本机公开、本机目录、双方代数与摘要、状态；点击目录对进入同步详情（预演差异、冲突、严格删除确认、执行与终局）；
+- 「本机」页管理本机身份与公开目录（本端创建的映射）：选择本机目录公开给某个已配对设备，支持修改目录与停止公开；
+- 「发现」页负责 mDNS 发现、短码配对与连接；连接成功后设备出现在主界面；
+- 「回收站」保留；页签索引为 0 设备 / 1 本机 / 2 发现 / 3 回收站。
+
+**修改本机目录**：
+
+- 新增 `HostCommand::ChangeMappingRoot`、`Engine::change_mapping_root`、`Store::change_mapping_root`；
+- 同事务撤销旧授权、为新目录创建 / 启用授权，更新 `mappings.local_root` / `grant_id`，清空该映射的 `hash_cache` / `sync_state` 并把本机代数与摘要归零（对端代数 / 摘要保留）；
+- 待接受、授权已撤销、仍有未恢复回收站条目的映射拒绝修改；待接受仍走接受流程；
+- CLI 增加 `mapping set-root <映射ID> --root <目录>`。
+
+**测试与证据**：
+
+```bash
+cargo fmt --all -- --check                                      通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（354 passed / 0 failed / 3 ignored）
+cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
+```
+
+- UI 用例 41 个（新增 `connected_device_list_opens_device_detail_and_scopes_mappings`、`published_page_lists_only_local_created_mappings`，更新预演 / 待接受 / 回收站 / 单栏用例到新页签）；
+- store 用例覆盖修改目录：撤销旧授权、清空缓存与基线、拒绝待接受 / 已撤销 / 目录冲突；
+- engine 夹具用例 `changing_local_root_switches_the_target_directory`：换目录后旧目录保留、新目录重新同步；
+- 截图回归由 `render_m7_screenshots` / `render_m8_screenshots` 用例生成（产物不入库）；
+- 未做真实双机 GUI 复验；M7e 的 Debian 双机与视觉清单仍待执行。

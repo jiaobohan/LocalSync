@@ -4,8 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fs;
+
 use localsync_proto::SyncMode;
-use localsync_testkit::{DualEngine, HookPoint};
+use localsync_testkit::{DualEngine, HookPoint, TempDir};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fixture_connects_maps_and_syncs_strictly() {
@@ -58,6 +60,41 @@ async fn fixture_loose_keeps_local_and_records_reverse_sync() {
     fixture.sync_b_to_a(SyncMode::Loose).await.unwrap();
     assert_eq!(fixture.a.root.read("from-b.txt"), b"b");
     assert_eq!(fixture.a.root.read("shared.txt"), b"from-a");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_local_root_switches_the_target_directory() {
+    let mut fixture = DualEngine::new("change-root");
+    fixture.connect().await;
+    let mapping = fixture.create_mapping(SyncMode::Loose);
+    fixture.a.root.write("keep.txt", b"alpha");
+    fixture.sync_a_to_b(SyncMode::Loose).await.unwrap();
+    let old_root = fixture.b.root.path().to_path_buf();
+
+    // 换到新目录：旧目录文件原样保留，新目录从空基线开始。
+    let new_root = TempDir::new("change-root-target");
+    new_root.write("local.txt", b"keep");
+    fixture
+        .b
+        .engine
+        .change_mapping_root(mapping, new_root.encoded())
+        .unwrap();
+    assert!(old_root.join("keep.txt").exists());
+    assert!(!new_root.path().join("keep.txt").exists());
+    let record = fixture.b.engine.mapping(mapping).unwrap().unwrap();
+    assert_eq!(record.local_root, new_root.encoded());
+    assert_eq!(record.generation, 0);
+    assert!(record.manifest_digest.is_none());
+
+    fixture.sync_a_to_b(SyncMode::Loose).await.unwrap();
+    assert_eq!(
+        fs::read(new_root.path().join("keep.txt")).unwrap(),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(new_root.path().join("local.txt")).unwrap(),
+        b"keep"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

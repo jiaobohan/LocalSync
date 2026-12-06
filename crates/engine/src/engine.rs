@@ -288,6 +288,27 @@ impl Engine {
             .accept_mapping(mapping_id, &local_root, self.now_ms())?)
     }
 
+    /// 修改已接受映射的本机目录。
+    ///
+    /// 本机目录是本地字段，不改变 `mapping_id` / 模式 / 对端镜像；旧目录的
+    /// 快照、监听与已接收的对端清单全文丢弃，哈希缓存与基线由 `store` 清理，
+    /// 对端代数 / 摘要缓存保留（描述对端目录，未变化）。
+    pub fn change_mapping_root(
+        &mut self,
+        mapping_id: MappingId,
+        local_root: Vec<u8>,
+    ) -> Result<MappingRecord> {
+        self.ensure_root_available(&local_root, Some(mapping_id))?;
+        self.watchers.remove(&mapping_id);
+        if let Some(local) = &self.local {
+            local.remove(mapping_id);
+        }
+        self.received_manifests.remove(&mapping_id);
+        Ok(self
+            .store
+            .change_mapping_root(mapping_id, &local_root, self.now_ms())?)
+    }
+
     /// 删除映射（同事务撤销本端授权），并丢弃快照与监听。
     pub fn delete_mapping(&mut self, mapping_id: MappingId) -> Result<()> {
         self.watchers.remove(&mapping_id);

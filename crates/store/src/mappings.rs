@@ -244,6 +244,83 @@ impl Store {
         Ok(())
     }
 
+    /// 修改已接受映射的本机目录：换授权并清空旧目录的缓存与基线，同事务。
+    ///
+    /// 本机目录是本端私有字段，变更不涉及协议；但旧目录的哈希缓存与基线
+    /// 只对旧目录成立，必须一起作废，否则下一次同步会拿旧基线判定新目录。
+    /// 存在未恢复的回收站条目时拒绝变更，避免恢复时把旧目录内容写进新根。
+    pub fn change_mapping_root(
+        &mut self,
+        mapping_id: MappingId,
+        local_root: &[u8],
+        now_ms: i64,
+    ) -> Result<MappingRecord> {
+        validate_root(local_root)?;
+
+        let tx = self.connection.transaction()?;
+        let record = load(&tx, mapping_id)?.ok_or_else(|| StoreError::MappingNotFound {
+            mapping_id: mapping_id.to_hex(),
+        })?;
+        if !record.accepted {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: "待接受的映射需要先选择目录，不能用修改目录代替接受".to_owned(),
+            });
+        }
+        if record.grant_revoked {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: "授权已撤销；请先删除映射再重新公开，不能通过修改目录恢复授权".to_owned(),
+            });
+        }
+
+        ensure_root_free(&tx, record.peer_device_id, local_root, Some(mapping_id))?;
+
+        let pending_trash: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM trash_index
+              WHERE mapping_id = ?1 AND restored_at IS NULL",
+            [mapping_id.as_bytes().to_vec()],
+            |row| row.get(0),
+        )?;
+        if pending_trash > 0 {
+            return Err(StoreError::InvalidMappingState {
+                mapping_id: mapping_id.to_hex(),
+                detail: format!(
+                    "该映射还有 {pending_trash} 条未恢复的回收站条目；请先在回收站恢复，或删除映射后重新公开"
+                ),
+            });
+        }
+
+        if let Some(old_grant) = record.grant_id {
+            tx.execute(
+                "UPDATE grants SET revoked_at = COALESCE(revoked_at, ?2) WHERE grant_id = ?1",
+                params![old_grant, now_ms],
+            )?;
+        }
+        let grant_id = upsert_grant(&tx, record.peer_device_id, local_root, now_ms)?;
+        tx.execute(
+            "UPDATE mappings
+                SET local_root = ?2, grant_id = ?3, generation = 0, manifest_digest = NULL,
+                    updated_at = ?4
+              WHERE mapping_id = ?1",
+            params![mapping_id.as_bytes().to_vec(), local_root, grant_id, now_ms,],
+        )?;
+        tx.execute(
+            "DELETE FROM hash_cache WHERE mapping_id = ?1",
+            [mapping_id.as_bytes().to_vec()],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_state WHERE mapping_id = ?1",
+            [mapping_id.as_bytes().to_vec()],
+        )?;
+        tx.commit()?;
+
+        self.mapping(mapping_id)?
+            .ok_or_else(|| StoreError::MappingNotFound {
+                mapping_id: mapping_id.to_hex(),
+            })
+    }
+
     /// 取一条映射。
     pub fn mapping(&self, mapping_id: MappingId) -> Result<Option<MappingRecord>> {
         load(&self.connection, mapping_id)
@@ -812,6 +889,101 @@ mod tests {
         assert_eq!(accepted.local_root, b"/b");
         assert!(accepted.grant_id.is_some());
         assert_eq!(accepted.default_mode, SyncMode::Loose);
+    }
+
+    #[test]
+    fn changing_local_root_revokes_old_grant_and_clears_caches() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .create_mapping(id, peer, b"/a", SyncMode::Loose, 10)
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO hash_cache (mapping_id, path_key, size, mtime_ns, hash, hashed_at)
+                 VALUES (?1, ?2, 1, 0, ?3, 0)",
+                params![id.as_bytes().to_vec(), b"a.txt".to_vec(), vec![7_u8; 32]],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO sync_state (mapping_id, path_key, size, mtime_ns, hash, synced_at)
+                 VALUES (?1, ?2, 1, 0, ?3, 0)",
+                params![id.as_bytes().to_vec(), b"a.txt".to_vec(), vec![7_u8; 32]],
+            )
+            .unwrap();
+
+        let record = store.change_mapping_root(id, b"/new", 20).unwrap();
+        assert_eq!(record.local_root, b"/new");
+        assert_eq!(record.generation, 0);
+        assert!(record.manifest_digest.is_none());
+        assert!(record.grant_id.is_some());
+        assert!(!record.grant_revoked);
+
+        let caches: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM hash_cache WHERE mapping_id = ?1",
+                [id.as_bytes().to_vec()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(caches, 0, "旧目录的哈希缓存必须清空");
+        let baselines: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE mapping_id = ?1",
+                [id.as_bytes().to_vec()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(baselines, 0, "旧目录的基线必须清空");
+
+        let old_grant_revoked: Option<i64> = store
+            .connection
+            .query_row(
+                "SELECT revoked_at FROM grants WHERE peer_device_id = ?1 AND root_path = ?2",
+                params![peer.as_bytes().to_vec(), b"/a".to_vec()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(old_grant_revoked.is_some(), "旧目录的授权必须撤销");
+    }
+
+    #[test]
+    fn changing_root_is_rejected_for_pending_or_conflicting_mapping() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .apply_listing(peer, &listing(vec![info(id, SyncMode::Loose)]), 10)
+            .unwrap();
+        assert!(
+            store.change_mapping_root(id, b"/b", 11).is_err(),
+            "待接受映射必须先接受"
+        );
+        store.accept_mapping(id, b"/b", 12).unwrap();
+        store.revoke_mapping_grant(id, 13).unwrap();
+        assert!(
+            store.change_mapping_root(id, b"/c", 14).is_err(),
+            "已撤销授权不能通过修改目录静默恢复"
+        );
+
+        let other = mapping(2);
+        store
+            .create_mapping(other, peer, b"/other", SyncMode::Loose, 13)
+            .unwrap();
+        assert!(
+            store.change_mapping_root(id, b"/other", 14).is_err(),
+            "同一对端的本机目录不能重复"
+        );
     }
 
     #[test]

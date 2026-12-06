@@ -59,6 +59,7 @@ LocalSync 联调 CLI
   localsync mapping scan <映射ID> [--force] [--data-dir 目录]
   localsync mapping create --peer <设备ID或前缀> --root <目录> [--mode loose|strict] [--data-dir 目录]
   localsync mapping accept <映射ID> --root <目录> [--data-dir 目录]
+  localsync mapping set-root <映射ID> --root <目录> [--data-dir 目录]
   localsync mapping revoke <映射ID> [--data-dir 目录]
   localsync mapping delete <映射ID> [--data-dir 目录]
   localsync trash list [--mapping <映射ID>] [--all] [--data-dir 目录]
@@ -71,7 +72,8 @@ LocalSync 联调 CLI
   pull      执行一次同步：严格模式删除前展示待删清单并二次确认，覆盖 / 删除
             一律先入回收站；--yes 跳过确认（自动化用）
   pair      短码配对：--to 主动拨号；不带 --to 时等待入站（默认 10 分钟）
-  mapping   本地映射管理；scan 扫描本机目录、更新哈希缓存与代数
+  mapping   本地映射管理；scan 扫描本机目录、更新哈希缓存与代数；
+            set-root 修改已接受映射的本机目录（旧缓存与基线作废）
   trash     回收站：list 查看、restore 撤销（目标已存在时拒绝覆盖）
   --conflict 冲突默认选择；逐路径选择留给后续 UI
   --yes     跳过严格模式删除确认（仍会先入回收站）

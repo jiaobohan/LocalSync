@@ -451,6 +451,19 @@
 - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（327 passed / 0 failed / 2 ignored）/ `build --all-targets` / Android NDK check 全绿。
 - 遗留：Debian 视觉清单（X11 / Wayland、KDE 深色、系统字体缺失）、Windows 真实 150% 系统缩放、系统内逐项状态截图；M7e Debian 双机功能验收仍待执行。M7f 不能标为完成。
 
+**进度（2026-12-06，M7g 设备中心界面重构）**：
+
+- 背景：原「设备 / 映射」平铺页签把发现、信任、映射与同步混在一起；按用户要求改为设备中心导航。
+- 交付：
+  - 主界面只列已连接设备，点击进入设备详情；详情按设备展示「对方公开 / 本机公开」目录映射与双方代数 / 摘要，点击目录对进入同步详情（预演差异、冲突、严格删除确认、执行、回收站）；
+  - 「本机」页管理身份与公开目录：选择本机目录公开给已配对设备，支持修改本机目录与停止公开；
+  - 「发现」页负责发现、短码配对与连接；连接成功后设备出现在主界面；
+  - 新增修改映射本机目录：`HostCommand::ChangeMappingRoot` + `Store::change_mapping_root`，同事务撤销旧授权、启用新授权、清空旧目录缓存 / 基线并归零本机代数（对端摘要保留）；待接受 / 已撤销 / 有未恢复回收站条目时拒绝；
+  - CLI 增加 `mapping set-root`。
+- 证据：UI 用例 41 个（新增设备列表 / 详情 / 公开目录用例）、store 修改目录用例、engine 夹具 `changing_local_root_switches_the_target_directory`；`cargo test --workspace --offline` 354 passed / 0 failed / 3 ignored；fmt / clippy `-D warnings` / build / Android NDK check 全绿；UI 截图回归用例 `render_m7_screenshots` / `render_m8_screenshots` 通过（产物不入库）。
+- 边界：不改协议与同步语义；对端公开目录的绝对路径仍不跨设备共享，界面按 `mapping_id` 展示。
+- 遗留：真实双机 GUI 复验未执行；M7e Debian 双机功能验收与 M7f 视觉清单仍待执行，M7 / v0.2 门槛不视为通过。
+
 ### M8 Android（L，进行中：2026-12-06）
 
 **目标**：真机与桌面互通。
@@ -462,7 +475,7 @@
 | 切片 | 内容 | 状态 |
 |---|---|---|
 | M8a | Android 构建链与界面骨架：`crates/ui` 拆 lib / bin、`android_main`、内部数据目录、APK 元数据与权限、16 KB 对齐 | 构建完成（2026-12-06）；真机启动待验证 |
-| M8b | 窄屏单栏布局：设备 / 映射 / 回收站一屏一栏，预演与对话框全宽 | 单栏布局完成（2026-12-06，无头 360×760）；真机待验证 |
+| M8b | 窄屏单栏布局：设备 / 本机 / 发现 / 回收站一屏一栏，目录详情与对话框全宽 | 单栏布局完成（2026-12-06，无头 360×760）；真机待验证 |
 | M8c | Kotlin 胶水：全文件权限、前台服务与通知、`MulticastLock` / Wi-Fi 绑定、媒体库刷新、日志导出 | 未开始 |
 | M8d | 真机 ↔ 桌面双向同步与国产 ROM 排障验收 | 未开始 |
 

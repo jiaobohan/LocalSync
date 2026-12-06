@@ -130,6 +130,13 @@ pub enum HostCommand {
         /// 本机目录。
         root: PathBuf,
     },
+    /// 修改已接受映射的本机目录；旧目录的缓存与基线随之作废。
+    ChangeMappingRoot {
+        /// 映射。
+        mapping_id: MappingId,
+        /// 新的本机目录。
+        root: PathBuf,
+    },
     /// 删除映射（同事务撤销本端授权）。
     DeleteMapping {
         /// 映射。
@@ -208,6 +215,10 @@ pub struct MappingView {
     pub generation: u64,
     /// 本机摘要。
     pub digest: Option<String>,
+    /// 对端上次报告的代数。
+    pub peer_generation: u64,
+    /// 对端上次报告的摘要。
+    pub peer_digest: Option<String>,
 }
 
 /// 差异分类（用户面 DTO，来源是 `diff::DiffClass`）。
@@ -826,6 +837,20 @@ impl Host {
                     Ok(_) => self.emit(HostEvent::Mappings(mapping_views(&self.engine))),
                     Err(error) => self.error(&error),
                 },
+                Err(error) => self.error(&error),
+            },
+            HostCommand::ChangeMappingRoot { mapping_id, root } => match encode_root(&root) {
+                Ok(encoded) => {
+                    if let Some(prepared) = self.prepared.take()
+                        && prepared.mapping_id == mapping_id
+                    {
+                        self.engine.cancel_sync(&prepared);
+                    }
+                    match self.engine.change_mapping_root(mapping_id, encoded) {
+                        Ok(_) => self.emit(HostEvent::Mappings(mapping_views(&self.engine))),
+                        Err(error) => self.error(&error),
+                    }
+                }
                 Err(error) => self.error(&error),
             },
             HostCommand::DeleteMapping { mapping_id } => {
@@ -1546,6 +1571,10 @@ fn mapping_views(engine: &Engine) -> Vec<MappingView> {
             generation: record.generation,
             digest: record
                 .manifest_digest
+                .map(|digest| short_hex(digest.as_bytes())),
+            peer_generation: record.peer_generation,
+            peer_digest: record
+                .peer_digest
                 .map(|digest| short_hex(digest.as_bytes())),
         })
         .collect()

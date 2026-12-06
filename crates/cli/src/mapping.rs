@@ -17,7 +17,8 @@ use crate::{CliError, Profile, capabilities, open_store, profile};
 pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
     let subcommand = args.subcommand()?.ok_or_else(|| {
         CliError::Message(
-            "mapping 需要子命令：list / scan / create / accept / revoke / delete".to_owned(),
+            "mapping 需要子命令：list / scan / create / accept / set-root / revoke / delete"
+                .to_owned(),
         )
     })?;
 
@@ -67,6 +68,24 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
             let record = engine.accept_mapping(mapping_id, root)?;
             println!("已接受映射：{}", record.mapping_id);
             println!("本机目录：{root_text}");
+            Ok(())
+        }
+        "set-root" => {
+            let mapping_text: String = args
+                .free_from_str()
+                .map_err(|_| CliError::Message("mapping set-root 需要映射 ID".to_owned()))?;
+            let mapping_id = parse_mapping_id(&mapping_text)?;
+            let root_text: String = args
+                .opt_value_from_str("--root")?
+                .ok_or_else(|| CliError::Message("mapping set-root 缺少 --root".to_owned()))?;
+            let profile = profile(args)?;
+            let root_path = absolute_path(&root_text)?;
+            let root = localsync_platform::encode_path(root_path)?;
+            let mut engine = local_engine(&profile)?;
+            let record = engine.change_mapping_root(mapping_id, root)?;
+            println!("已修改映射的本机目录：{}", record.mapping_id);
+            println!("本机目录：{root_text}");
+            println!("旧目录的哈希缓存与基线已清空，下次同步会重新扫描。");
             Ok(())
         }
         "revoke" => {
@@ -124,7 +143,7 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
             Ok(())
         }
         other => Err(CliError::Message(format!(
-            "未知 mapping 子命令 `{other}`，可用：list / scan / create / accept / revoke / delete"
+            "未知 mapping 子命令 `{other}`，可用：list / scan / create / accept / set-root / revoke / delete"
         ))),
     }
 }

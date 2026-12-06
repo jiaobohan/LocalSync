@@ -76,7 +76,8 @@ CREATE TABLE grants (
 - 接受映射（`accepted` 0→1）时，同事务为本端所选 `local_root` 创建或复用对创建端的 `grant`，使创建端也能反向拉取；
 - 复用同 `(peer_device_id, root_path)` 的现有行；若已撤销，清 `revoked_at` 重新启用（M3 不保留同一目录的多次授予 / 撤销历史）；
 - 删除映射时，同事务把对应 `grant` 置 `revoked_at`（保留行做审计），不物理删除；
-- 撤销授权不删除映射，只让对端看到 `GrantRevoked`。
+- 撤销授权不删除映射，只让对端看到 `GrantRevoked`；
+- 修改已接受映射的本机目录时，同事务撤销旧授权、为新目录创建 / 启用授权，并清空该映射的 `hash_cache` / `sync_state`、把本机 `generation` / `manifest_digest` 归零（`peer_generation` / `peer_digest` 描述对端目录，保留）；待接受、授权已撤销或仍有未恢复回收站条目的映射拒绝修改。
 
 ### 3. `mappings` — 映射（半镜像）
 
@@ -259,6 +260,7 @@ CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored
 | 创建映射 | `mappings` 插入与 `grants` 创建 / 启用、`grant_id` 回填，同事务 |
 | 接受映射 | `mappings.local_root` + `accepted = 1` + `grant_id` 与 `grants` 创建 / 启用，同事务 |
 | 删除映射 | `mappings` 删除与对应 `grants.revoked_at` 置位，同事务 |
+| 修改本机目录 | 旧 `grants.revoked_at` 置位、新授权创建 / 启用、`mappings.local_root` / `grant_id` / 本机代数 / 本机摘要更新，并清空该映射 `hash_cache` / `sync_state`，同事务 |
 
 WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖上表的补记规则与原子写，不依赖日志模式。
 
