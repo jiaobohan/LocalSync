@@ -23,6 +23,9 @@ localsync-platform = { path = "../platform" }
 localsync-proto = { path = "../proto" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+# 系统目录选择器：Windows 走 IFileDialog，Linux 走 xdg-desktop-portal。
+# 不引入 GTK，避免 Debian 构建多一套原生依赖；Android 使用内置目录浏览器。
+rfd = { workspace = true }
 slint = { workspace = true, features = [
     "std",
     "compat-1-18",

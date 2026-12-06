@@ -1,0 +1,651 @@
+// 基础视觉组件：按钮、徽标、提示、卡片、分段选择与空态。
+//
+// 原则：
+// - 所有交互组件都保留键盘焦点与 accessible 标签；
+// - 主操作、次要操作、危险操作使用不同 token，而不是同一个蓝色按钮；
+// - 卡片不依赖固定高度，内容驱动布局。
+
+import { HorizontalBox, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// 单色线性图标。用 Path 描述，不依赖图标字体或平台 emoji。
+export component Icon {
+    in property <string> name;
+    in property <length> size: 16px;
+    in property <brush> color: Theme.text-secondary;
+    in property <length> stroke-width: 1.8px;
+
+    width: root.size;
+    height: root.size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    path := Path {
+        viewbox-width: 24;
+        viewbox-height: 24;
+        width: 100%;
+        height: 100%;
+        stroke: root.color;
+        stroke-width: root.stroke-width;
+        fill: transparent;
+        commands: root.name == "chevron-right" ? "M9 6 L15 12 L9 18"
+            : root.name == "chevron-left" ? "M15 6 L9 12 L15 18"
+            : root.name == "chevron-down" ? "M6 9 L12 15 L18 9"
+            : root.name == "arrow-left" ? "M20 12 H4 M10 6 L4 12 L10 18"
+            : root.name == "check" ? "M5 12 L10 17 L20 7"
+            : root.name == "close" ? "M6 6 L18 18 M18 6 L6 18"
+            : root.name == "plus" ? "M12 5 V19 M5 12 H19"
+            : root.name == "alert" ? "M12 3 L22 21 H2 Z M12 9 V14 M12 18 V18"
+            : root.name == "folder" ? "M3 7 H10 L12 9 H21 V19 H3 Z"
+            : root.name == "file" ? "M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19"
+            : root.name == "device" ? "M7 3 H17 V14 H7 Z M10 20 H14 M12 14 V20"
+            : root.name == "trash" ? "M4 7 H20 M9 7 V4 H15 V7 M6 7 L7 20 H17 L18 7 M10 11 V17 M14 11 V17"
+            : root.name == "sync" ? "M4 9 H17 M14 6 L17 9 L14 12 M20 15 H7 M10 12 L7 15 L10 18"
+            : root.name == "shield" ? "M12 3 L20 6 V12 C20 17 16 20 12 22 C8 20 4 17 4 12 V6 Z M8 12 L11 15 L16 9"
+            : root.name == "info" ? "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M12 11 V17 M12 7 V7"
+            : root.name == "search" ? "M10 4 A6 6 0 1 0 10 16 A6 6 0 1 0 10 4 M15 15 L21 21"
+            : root.name == "settings" ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22 M5 5 L7 7 M17 17 L19 19 M19 5 L17 7 M7 17 L5 19"
+            : "M5 12 H19";
+    }
+}
+
+// 统一按钮：primary / danger / ghost / checked 四种视觉角色。
+export component AppButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> ghost: false;
+    in property <bool> small: false;
+    in property <bool> checked: false;
+    in property <length> min-control-width: 0px;
+
+    callback clicked;
+
+    min-height: root.small ? Theme.control-height-sm : Theme.control-height;
+    min-width: max(root.small ? 44px : 64px, root.min-control-width, measure.preferred-width + (root.small ? 16px : 20px));
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.radius-md;
+    border-width: root.ghost ? 0px : 1px;
+    border-color: root.danger ? Theme.danger : root.primary ? Theme.accent : root.checked ? Theme.accent : Theme.border;
+    background: root.danger ? Theme.danger : root.primary ? Theme.accent : root.checked ? Theme.accent-soft : root.ghost ? transparent : Theme.surface;
+    forward-focus: focus;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    states [
+        disabled when !root.enabled : {
+            opacity: 0.42;
+        }
+        pressed when touch.pressed : {
+            background: root.danger ? Theme.danger-strong : root.primary ? Theme.accent-strong : Theme.surface-hover;
+        }
+        hover when touch.has-hover && root.enabled : {
+            background: root.danger ? Theme.danger-strong : root.primary ? Theme.accent-strong : root.ghost ? Theme.surface-hover : Theme.surface-muted;
+        }
+    ]
+
+    measure := Text {
+        text: root.text;
+        font-size: root.small ? Theme.font-small : Theme.font-body;
+        font-weight: root.primary || root.danger || root.checked ? 600 : 400;
+        visible: false;
+    }
+
+    label := Text {
+        x: root.small ? 8px : 10px;
+        width: root.width - (root.small ? 16px : 20px);
+        y: (root.height - self.height) / 2;
+        text: root.text;
+        font-size: root.small ? Theme.font-small : Theme.font-body;
+        font-weight: root.primary || root.danger || root.checked ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        color: root.danger ? Theme.danger-foreground
+            : root.primary ? Theme.accent-foreground
+            : root.checked ? Theme.accent
+            : root.ghost ? Theme.text-secondary
+            : Theme.text;
+        animate color { duration: 120ms; }
+    }
+
+    if focus.has-focus && root.enabled : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: root.border-radius;
+        background: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// 顶部导航页签：文字 + 底部指示器，不使用主按钮表示当前页。
+export component NavTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    min-width: 64px;
+    height: 42px;
+    background: transparent;
+    forward-focus: focus;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    label := Text {
+        x: 8px;
+        width: root.width - 16px;
+        y: (root.height - self.height) / 2;
+        text: root.text;
+        font-size: Theme.font-body;
+        font-weight: root.selected ? 600 : 400;
+        color: root.selected ? Theme.accent : Theme.text-secondary;
+        opacity: root.enabled ? 1 : 0.42;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.selected : Rectangle {
+        x: 12px;
+        width: root.width - 24px;
+        height: 2px;
+        y: root.height - 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+
+    if focus.has-focus : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: Theme.radius-sm;
+        background: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// 状态徽标：neutral / accent / success / warning / danger。
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0;
+    in property <length> padding-x: 8px;
+
+    height: 22px;
+    width: label.preferred-width + root.padding-x * 2;
+    border-radius: Theme.radius-pill;
+    border-width: root.tone == 0 ? 1px : 0px;
+    border-color: Theme.border;
+    background: root.tone == 0 ? transparent
+        : root.tone == 1 ? Theme.accent-soft
+        : root.tone == 2 ? Theme.success-soft
+        : root.tone == 3 ? Theme.warning-soft
+        : Theme.danger-soft;
+
+    label := Text {
+        x: root.padding-x;
+        y: (root.height - self.height) / 2;
+        text: root.text;
+        font-size: Theme.font-caption;
+        font-weight: root.tone == 0 ? 400 : 600;
+        color: root.tone == 0 ? Theme.text-secondary
+            : root.tone == 1 ? Theme.accent
+            : root.tone == 2 ? Theme.success
+            : root.tone == 3 ? Theme.warning
+            : Theme.danger;
+    }
+}
+
+// 页内提示条：不抢全局状态，不靠纯文字颜色表达严重程度。
+export component Notice inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0;
+    in property <string> action-text;
+    callback action;
+
+    min-height: 36px;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: root.tone == 0 ? Theme.border
+        : root.tone == 1 ? Theme.success
+        : root.tone == 2 ? Theme.warning
+        : Theme.danger;
+    background: root.tone == 0 ? Theme.surface
+        : root.tone == 1 ? Theme.success-soft
+        : root.tone == 2 ? Theme.warning-soft
+        : Theme.danger-soft;
+
+    HorizontalLayout {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-2;
+        padding-top: Theme.space-2;
+        padding-bottom: Theme.space-2;
+        spacing: Theme.space-2;
+
+        Icon {
+            name: root.tone == 1 ? "check" : root.tone >= 2 ? "alert" : "info";
+            size: 16px;
+            color: root.tone == 0 ? Theme.text-secondary
+                : root.tone == 1 ? Theme.success
+                : root.tone == 2 ? Theme.warning
+                : Theme.danger;
+        }
+
+        Text {
+            text: root.text;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+            font-size: Theme.font-small;
+            color: root.tone == 3 ? Theme.danger : Theme.text;
+            vertical-alignment: center;
+        }
+
+        if root.action-text != "" : AppButton {
+            text: root.action-text;
+            small: true;
+            ghost: true;
+            clicked => { root.action(); }
+        }
+    }
+}
+
+// 内容卡片：不做固定高度，内容决定高度。
+export component Card inherits Rectangle {
+    in property <bool> selected: false;
+
+    background: root.selected ? Theme.surface-selected : Theme.surface;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.accent : Theme.border;
+    border-radius: Theme.radius-lg;
+
+    @children
+}
+
+// 可点击卡片：整行可点，带 hover / pressed / focus 状态。
+export component ClickableCard inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <bool> selected: false;
+    in property <string> label;
+    callback clicked;
+
+    background: root.selected ? Theme.surface-selected : Theme.surface;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.accent : Theme.border;
+    border-radius: Theme.radius-lg;
+    forward-focus: focus;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    states [
+        disabled when !root.enabled : { opacity: 0.55; }
+        pressed when touch.pressed && root.enabled : { background: Theme.surface-hover; }
+        hover when touch.has-hover && root.enabled : { background: Theme.surface-hover; }
+    ]
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    @children
+
+    if focus.has-focus && root.enabled : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: root.border-radius;
+        background: transparent;
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// 分段选择：模式、过滤器共用；避免用 primary 按钮表示"选中"。
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    callback changed(index: int);
+
+    height: Theme.control-height;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-md;
+    background: Theme.surface-muted;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        for option[index] in root.options : Rectangle {
+            horizontal-stretch: 1;
+            height: 100%;
+            border-radius: Theme.radius-sm;
+            background: root.current-index == index ? Theme.surface : transparent;
+            border-width: root.current-index == index ? 1px : 0px;
+            border-color: Theme.border;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: option;
+                font-size: Theme.font-small;
+                font-weight: root.current-index == index ? 600 : 400;
+                color: root.current-index == index ? Theme.accent : Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.current-index = index;
+                    root.changed(index);
+                    focus.focus();
+                }
+            }
+        }
+    }
+
+    if focus.has-focus && root.enabled : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: root.border-radius;
+        background: transparent;
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        key-pressed(event) => {
+            if (!root.enabled) { return reject; }
+            if (event.text == Key.LeftArrow && root.current-index > 0) {
+                root.current-index = root.current-index - 1;
+                root.changed(root.current-index);
+                return accept;
+            }
+            if (event.text == Key.RightArrow && root.current-index < root.options.length - 1) {
+                root.current-index = root.current-index + 1;
+                root.changed(root.current-index);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// 统计块：同步完成、回收站等场景的紧凑数字展示。
+export component StatChip inherits Rectangle {
+    in property <string> value;
+    in property <string> label;
+    in property <int> tone: 0;
+
+    min-width: 88px;
+    height: 60px;
+    border-radius: Theme.radius-md;
+    background: Theme.surface-muted;
+
+    VerticalBox {
+        padding-left: Theme.space-3;
+        padding-right: Theme.space-3;
+        padding-top: Theme.space-2;
+        padding-bottom: Theme.space-2;
+        spacing: 0px;
+
+        Text {
+            text: root.value;
+            font-size: Theme.font-heading;
+            font-weight: 600;
+            color: root.tone == 1 ? Theme.success
+                : root.tone == 3 ? Theme.danger
+                : root.tone == 2 ? Theme.warning
+                : Theme.text;
+        }
+        Text {
+            text: root.label;
+            font-size: Theme.font-caption;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+    }
+}
+
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.border;
+}
+
+export component FieldLabel inherits Text {
+    font-size: Theme.font-caption;
+    color: Theme.text-secondary;
+}
+
+export component EmptyState inherits VerticalBox {
+    in property <string> icon-name: "device";
+    in property <string> title;
+    in property <string> body;
+    in property <string> action-text;
+    callback action;
+
+    spacing: Theme.space-3;
+    alignment: center;
+    padding: Theme.space-5;
+
+    HorizontalBox {
+        alignment: center;
+        Rectangle {
+            width: 56px;
+            height: 56px;
+            border-radius: Theme.radius-lg;
+            background: Theme.surface-muted;
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: root.icon-name;
+                size: 26px;
+                color: Theme.text-muted;
+            }
+        }
+    }
+
+    Text {
+        text: root.title;
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+        horizontal-alignment: center;
+    }
+
+    Text {
+        text: root.body;
+        font-size: Theme.font-small;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+    }
+
+    HorizontalBox {
+        alignment: center;
+        if root.action-text != "" : AppButton {
+            text: root.action-text;
+            primary: true;
+            clicked => { root.action(); }
+        }
+    }
+}
+
+// 通用对话框外壳：内容区可滚动，底部操作条固定在面板内。
+// 映射创建 / 接受 / 修改 / 删除 / 撤销与退出确认共用，避免固定高度把按钮挤出面板。
+export component DialogShell inherits Rectangle {
+    in property <bool> open;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> error;
+    in property <bool> busy: false;
+    in property <bool> danger: false;
+    in property <bool> tall: false;
+    in property <length> panel-height: 460px;
+    in property <string> confirm-text;
+    in property <string> cancel-text: "取消";
+    in property <bool> confirm-enabled: true;
+    callback cancel;
+    callback confirm;
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: Theme.scrim;
+    visible: root.open;
+    TouchArea { width: 100%; height: 100%; }
+
+    panel := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(parent.width - 32px, root.tall ? 620px : 460px);
+        height: min(parent.height - 40px, root.panel-height);
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: root.danger ? Theme.danger : Theme.border;
+        border-radius: Theme.radius-lg;
+
+        focus := FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape && !root.busy) {
+                    root.cancel();
+                    return accept;
+                }
+                return reject;
+            }
+
+            VerticalBox {
+                padding: Theme.dialog-padding;
+                spacing: Theme.space-3;
+
+                Text {
+                    text: root.title;
+                    font-size: Theme.font-heading;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+
+                if root.subtitle != "" : Text {
+                    text: root.subtitle;
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+
+                    VerticalBox {
+                        width: 100%;
+                        alignment: start;
+                        spacing: Theme.space-3;
+
+                        @children
+                    }
+                }
+
+                if root.error != "" : Notice {
+                    text: root.error;
+                    tone: 3;
+                }
+
+                footer := HorizontalBox {
+                    alignment: end;
+                    spacing: Theme.space-2;
+
+                    AppButton {
+                        text: root.cancel-text;
+                        enabled: !root.busy;
+                        clicked => { root.cancel(); }
+                    }
+                    AppButton {
+                        text: root.confirm-text;
+                        primary: !root.danger;
+                        danger: root.danger;
+                        enabled: !root.busy && root.confirm-enabled;
+                        clicked => { root.confirm(); }
+                    }
+                }
+            }
+        }
+    }
+}

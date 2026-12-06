@@ -55,6 +55,14 @@ pub struct PullProgress {
     pub total: u64,
     /// 本次续传起点。
     pub resumed_from: u64,
+    /// 当前文件在本次同步中的序号（0 起）；单文件拉取时为 0。
+    pub file_index: usize,
+    /// 本次同步需要传输的文件总数；0 表示未知（单文件拉取）。
+    pub files_total: usize,
+    /// 本次同步已完成的整体字节数（含当前文件）。
+    pub bytes_done: u64,
+    /// 本次同步需要传输的总字节数；0 表示未知（单文件拉取）。
+    pub bytes_total: u64,
 }
 
 /// 单个文件的拉取结果。
@@ -378,6 +386,10 @@ impl Engine {
             received: sink.received(),
             total: accept.total_size,
             resumed_from: accept.offset,
+            file_index: 0,
+            files_total: 0,
+            bytes_done: sink.received(),
+            bytes_total: 0,
         });
 
         loop {
@@ -404,6 +416,10 @@ impl Engine {
                 received: sink.received(),
                 total: accept.total_size,
                 resumed_from: accept.offset,
+                file_index: 0,
+                files_total: 0,
+                bytes_done: sink.received(),
+                bytes_total: 0,
             });
         }
 
@@ -656,6 +672,35 @@ impl Engine {
             })
             .map(|item| item.key.as_bytes().to_vec())
             .collect();
+        // 整体进度：只统计真正会写入文件的动作，目录创建不占文件数。
+        let transfer_bytes_total = plan
+            .items
+            .iter()
+            .filter(|item| !is_blocked_descendant(item.key.as_bytes(), &blocked))
+            .filter(|item| {
+                matches!(
+                    item.action,
+                    Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal
+                )
+            })
+            .filter_map(|item| item.remote.as_ref())
+            .filter(|remote| !remote.is_dir())
+            .map(|remote| remote.size)
+            .sum::<u64>();
+        let transfer_files_total = plan
+            .items
+            .iter()
+            .filter(|item| !is_blocked_descendant(item.key.as_bytes(), &blocked))
+            .filter(|item| {
+                matches!(
+                    item.action,
+                    Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal
+                )
+            })
+            .filter(|item| item.remote.as_ref().is_some_and(|remote| !remote.is_dir()))
+            .count();
+        let mut transfer_file_index = 0usize;
+        let mut transfer_bytes_done = 0u64;
         for item in &plan.items {
             if is_blocked_descendant(item.key.as_bytes(), &blocked) {
                 continue;
@@ -668,16 +713,30 @@ impl Engine {
                             .ok_or_else(|| EngineError::TransferState {
                                 detail: "Pull 条目缺少源端数据".to_owned(),
                             })?;
-                    self.pull_remote(
-                        session,
-                        mapping_id,
-                        &root,
-                        remote,
-                        log_id,
-                        progress,
-                        &mut summary,
-                    )
-                    .await?;
+                    {
+                        let mut wrapped = |update: PullProgress| {
+                            let mut update = update;
+                            update.file_index = transfer_file_index;
+                            update.files_total = transfer_files_total;
+                            update.bytes_done = transfer_bytes_done.saturating_add(update.received);
+                            update.bytes_total = transfer_bytes_total;
+                            progress(update);
+                        };
+                        self.pull_remote(
+                            session,
+                            mapping_id,
+                            &root,
+                            remote,
+                            log_id,
+                            &mut wrapped,
+                            &mut summary,
+                        )
+                        .await?;
+                    }
+                    if !remote.is_dir() {
+                        transfer_file_index = transfer_file_index.saturating_add(1);
+                        transfer_bytes_done = transfer_bytes_done.saturating_add(remote.size);
+                    }
                 }
                 Action::PullOverwrite | Action::PullAfterArchivingLocal => {
                     let remote =
@@ -693,16 +752,30 @@ impl Engine {
                             self.trash_local(mapping_id, &root, local, log_id, &mut summary)?;
                         }
                     }
-                    self.pull_remote(
-                        session,
-                        mapping_id,
-                        &root,
-                        remote,
-                        log_id,
-                        progress,
-                        &mut summary,
-                    )
-                    .await?;
+                    {
+                        let mut wrapped = |update: PullProgress| {
+                            let mut update = update;
+                            update.file_index = transfer_file_index;
+                            update.files_total = transfer_files_total;
+                            update.bytes_done = transfer_bytes_done.saturating_add(update.received);
+                            update.bytes_total = transfer_bytes_total;
+                            progress(update);
+                        };
+                        self.pull_remote(
+                            session,
+                            mapping_id,
+                            &root,
+                            remote,
+                            log_id,
+                            &mut wrapped,
+                            &mut summary,
+                        )
+                        .await?;
+                    }
+                    if !remote.is_dir() {
+                        transfer_file_index = transfer_file_index.saturating_add(1);
+                        transfer_bytes_done = transfer_bytes_done.saturating_add(remote.size);
+                    }
                     if matches!(item.class, DiffClass::Different(ChangeSide::Both)) {
                         summary.conflicts_resolved += 1;
                     }

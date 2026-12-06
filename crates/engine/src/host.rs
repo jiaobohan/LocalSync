@@ -352,6 +352,14 @@ pub struct ProgressView {
     pub total: u64,
     /// 续传起点。
     pub resumed_from: u64,
+    /// 当前文件序号（0 起）。
+    pub file_index: usize,
+    /// 本次同步文件总数；0 表示未知。
+    pub files_total: usize,
+    /// 本次同步已完成字节数。
+    pub bytes_done: u64,
+    /// 本次同步总字节数；0 表示未知。
+    pub bytes_total: u64,
 }
 
 /// 会话终局。
@@ -1027,6 +1035,10 @@ impl Host {
                 received: update.received,
                 total: update.total,
                 resumed_from: update.resumed_from,
+                file_index: update.file_index,
+                files_total: update.files_total,
+                bytes_done: update.bytes_done,
+                bytes_total: update.bytes_total,
             }));
         };
         let result = self

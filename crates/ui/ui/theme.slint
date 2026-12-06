@@ -1,70 +1,66 @@
-// M7f 视觉 token：颜色、间距、圆角、字号与卡片尺寸的单一来源。
+// 视觉 token 的单一来源：颜色、间距、圆角、字号与控件尺寸。
 //
-// 约定：
-// - 常规前景 / 背景 / 边框仍取自 Slint `Palette`，深浅色由控件库统一切换；
-// - 本文件只补 `Palette` 没有的语义色（危险、警告、遮罩）与所有尺寸 token；
-// - 界面里不再出现字面色值、`Npx` 间距或字号，避免两平台 / 两主题漂移。
-//
-// 字号层级对应关系（逻辑像素）：
-//   caption 11 < small 12 < body 13 < title 16 < heading 18 < dialog 20 < display 24。
-// 间距按 2px 起步，常规节奏为 4 / 6 / 8 / 12。
+// 设计方向：克制的文件工具。页面用暖灰背景，内容面用白色 / 深灰，
+// 强调色只用于主操作和选中状态；危险操作固定用 danger，成功状态固定用 success。
+// 深浅色都走同一组语义 token，界面里不再出现字面色值。
 
 import { Palette } from "std-widgets.slint";
 
 export global Theme {
-    // 语义色：只在深浅色两套取值，不在界面里重复写条件表达式。
-    out property <brush> danger: Palette.color-scheme == ColorScheme.dark ? #ff8a80 : #b3261e;
-    out property <brush> danger-soft: Palette.color-scheme == ColorScheme.dark ? #4a1f1d : #fde7e5;
-    out property <brush> warning: Palette.color-scheme == ColorScheme.dark ? #ffb74d : #a15c00;
-    out property <brush> scrim: #00000066;
+    // ---- 表面与文字 -------------------------------------------------
+    out property <brush> background: Palette.color-scheme == ColorScheme.dark ? #151514 : #f5f5f2;
+    out property <brush> surface: Palette.color-scheme == ColorScheme.dark ? #1e1e1c : #ffffff;
+    out property <brush> surface-muted: Palette.color-scheme == ColorScheme.dark ? #262624 : #f0f0ec;
+    out property <brush> surface-hover: Palette.color-scheme == ColorScheme.dark ? #2d2d2a : #e9e9e4;
+    out property <brush> surface-selected: Palette.color-scheme == ColorScheme.dark ? #17332e : #e6f4f1;
+    out property <brush> border: Palette.color-scheme == ColorScheme.dark ? #353532 : #e1e1db;
+    out property <brush> border-strong: Palette.color-scheme == ColorScheme.dark ? #4a4a45 : #c7c7bf;
+    out property <brush> text: Palette.color-scheme == ColorScheme.dark ? #f3f3ef : #1d1d1a;
+    out property <brush> text-secondary: Palette.color-scheme == ColorScheme.dark ? #b9b9b2 : #5d5d57;
+    out property <brush> text-muted: Palette.color-scheme == ColorScheme.dark ? #8d8d86 : #83837c;
 
-    // 间距。
-    out property <length> space-3xs: 1px;
+    // ---- 语义色 -----------------------------------------------------
+    out property <brush> accent: Palette.color-scheme == ColorScheme.dark ? #5eead4 : #0f766e;
+    out property <brush> accent-strong: Palette.color-scheme == ColorScheme.dark ? #99f6e4 : #115e59;
+    out property <brush> accent-soft: Palette.color-scheme == ColorScheme.dark ? #12332f : #e6f4f1;
+    out property <brush> accent-foreground: Palette.color-scheme == ColorScheme.dark ? #052e2a : #ffffff;
+    out property <brush> success: Palette.color-scheme == ColorScheme.dark ? #4ade80 : #067647;
+    out property <brush> success-soft: Palette.color-scheme == ColorScheme.dark ? #102a1c : #e7f6ee;
+    out property <brush> warning: Palette.color-scheme == ColorScheme.dark ? #fbbf24 : #a15c00;
+    out property <brush> warning-soft: Palette.color-scheme == ColorScheme.dark ? #2e2210 : #fff4e5;
+    out property <brush> danger: Palette.color-scheme == ColorScheme.dark ? #fda29b : #b42318;
+    out property <brush> danger-strong: Palette.color-scheme == ColorScheme.dark ? #fecaca : #7a1a12;
+    out property <brush> danger-soft: Palette.color-scheme == ColorScheme.dark ? #3a1615 : #fdecea;
+    out property <brush> danger-foreground: Palette.color-scheme == ColorScheme.dark ? #2a0a08 : #ffffff;
+    out property <brush> scrim: Palette.color-scheme == ColorScheme.dark ? #000000a6 : #00000066;
+
+    // ---- 间距：4 / 8 / 12 / 16 / 24 / 32 ---------------------------
     out property <length> space-2xs: 2px;
-    out property <length> space-xs: 3px;
-    out property <length> space-sm: 4px;
-    out property <length> space-md: 6px;
-    out property <length> space-lg: 8px;
-    out property <length> space-xl: 10px;
-    out property <length> space-2xl: 12px;
-    out property <length> space-3xl: 16px;
-    out property <length> space-4xl: 20px;
-    out property <length> space-5xl: 24px;
+    out property <length> space-1: 4px;
+    out property <length> space-2: 8px;
+    out property <length> space-3: 12px;
+    out property <length> space-4: 16px;
+    out property <length> space-5: 24px;
 
-    // 圆角与描边。
-    out property <length> radius-sm: 4px;
-    out property <length> radius-md: 6px;
-    out property <length> radius-lg: 8px;
-    out property <length> radius-pill: 9px;
-    out property <length> border-hairline: 1px;
-    out property <length> border-emphasis: 2px;
-    out property <length> control-height: 32px;
+    // ---- 圆角 -------------------------------------------------------
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 10px;
+    out property <length> radius-lg: 14px;
+    out property <length> radius-pill: 999px;
 
-    // 字号层级。
-    out property <length> font-caption: 11px;
-    out property <length> font-small: 12px;
-    out property <length> font-body: 13px;
+    // ---- 字号：12 / 13 / 14 / 16 / 20 / 28 / 44 --------------------
+    out property <length> font-caption: 12px;
+    out property <length> font-small: 13px;
+    out property <length> font-body: 14px;
     out property <length> font-title: 16px;
-    out property <length> font-heading: 18px;
-    out property <length> font-dialog: 20px;
-    out property <length> font-display: 24px;
+    out property <length> font-heading: 20px;
     out property <length> font-pair-code: 44px;
-    out property <length> pair-code-tracking: 6px;
 
-    // 列表卡片与对话框尺寸：紧凑布局复用同一组值。
-    out property <length> device-card-height: 128px;
-    out property <length> device-card-height-compact: 112px;
-    out property <length> published-card-height: 96px;
-    out property <length> peer-card-height: 98px;
-    out property <length> peer-card-height-compact: 80px;
-    out property <length> trusted-card-height: 72px;
-    out property <length> trusted-card-height-compact: 60px;
-    out property <length> mapping-card-height: 88px;
-    out property <length> mapping-card-height-compact: 72px;
-    out property <length> preview-row-height: 44px;
-    out property <length> trash-card-height: 72px;
-    out property <length> conflict-card-height: 100px;
-    out property <length> dialog-padding: 20px;
-    out property <length> dialog-panel-height: 360px;
-    out property <length> pairing-panel-height: 300px;
+    // ---- 控件与行高 -------------------------------------------------
+    out property <length> control-height: 34px;
+    out property <length> control-height-sm: 28px;
+    out property <length> preview-row-height: 38px;
+    out property <length> page-padding: 24px;
+    out property <length> page-padding-mobile: 16px;
+    out property <length> dialog-padding: 24px;
 }

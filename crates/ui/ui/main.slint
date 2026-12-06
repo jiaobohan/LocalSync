@@ -1,21 +1,20 @@
-// 设备中心界面：已连接设备 → 设备详情（对方公开目录 / 本机目录）→
-// 目录同步详情（双方状态、差异预演、冲突与执行）；本机页管理公开目录；
-// 发现页负责发现、配对与连接；回收站独立保留。
+// LocalSync 主界面。
 //
-// 线程模型：Slint 在主线程；`HostHandle` 自带宿主线程与 tokio 运行时。
-// UI 用 100ms 定时器非阻塞取事件，不直接接触引擎或会话。
-//
-// 视觉约定：颜色 / 间距 / 圆角 / 字号只来自 `Theme`（常规色再取 `Palette`），
-// 避免深色模式下硬编码色失配。窗口用 `preferred-*` 而不是 `width` / `height`，
-// 否则 Slint 会把窗口锁成固定尺寸。
+// 信息架构：设备（已连接设备 → 共享目录 → 同步详情）为主动线；
+// 发现页负责添加设备与配对；本机页管理身份与共享目录；回收站独立保留。
+// 视觉 token 在 theme.slint，通用控件在 components.slint。
 
-import { VerticalBox, HorizontalBox, Button, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { VerticalBox, HorizontalBox, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import {
+    AppButton, Badge, Card, ClickableCard, DialogShell, Divider, EmptyState, FieldLabel,
+    Icon, NavTab, Notice, Segmented, StatChip,
+} from "components.slint";
 import { Theme } from "theme.slint";
 
 export struct ConnectedRow {
-    // 完整设备 ID（十六进制），用于选择详情。
     peer: string,
     title: string,
+    initial: string,
     id: string,
     addr: string,
     direction: string,
@@ -25,16 +24,17 @@ export struct ConnectedRow {
 }
 
 export struct PeerRow {
-    // 16 位十六进制设备 ID 前缀，用于 `HostTarget::parse`。
     prefix: string,
     title: string,
     host: string,
     addresses: string,
     trusted: bool,
+    online: bool,
+    action: string,
+    state: string,
 }
 
 export struct TrustedRow {
-    // 16 位十六进制设备 ID 前缀；对端已发现时可直接拨号。
     prefix: string,
     title: string,
     id: string,
@@ -46,12 +46,12 @@ export struct TrustedRow {
 
 export struct MappingRow {
     id: string,
-    // 设备详情里是「对方公开 / 本机公开」，本机页里是对端设备名。
     title: string,
-    // 本机目录（待接受时为空）。
+    role: string,
     root: string,
     meta: string,
     state: string,
+    tech: string,
     selected: bool,
 }
 
@@ -60,6 +60,10 @@ export struct PreviewRow {
     detail: string,
     size: string,
     warning: bool,
+    filter: int,
+    conflict-index: int,
+    choice: int,
+    is-dir: bool,
 }
 
 export struct TrashRow {
@@ -75,14 +79,25 @@ export struct ConflictRow {
     choice: int,
 }
 
+export struct SummaryStat {
+    value: string,
+    label: string,
+    tone: int,
+}
+
+export struct DirRow {
+    name: string,
+    path: string,
+    parent: bool,
+}
+
 export component MainWindow inherits Window {
     title: "LocalSync";
-    // 手机端由系统窗口决定尺寸，不套用桌面的最小 / 首选尺寸。
-    preferred-width: root.mobile ? 360px : 900px;
-    preferred-height: root.mobile ? 760px : 600px;
+    preferred-width: root.mobile ? 360px : 960px;
+    preferred-height: root.mobile ? 760px : 640px;
     min-width: root.mobile ? 0px : 640px;
     min-height: root.mobile ? 0px : 420px;
-    background: Palette.background;
+    background: Theme.background;
 
     in property <string> device-id: "—";
     in property <string> device-id-full: "";
@@ -91,32 +106,38 @@ export component MainWindow inherits Window {
     in property <int> mapping-count: 0;
     in property <string> status: "正在启动……";
     in property <bool> status-error: false;
+    in property <int> status-kind: 0;
     in property <bool> connected: false;
     in property <string> connected-name: "";
+    in property <string> connected-addr: "";
+    in property <string> session-direction: "";
     in property <bool> outbound: false;
     in property <bool> connecting: false;
-    // 由 Rust 按窗口逻辑尺寸维护；避免在布局内部绑定 root.height 造成循环。
     in property <bool> compact: false;
-    // Android 窄屏：列表与详情切换为单栏（M8b）。
+    /// 窗口高度不足 560：预演头部收起筛选与提示行，把空间留给差异列表。
+    in property <bool> short: false;
+    in property <bool> narrow: false;
     in property <bool> mobile: false;
+    in property <string> toast: "";
+    in property <bool> toast-error: false;
+    // 任务栏恢复后强制整窗脏区：极低透明度的全屏矩形，只用于触发重绘。
+    in property <float> repaint-pulse: 0.0;
+
     in property <[PeerRow]> peers;
     in property <[TrustedRow]> trusted;
     in property <[ConnectedRow]> devices;
 
     // 页签：0 = 设备，1 = 本机，2 = 发现，3 = 回收站。
     in property <int> tab: 0;
-    // 空公开目录页布局回归测试：标题行不能把「公开新目录」按钮撑高。
-    out property <length> create-button-height: 0px;
-    // 回收站页内提示（入站服务期间刷新不可用）：不占用全局状态行。
+    out property <length> create-button-height: Theme.control-height;
     in property <string> trash-notice: "";
 
     property <bool> actions-enabled: !root.pairing && !root.connected && !root.connecting;
     out property <bool> mapping-actions-enabled: (!root.connected || root.outbound) && !root.syncing && !root.previewing;
-    property <brush> error-color: Theme.danger;
-    property <brush> warning-color: Theme.warning;
-    property <brush> status-color: root.status-error ? root.error-color : Palette.accent-background;
+    property <length> page-pad: root.mobile || root.narrow ? Theme.page-padding-mobile : Theme.page-padding;
+    property <bool> single-pane: root.mobile || root.narrow;
 
-    // 设备详情：选中一台已连接（或刚断开）的设备。
+    // 设备详情。
     in property <string> selected-device: "";
     in property <string> peer-title: "";
     in property <string> peer-id: "";
@@ -126,15 +147,16 @@ export component MainWindow inherits Window {
     in property <bool> peer-outbound: false;
     in property <string> peer-hint: "";
     in property <int> peer-mapping-count: 0;
-    // 设备详情中的目录映射（已按设备过滤）；本机页的公开目录另用 published。
     in property <[MappingRow]> mappings;
     in property <[MappingRow]> published;
     in property <[string]> trusted-names;
     in property <string> selected-mapping: "";
     in property <string> selected-title: "";
+    in property <string> selected-role: "";
     in property <string> selected-root: "";
     in property <string> selected-peer-dir: "";
     in property <string> selected-meta: "";
+    in property <string> selected-tech: "";
     in property <string> selected-state: "";
     in property <bool> selected-pending: false;
     in property <bool> selected-ready: false;
@@ -144,41 +166,54 @@ export component MainWindow inherits Window {
     in property <string> selected-hint: "";
     in-out property <int> sync-mode-index: 0;
     in property <bool> previewing: false;
-    // 供 Rust 在主题变化时同步原生标题栏（Windows DWM）。
     out property <bool> dark-theme: Palette.color-scheme == ColorScheme.dark;
 
-    // 预演与同步。
+    // 预演。
     in property <bool> preview-open: false;
     in property <string> preview-title: "";
     in property <string> preview-mode: "";
-    // 统计合并为单行；完整分类（含未列出的一致项）放在悬停提示里。
     in property <string> preview-counts: "";
     in property <string> preview-counts-detail: "";
     in property <string> preview-warning: "";
     in property <bool> can-execute: false;
+    in property <string> can-execute-reason: "";
     in property <bool> syncing: false;
     in property <float> progress: 0;
     in property <string> progress-label: "";
+    in property <string> progress-count: "";
+    in property <string> progress-bytes: "";
+    in property <string> progress-speed: "";
+    in property <string> progress-eta: "";
     in property <bool> summary-open: false;
     in property <string> summary-text: "";
+    in property <string> summary-title: "";
+    in property <string> summary-subtitle: "";
+    in property <int> summary-tone: 0;
+    in property <[SummaryStat]> summary-stats;
     in property <[PreviewRow]> preview-items;
-    // 布局回归：预演头部高度、详情视口高度与留给差异列表的空间。
-    // 900×600 下要求至少 5 行可见（行距 = preview-row-height + space-sm）。
+    in-out property <int> preview-filter: 0;
+    in property <[string]> preview-filters;
+    in property <string> preview-total: "";
+    in property <string> preview-same: "";
+    // 布局回归：头部高度、列表高度与行距。
     out property <length> preview-header-height: 0px;
     out property <length> detail-viewport-height: 0px;
-    out property <length> preview-list-space: max(0px, root.detail-viewport-height - root.preview-header-height);
-    out property <length> preview-row-pitch: Theme.preview-row-height + Theme.space-sm;
-    // 严格删除 / 冲突用危险色，其余提醒用警告色。
+    out property <length> content-height: 0px;
+    out property <length> preview-list-space: 0px;
+    out property <length> preview-footer-height: 0px;
+    out property <length> preview-pane-height: 0px;
+    out property <length> preview-row-pitch: Theme.preview-row-height + Theme.space-2xs;
     property <bool> preview-danger: root.needs-delete-confirm;
+    in property <bool> tech-open: false;
 
-    // 冲突处理。
+    // 冲突。
     in property <bool> conflict-dialog-open: false;
     in property <[ConflictRow]> conflicts;
     in property <int> conflict-total: 0;
     in property <int> conflict-chosen: 0;
     in property <int> conflict-draft-chosen: 0;
 
-    // 严格删除确认（G3）。
+    // 严格删除。
     in property <bool> needs-delete-confirm: false;
     in property <bool> delete-dialog-open: false;
     in property <string> delete-hint: "";
@@ -187,7 +222,7 @@ export component MainWindow inherits Window {
     // 回收站。
     in property <[TrashRow]> trash;
 
-    // 映射对话框：创建 / 接受 / 修改本机目录 / 删除 / 撤销授权。
+    // 映射对话框。
     in-out property <string> dialog: "";
     in-out property <string> dialog-title: "";
     in-out property <string> dialog-hint: "";
@@ -196,24 +231,37 @@ export component MainWindow inherits Window {
     in-out property <string> mapping-root: "";
     in-out property <int> create-peer-index: 0;
     in-out property <int> create-mode-index: 0;
-    property <string> dialog-confirm-label: root.dialog == "create" ? "公开"
-        : root.dialog == "accept" ? "接受"
-        : root.dialog == "change-root" ? "修改"
-        : root.dialog == "delete" ? "删除映射"
+    property <string> dialog-confirm-label: root.dialog == "create" ? "共享"
+        : root.dialog == "accept" ? "接受共享"
+        : root.dialog == "change-root" ? "保存"
+        : root.dialog == "delete" ? "停止共享"
         : root.dialog == "revoke" ? "撤销授权"
         : "确定";
+    property <bool> dialog-confirm-enabled: !root.dialog-busy
+        && (root.dialog != "create" || root.trusted-names.length > 0)
+        && ((root.dialog != "create" && root.dialog != "accept" && root.dialog != "change-root") || root.mapping-root != "");
 
-    // 配对浮层：`pair-code` 为空时表示还在等对端派生短码。
+    // 配对。
     in property <bool> pairing: false;
     in property <string> pair-title: "配对新设备";
     in property <string> pair-code: "";
     in property <string> pair-hint: "";
     in property <bool> pair-busy: false;
-    // 等待对端模式下失败时保持浮层，可继续等待或取消；主动拨号失败则关闭。
     in property <bool> pair-wait-mode: false;
     in property <bool> pair-cancelling: false;
 
-    callback quit();
+    // 目录选择器（Android / 测试后端走内置浏览器；桌面走系统对话框）。
+    in property <bool> picker-open: false;
+    in property <string> picker-title: "选择目录";
+    in property <string> picker-path: "";
+    in property <string> picker-error: "";
+    in property <[DirRow]> picker-entries;
+    // 退出确认。
+    in property <bool> quit-confirm-open: false;
+
+    callback request-quit();
+    callback confirm-quit();
+    callback cancel-quit();
     callback connect-peer(prefix: string, title: string);
     callback connect-trusted(prefix: string, addr: string, title: string);
     callback pair-peer(prefix: string, title: string);
@@ -227,6 +275,7 @@ export component MainWindow inherits Window {
     callback select-mapping(id: string);
     callback clear-mapping-selection();
     callback preview-mapping();
+    callback accept-mapping();
     callback execute-sync();
     callback leave-preview();
     callback edit-mapping-root(id: string);
@@ -242,96 +291,185 @@ export component MainWindow inherits Window {
     callback conflict-dialog-cancel();
     callback delete-dialog-confirm();
     callback delete-dialog-cancel();
+    callback preview-filter-changed(index: int);
+    callback toggle-tech();
+    callback browse-directory();
+    callback picker-browse(path: string);
+    callback picker-select();
+    callback picker-cancel();
 
-    // ------------------------------------------------------------------
-    // 顶部：标题、页签、状态行
-    // ------------------------------------------------------------------
     VerticalBox {
-        HorizontalBox {
-            padding-left: root.mobile ? Theme.space-lg : Theme.space-3xl;
-            padding-right: root.mobile ? Theme.space-lg : Theme.space-3xl;
-            padding-top: Theme.space-lg;
-            padding-bottom: Theme.space-lg;
-            spacing: Theme.space-lg;
-
-            if !root.mobile : Text {
-                text: "LocalSync";
-                font-size: Theme.font-title;
-                font-weight: 700;
-                color: Palette.foreground;
-                vertical-alignment: center;
-            }
+        // ------------------------------------------------------------------
+        // 页头
+        // ------------------------------------------------------------------
+        Rectangle {
+            height: root.mobile ? 52px + root.safe-area-insets.top : 64px;
+            background: Theme.surface;
 
             Rectangle {
-                horizontal-stretch: 1;
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: Theme.border;
             }
 
             HorizontalBox {
-                spacing: Theme.space-sm;
-                Button {
-                    text: "设备";
-                    primary: root.tab == 0;
-                    enabled: !root.syncing && !root.previewing;
-                    clicked => { root.switch-tab(0); }
-                }
-                Button {
-                    text: "本机";
-                    primary: root.tab == 1;
-                    enabled: !root.syncing && !root.previewing;
-                    clicked => { root.switch-tab(1); }
-                }
-                Button {
-                    text: "发现";
-                    primary: root.tab == 2;
-                    enabled: !root.syncing && !root.previewing;
-                    clicked => { root.switch-tab(2); }
-                }
-                Button {
-                    text: "回收站";
-                    primary: root.tab == 3;
-                    enabled: !root.syncing && !root.previewing;
-                    clicked => { root.switch-tab(3); }
-                }
-            }
+                padding-left: root.page-pad;
+                padding-right: root.page-pad;
+                padding-top: root.mobile ? root.safe-area-insets.top : 0px;
+                spacing: Theme.space-2;
 
-            if !root.mobile : Button {
-                text: "退出";
-                clicked => { root.quit(); }
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.accent;
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "sync";
+                        size: 18px;
+                        color: Theme.accent-foreground;
+                    }
+                }
+
+                Text {
+                    text: "LocalSync";
+                    font-size: Theme.font-title;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                if !root.mobile && !root.narrow : Text {
+                    text: "局域网点对点同步";
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                if !root.mobile : HorizontalBox {
+                    spacing: 2px;
+                    alignment: end;
+                    NavTab {
+                        text: "设备";
+                        selected: root.tab == 0;
+                        enabled: !root.syncing && !root.previewing;
+                        clicked => { root.switch-tab(0); }
+                    }
+                    NavTab {
+                        text: "发现";
+                        selected: root.tab == 2;
+                        enabled: !root.syncing && !root.previewing;
+                        clicked => { root.switch-tab(2); }
+                    }
+                    NavTab {
+                        text: "本机";
+                        selected: root.tab == 1;
+                        enabled: !root.syncing && !root.previewing;
+                        clicked => { root.switch-tab(1); }
+                    }
+                    NavTab {
+                        text: "回收站";
+                        selected: root.tab == 3;
+                        enabled: !root.syncing && !root.previewing;
+                        clicked => { root.switch-tab(3); }
+                    }
+                }
+
+                if root.mobile && root.connected : Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.success;
+                }
             }
         }
 
-        Rectangle {
-            height: Theme.border-hairline;
-            background: Palette.border;
+        // ------------------------------------------------------------------
+        // 连接条 / 页内通知
+        // ------------------------------------------------------------------
+        if root.connected : Rectangle {
+            height: 40px;
+            background: Theme.surface-muted;
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalBox {
+                padding-left: root.page-pad;
+                padding-right: root.page-pad;
+                spacing: Theme.space-2;
+
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.success;
+                }
+                Text {
+                    text: "已连接 " + root.connected-name;
+                    font-size: Theme.font-small;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                if root.session-direction != "" : Badge {
+                    text: root.session-direction;
+                    tone: root.outbound ? 1 : 3;
+                }
+                if root.connected-addr != "" : Text {
+                    text: root.connected-addr;
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                    overflow: elide;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                AppButton {
+                    text: "断开";
+                    small: true;
+                    ghost: true;
+                    enabled: !root.syncing;
+                    clicked => { root.disconnect(); }
+                }
+            }
         }
 
-        HorizontalBox {
-            padding-left: Theme.space-3xl;
-            padding-right: Theme.space-3xl;
-            padding-top: Theme.space-md;
-            padding-bottom: Theme.space-md;
-            spacing: Theme.space-lg;
-            Text {
-                text: root.status;
-                color: root.status-color;
-                wrap: word-wrap;
-                horizontal-stretch: 1;
-            }
-            if root.connected : Button {
-                text: "断开";
-                clicked => { root.disconnect(); }
+        if root.connected && !root.outbound : Rectangle {
+            height: 2px;
+            background: Theme.warning;
+            opacity: 0.4;
+        }
+
+        if root.status != "" && (root.status-kind >= 2 || (root.tab == 2 && !root.connected && root.status-kind == 0)) : Rectangle {
+            background: Theme.background;
+            HorizontalBox {
+                padding-left: root.page-pad;
+                padding-right: root.page-pad;
+                padding-top: Theme.space-2;
+                padding-bottom: 0px;
+
+                Notice {
+                    text: root.status;
+                    tone: root.status-error ? 3 : root.status-kind;
+                    horizontal-stretch: 1;
+                }
             }
         }
 
-        // 页签内容容器：包一层可伸展容器，条件元素才会真正参与竖直伸展，
-        // ScrollView / ListView 也才能拿到有界视口。
+        // ------------------------------------------------------------------
+        // 页签内容
+        // ------------------------------------------------------------------
         tabs-viewport := VerticalBox {
             vertical-stretch: 1;
             horizontal-stretch: 1;
-            changed height => { root.detail-viewport-height = self.height; }
+            changed height => { root.detail-viewport-height = self.height; root.content-height = self.height; }
 
             // ==============================================================
-            // 0. 设备：已连接设备列表 / 设备详情
+            // 0. 设备
             // ==============================================================
             if root.tab == 0 : VerticalBox {
                 vertical-stretch: 1;
@@ -339,147 +477,122 @@ export component MainWindow inherits Window {
                 spacing: 0px;
 
                 if root.selected-device == "" : VerticalBox {
-                    padding-left: Theme.space-3xl;
-                    padding-right: Theme.space-3xl;
-                    padding-top: Theme.space-lg;
-                    padding-bottom: Theme.space-3xl;
-                    spacing: Theme.space-lg;
                     vertical-stretch: 1;
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: Theme.space-5;
+                    padding-bottom: Theme.space-4;
+                    spacing: Theme.space-4;
 
                     HorizontalBox {
-                        spacing: Theme.space-lg;
+                        spacing: Theme.space-2;
                         Text {
-                            text: "已连接的设备";
-                            font-size: Theme.font-title;
+                            text: "设备";
+                            font-size: Theme.font-heading;
                             font-weight: 600;
-                            color: Palette.foreground;
-                            vertical-alignment: center;
+                            color: Theme.text;
                         }
-                        Text {
+                        Badge {
                             text: "\{root.devices.length}";
-                            font-size: Theme.font-title;
-                            font-weight: 600;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            vertical-alignment: center;
+                            tone: 0;
                         }
-                        Rectangle {
-                            horizontal-stretch: 1;
-                        }
-                        Button {
-                            text: "发现新设备";
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.devices.length > 0 : AppButton {
+                            text: "添加设备";
+                            primary: true;
                             enabled: !root.syncing && !root.previewing;
                             clicked => { root.switch-tab(2); }
                         }
                     }
 
-                    if root.devices.length == 0 : VerticalBox {
-                        spacing: Theme.space-lg;
-                        vertical-stretch: 1;
-                        alignment: center;
-                        Text {
-                            text: "还没有已连接的设备。";
-                            color: Palette.foreground;
-                            font-size: Theme.font-body;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            text: "在「发现」页让两台设备在同一 WiFi 下互相发现并连接；配对只需一次，之后可直接连接。";
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            font-size: Theme.font-small;
-                            wrap: word-wrap;
-                            horizontal-alignment: center;
-                        }
-                        HorizontalBox {
-                            alignment: center;
-                            Button {
-                                text: "去发现设备";
-                                primary: true;
-                                clicked => { root.switch-tab(2); }
-                            }
-                        }
+                    Text {
+                        text: "同一 WiFi 下自动发现；配对只需一次，之后可直接连接。";
+                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    if root.devices.length == 0 : EmptyState {
+                        icon-name: "device";
+                        title: "连接第一台设备";
+                        body: "让另一台设备在同一 WiFi 下运行 LocalSync，然后在这里添加设备并核对 6 位短码。";
+                        action-text: "添加设备";
+                        action => { root.switch-tab(2); }
                     }
 
                     if root.devices.length > 0 : ListView {
+                        vertical-stretch: 1;
                         for device in root.devices : VerticalBox {
-                            padding-bottom: Theme.space-lg;
-                            Rectangle {
-                                // 内容四行 + 内边距，任何缩放下都不压边框。
-                                height: root.compact ? Theme.device-card-height-compact : Theme.device-card-height;
-                                background: Palette.alternate-background;
-                                border-width: Theme.border-hairline;
-                                border-color: Palette.border;
-                                border-radius: Theme.radius-md;
-
-                                TouchArea {
-                                    width: 100%;
-                                    height: 100%;
-                                    enabled: !root.previewing && !root.syncing;
-                                    clicked => { root.select-device(device.peer); }
-                                }
+                            padding-bottom: Theme.space-3;
+                            ClickableCard {
+                                width: 100%;
+                                min-height: root.compact ? 76px : 88px;
+                                label: device.title;
+                                enabled: !root.previewing && !root.syncing;
+                                clicked => { root.select-device(device.peer); }
 
                                 HorizontalBox {
-                                    padding: Theme.space-xl;
-                                    spacing: Theme.space-xl;
+                                    padding: Theme.space-4;
+                                    spacing: Theme.space-3;
+
+                                    Rectangle {
+                                        width: 42px;
+                                        height: 42px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.accent-soft;
+                                        Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: device.initial;
+                                            font-size: Theme.font-title;
+                                            font-weight: 600;
+                                            color: Theme.accent;
+                                            horizontal-alignment: center;
+                                            }
+                                    }
 
                                     VerticalBox {
                                         horizontal-stretch: 1;
-                                        spacing: Theme.space-xs;
-
+                                        spacing: 3px;
                                         HorizontalBox {
-                                            spacing: Theme.space-md;
+                                            spacing: Theme.space-2;
                                             Text {
                                                 text: device.title;
                                                 font-weight: 600;
                                                 font-size: Theme.font-body;
-                                                color: Palette.foreground;
+                                                color: Theme.text;
                                                 overflow: elide;
                                                 horizontal-stretch: 1;
                                             }
-                                            Rectangle {
-                                                height: 18px;
-                                                width: 64px;
-                                                border-radius: Theme.radius-pill;
-                                                background: device.outbound ? Palette.accent-background : Theme.warning;
-                                                Text {
-                                                    width: 100%;
-                                                    height: 100%;
-                                                    text: device.outbound ? "已连接" : "对端发起";
-                                                    font-size: Theme.font-caption;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                    color: device.outbound ? Palette.accent-foreground : Palette.background;
-                                                }
+                                            Badge {
+                                                text: device.direction;
+                                                tone: device.outbound ? 1 : 3;
                                             }
                                         }
                                         Text {
-                                            text: device.id + " · " + device.addr;
+                                            text: device.addr;
                                             font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.7;
+                                            color: Theme.text-secondary;
                                             overflow: elide;
                                         }
                                         Text {
-                                            text: device.direction + " · " + device.mappings;
+                                            text: device.mappings;
                                             font-size: Theme.font-caption;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
+                                            color: Theme.text-muted;
                                             overflow: elide;
                                         }
-                                        if device.hint != "" : Text {
+                                        if device.hint != "" && !root.compact : Text {
                                             text: device.hint;
                                             font-size: Theme.font-caption;
-                                            color: root.warning-color;
+                                            color: Theme.warning;
                                             overflow: elide;
                                         }
                                     }
 
-                                    Text {
-                                        text: "查看目录 ›";
-                                        color: Palette.accent-background;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
+                                    Icon {
+                                        name: "chevron-right";
+                                        size: 18px;
+                                        color: Theme.text-muted;
                                     }
                                 }
                             }
@@ -490,110 +603,87 @@ export component MainWindow inherits Window {
                 if root.selected-device != "" : HorizontalBox {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
-                    spacing: Theme.space-2xl;
+                    spacing: 0px;
 
-                    // 左侧：设备信息 + 该设备的目录映射。
-                    if !root.mobile || root.selected-mapping == "" : VerticalBox {
-                        min-width: root.mobile ? 0px : 280px;
-                        max-width: root.mobile ? 10000px : 280px;
-                        horizontal-stretch: root.mobile ? 1 : 0;
-                        padding-left: Theme.space-3xl;
-                        padding-top: Theme.space-lg;
-                        spacing: Theme.space-md;
+                    // 左栏：设备信息 + 共享目录列表。
+                    if !root.single-pane || root.selected-mapping == "" : VerticalBox {
+                        min-width: root.single-pane ? 0px : 300px;
+                        max-width: root.single-pane ? 10000px : 300px;
+                        horizontal-stretch: root.single-pane ? 1 : 0;
+                        padding-left: root.page-pad;
+                        padding-top: Theme.space-3;
+                        padding-bottom: Theme.space-3;
+                        spacing: Theme.space-2;
 
                         HorizontalBox {
-                            spacing: Theme.space-md;
-                            Button {
+                            spacing: Theme.space-2;
+                            AppButton {
                                 text: "‹ 设备";
+                                small: true;
+                                ghost: true;
                                 enabled: !root.previewing && !root.syncing;
                                 clicked => { root.clear-device-selection(); }
                             }
                             Text {
                                 text: root.peer-title;
-                                font-size: Theme.font-title;
+                                font-size: Theme.font-heading;
                                 font-weight: 600;
-                                color: Palette.foreground;
+                                color: Theme.text;
                                 overflow: elide;
                                 horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-                            Rectangle {
-                                height: 18px;
-                                width: 52px;
-                                border-radius: Theme.radius-pill;
-                                background: root.peer-online ? Palette.accent-background : transparent;
-                                border-width: root.peer-online ? 0px : Theme.border-hairline;
-                                border-color: Palette.border;
-                                Text {
-                                    width: 100%;
-                                    height: 100%;
-                                    text: root.peer-online ? "在线" : "离线";
-                                    font-size: Theme.font-caption;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    color: root.peer-online ? Palette.accent-foreground : Palette.foreground;
                                 }
+                            Badge {
+                                text: root.peer-online ? "在线" : "离线";
+                                tone: root.peer-online ? 2 : 0;
                             }
                         }
 
                         Text {
+                            text: root.peer-addr;
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                        Text {
                             text: root.peer-id;
                             font-size: Theme.font-caption;
-                            color: Palette.foreground;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                             overflow: elide;
                             Tooltip {
                                 VerticalBox {
                                     Text {
                                         text: root.peer-id-full;
-                                        color: Palette.foreground;
+                                        color: Theme.text;
                                         font-size: Theme.font-small;
                                     }
                                 }
                             }
                         }
-                        if root.peer-addr != "" : Text {
-                            text: root.peer-addr;
-                            font-size: Theme.font-caption;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            overflow: elide;
-                        }
-                        if root.peer-hint != "" : Text {
+                        if root.peer-hint != "" : Notice {
                             text: root.peer-hint;
-                            font-size: Theme.font-caption;
-                            color: root.warning-color;
-                            wrap: word-wrap;
+                            tone: 2;
                         }
 
-                        Rectangle {
-                            height: Theme.border-hairline;
-                            background: Palette.border;
-                        }
+                        Divider { }
 
                         HorizontalBox {
-                            spacing: Theme.space-md;
+                            spacing: Theme.space-2;
                             Text {
-                                text: "目录映射";
+                                text: "共享目录";
                                 font-size: Theme.font-small;
                                 font-weight: 600;
-                                color: Palette.foreground;
+                                color: Theme.text;
                                 horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-                            Text {
+                                }
+                            Badge {
                                 text: "\{root.peer-mapping-count}";
-                                font-size: Theme.font-small;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                                vertical-alignment: center;
+                                tone: 0;
                             }
                         }
 
                         if root.mappings.length == 0 : Text {
-                            text: "该设备还没有公开目录。对方公开目录后，会在这里出现「待接受」项。";
-                            color: Palette.foreground;
-                            opacity: 0.6;
+                            text: "还没有共享目录。对方共享目录后，会在这里出现「待接受」项。";
+                            color: Theme.text-secondary;
                             font-size: Theme.font-small;
                             wrap: word-wrap;
                             vertical-stretch: 1;
@@ -601,70 +691,50 @@ export component MainWindow inherits Window {
                         }
 
                         if root.mappings.length > 0 : ListView {
+                            vertical-stretch: 1;
                             for mapping in root.mappings : VerticalBox {
-                                padding-bottom: Theme.space-md;
-                                Rectangle {
-                                    height: root.compact ? Theme.mapping-card-height-compact : Theme.mapping-card-height;
-                                    background: Palette.alternate-background;
-                                    border-width: mapping.selected ? Theme.border-emphasis : Theme.border-hairline;
-                                    border-color: mapping.selected ? Palette.accent-background : Palette.border;
-                                    border-radius: Theme.radius-md;
-
-                                    TouchArea {
-                                        width: 100%;
-                                        height: 100%;
-                                        enabled: !root.previewing && !root.syncing;
-                                        clicked => { root.select-mapping(mapping.id); }
-                                    }
+                                padding-bottom: Theme.space-2;
+                                ClickableCard {
+                                    width: 100%;
+                                    min-height: 76px;
+                                    selected: mapping.selected;
+                                    label: mapping.title;
+                                    enabled: !root.previewing && !root.syncing;
+                                    clicked => { root.select-mapping(mapping.id); }
 
                                     VerticalBox {
-                                        padding: Theme.space-lg;
-                                        spacing: Theme.space-2xs;
-
+                                        padding: Theme.space-3;
+                                        spacing: 3px;
                                         HorizontalBox {
-                                            spacing: Theme.space-md;
+                                            spacing: Theme.space-2;
                                             Text {
                                                 text: mapping.title;
                                                 font-weight: 600;
-                                                color: Palette.foreground;
+                                                color: Theme.text;
                                                 overflow: elide;
                                                 horizontal-stretch: 1;
                                             }
-                                            Text {
+                                            Badge {
                                                 text: mapping.state;
-                                                font-size: Theme.font-caption;
-                                                color: mapping.state == "已就绪" || mapping.state == "已公开" ? Palette.accent-background : Palette.foreground;
-                                                opacity: mapping.state == "已就绪" || mapping.state == "已公开" ? 1 : 0.6;
-                                                vertical-alignment: center;
+                                                tone: mapping.state == "已就绪" || mapping.state == "已共享" ? 2 : 0;
                                             }
                                         }
                                         Text {
+                                            text: mapping.role;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-secondary;
+                                            overflow: elide;
+                                        }
+                                        Text {
                                             text: mapping.root;
-                                            font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.7;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-muted;
                                             overflow: elide;
                                             Tooltip {
                                                 VerticalBox {
                                                     Text {
                                                         text: mapping.root;
-                                                        color: Palette.foreground;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Text {
-                                            text: mapping.meta;
-                                            font-size: Theme.font-caption;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
-                                            overflow: elide;
-                                            Tooltip {
-                                                VerticalBox {
-                                                    Text {
-                                                        text: mapping.meta;
-                                                        color: Palette.foreground;
-                                                        font-size: Theme.font-small;
+                                                        color: Theme.text;
                                                     }
                                                 }
                                             }
@@ -675,481 +745,606 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !root.mobile : Rectangle {
-                        width: Theme.border-hairline;
-                        background: Palette.border;
+                    if !root.single-pane : Rectangle {
+                        width: 1px;
+                        background: Theme.border;
                     }
 
-                    // 右侧：目录同步详情 / 预演。
-                    if !root.mobile || root.selected-mapping != "" : ScrollView {
+                    // 右栏：目录详情 / 预演。
+                    if !root.single-pane || root.selected-mapping != "" : right-pane := VerticalBox {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         min-height: 0px;
-                        content-width: self.width;
-                        VerticalBox {
-                            width: 100%;
-                            padding-left: Theme.space-lg;
-                            padding-right: Theme.space-3xl;
-                            spacing: Theme.space-lg;
+                        changed height => { root.detail-viewport-height = self.height; }
 
-                            if root.preview-open : VerticalBox {
-                                spacing: Theme.space-lg;
+                        if root.preview-open : VerticalBox {
+                            height: max(0px, root.content-height - 24px);
+                            horizontal-stretch: 1;
+                            changed height => { root.preview-pane-height = self.height; }
+                            padding-left: root.page-pad;
+                            padding-right: root.page-pad;
+                            padding-top: Theme.space-2;
+                            padding-bottom: Theme.space-2;
+                            spacing: Theme.space-2;
 
-                                preview-header := VerticalBox {
-                                    spacing: Theme.space-md;
-
-                                    HorizontalBox {
-                                        spacing: Theme.space-lg;
-                                        Text {
-                                            text: root.preview-title;
-                                            font-size: Theme.font-heading;
-                                            font-weight: 600;
-                                            color: Palette.foreground;
-                                            overflow: elide;
-                                            horizontal-stretch: 1;
-                                            Tooltip {
-                                                VerticalBox {
-                                                    spacing: Theme.space-2xs;
-                                                    Text {
-                                                        text: root.preview-title;
-                                                        color: Palette.foreground;
-                                                        font-size: Theme.font-small;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Text {
-                                            text: root.preview-mode;
-                                            font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.7;
-                                            vertical-alignment: center;
-                                        }
-                                        if !root.compact && !root.summary-open && root.conflict-total > 0 : Button {
-                                            text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
-                                            enabled: !root.syncing;
-                                            clicked => { root.open-conflicts(); }
-                                        }
-                                        if !root.compact && !root.summary-open : Button {
-                                            text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
-                                            primary: true;
-                                            enabled: root.can-execute;
-                                            clicked => { root.execute-sync(); }
-                                        }
-                                        Button {
-                                            text: root.summary-open ? "返回" : "取消预演";
-                                            enabled: !root.syncing;
-                                            clicked => { root.leave-preview(); }
-                                        }
+                            preview-header := VerticalBox {
+                                vertical-stretch: 0;
+                                spacing: Theme.space-2;
+                                HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    AppButton {
+                                        text: "‹ 目录";
+                                        small: true;
+                                        ghost: true;
+                                        enabled: !root.syncing;
+                                        clicked => { root.leave-preview(); }
                                     }
-
-                                    if root.compact && !root.summary-open : HorizontalBox {
-                                        spacing: Theme.space-lg;
-                                        Rectangle {
-                                            horizontal-stretch: 1;
-                                        }
-                                        if root.conflict-total > 0 : Button {
-                                            text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
-                                            enabled: !root.syncing;
-                                            clicked => { root.open-conflicts(); }
-                                        }
-                                        Button {
-                                            text: root.needs-delete-confirm ? "确认删除…" : "执行同步";
-                                            primary: true;
-                                            enabled: root.can-execute;
-                                            clicked => { root.execute-sync(); }
-                                        }
-                                    }
-
                                     Text {
-                                        text: root.preview-counts;
-                                        color: Palette.foreground;
-                                        wrap: word-wrap;
-                                        font-size: Theme.font-small;
+                                        text: root.preview-title;
+                                        font-size: Theme.font-heading;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Badge {
+                                        text: root.preview-mode;
+                                        tone: root.preview-mode == "镜像" ? 3 : 1;
+                                    }
+                                    if !root.single-pane : Text {
+                                        text: "\{root.preview-total} 项 · 将变化 \{root.preview-counts}";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
                                         Tooltip {
                                             VerticalBox {
-                                                spacing: Theme.space-2xs;
                                                 Text {
                                                     text: root.preview-counts-detail;
-                                                    color: Palette.foreground;
+                                                    color: Theme.text;
                                                     font-size: Theme.font-small;
+                                                    wrap: word-wrap;
                                                 }
                                             }
                                         }
                                     }
+                                }
 
-                                    if root.preview-warning != "" : Text {
-                                        text: root.preview-warning;
+                                if root.summary-open : Text {
+                                    text: root.summary-title;
+                                    font-size: Theme.font-title;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                }
+
+                                if !root.summary-open && !root.short && !root.single-pane : Segmented {
+                                    height: 30px;
+                                    options: root.preview-filters;
+                                    current-index: root.preview-filter;
+                                    changed(index) => { root.preview-filter-changed(index); }
+                                }
+
+                                if !root.summary-open && (root.single-pane || root.short) : ComboBox {
+                                    model: root.preview-filters;
+                                    current-index <=> root.preview-filter;
+                                    selected(value) => { root.preview-filter-changed(root.preview-filter); }
+                                }
+
+                                if !root.summary-open && !root.short && root.preview-warning != "" : HorizontalBox {
+                                    spacing: Theme.space-1;
+                                    Icon {
+                                        name: "alert";
+                                        size: 14px;
                                         color: root.preview-danger ? Theme.danger : Theme.warning;
-                                        wrap: word-wrap;
-                                        font-size: Theme.font-small;
                                     }
-
-                                    if root.syncing : VerticalBox {
-                                        spacing: Theme.space-xs;
-                                        ProgressIndicator {
-                                            progress: root.progress;
-                                        }
-                                        Text {
-                                            text: root.progress-label;
-                                            font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            overflow: elide;
-                                            Tooltip {
-                                                VerticalBox {
-                                                    Text {
-                                                        text: root.progress-label;
-                                                        color: Palette.foreground;
-                                                        font-size: Theme.font-small;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    Text {
+                                        text: root.preview-warning;
+                                        font-size: Theme.font-caption;
+                                        color: root.preview-danger ? Theme.danger : Theme.warning;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
                                     }
-
-                                    if root.summary-open : Text {
-                                        text: root.summary-text;
-                                        color: Palette.foreground;
-                                        wrap: word-wrap;
-                                        font-size: Theme.font-small;
+                                    if root.conflict-total > 0 : AppButton {
+                                        text: "解决冲突";
+                                        small: true;
+                                        ghost: true;
+                                        clicked => { root.open-conflicts(); }
                                     }
+                                }
 
+                                changed height => { root.preview-header-height = self.height; }
+                            }
+
+                            if root.summary-open : VerticalBox {
+                                vertical-stretch: 1;
+                                spacing: Theme.space-3;
+
+                                HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    for stat in root.summary-stats : StatChip {
+                                        value: stat.value;
+                                        label: stat.label;
+                                        tone: stat.tone;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                    }
+                                }
+
+                                Notice {
+                                    text: root.summary-subtitle;
+                                    tone: root.summary-tone;
+                                }
+
+                                Rectangle { vertical-stretch: 1; }
+
+                                HorizontalBox {
+                                    alignment: end;
+                                    spacing: Theme.space-2;
+                                    AppButton {
+                                        text: "查看回收站";
+                                        clicked => { root.switch-tab(3); }
+                                    }
+                                    AppButton {
+                                        text: "返回目录";
+                                        primary: true;
+                                        clicked => { root.leave-preview(); }
+                                    }
+                                }
+                            }
+
+                            if !root.summary-open : preview-list-wrap := Rectangle {
+                                vertical-stretch: 1;
+                                min-height: 0px;
+                                preview-list := ListView {
+                                    width: 100%;
+                                    height: 100%;
+                                    for row in root.preview-items : VerticalBox {
+                                    padding-bottom: Theme.space-2xs;
                                     Rectangle {
-                                        height: Theme.border-hairline;
-                                        background: Palette.border;
-                                    }
+                                        height: Theme.preview-row-height;
+                                        background: Theme.surface;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: Theme.radius-md;
 
-                                    changed height => { root.preview-header-height = self.height; }
-                                }
-
-                                if root.preview-items.length == 0 : Text {
-                                    text: "没有需要处理的差异。";
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                    horizontal-alignment: center;
-                                    horizontal-stretch: 1;
-                                }
-
-                                // 行交给外层 ScrollView 滚动，避免双层滚动条。
-                                if root.preview-items.length > 0 : VerticalBox {
-                                    for item in root.preview-items : VerticalBox {
-                                        padding-bottom: Theme.space-sm;
-                                        Rectangle {
-                                            height: Theme.preview-row-height;
-                                            background: Palette.alternate-background;
-                                            border-width: Theme.border-hairline;
-                                            border-color: Palette.border;
-                                            border-radius: Theme.radius-sm;
+                                        VerticalBox {
+                                            padding-left: Theme.space-2;
+                                            padding-right: Theme.space-2;
+                                            padding-top: Theme.space-2xs;
+                                            padding-bottom: Theme.space-2xs;
+                                            spacing: 0px;
 
                                             HorizontalBox {
-                                                padding: Theme.space-sm;
-                                                spacing: Theme.space-lg;
+                                                spacing: Theme.space-2;
+                                                Icon {
+                                                    name: row.is-dir ? "folder" : "file";
+                                                    size: 15px;
+                                                    color: row.warning ? Theme.warning : Theme.text-muted;
+                                                            }
                                                 VerticalBox {
                                                     horizontal-stretch: 1;
-                                                    spacing: Theme.space-3xs;
+                                                    spacing: 1px;
                                                     Text {
-                                                        text: item.path;
-                                                        color: Palette.foreground;
+                                                        text: row.path;
+                                                        color: Theme.text;
                                                         overflow: elide;
-                                                        font-size: Theme.font-body;
+                                                        font-size: Theme.font-small;
                                                         Tooltip {
                                                             VerticalBox {
                                                                 Text {
-                                                                    text: item.path;
-                                                                    color: Palette.foreground;
+                                                                    text: row.path;
+                                                                    color: Theme.text;
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     Text {
-                                                        text: item.detail;
+                                                        text: row.detail;
                                                         font-size: Theme.font-caption;
-                                                        color: item.warning ? root.warning-color : Palette.foreground;
-                                                        opacity: item.warning ? 1 : 0.65;
+                                                        color: row.warning ? Theme.warning : Theme.text-secondary;
                                                         overflow: elide;
                                                     }
                                                 }
-                                                Text {
-                                                    width: 112px;
-                                                    text: item.size;
+                                                if row.conflict-index < 0 && !root.single-pane : Text {
+                                                    width: root.single-pane ? 76px : 116px;
+                                                    text: row.size;
                                                     font-size: Theme.font-caption;
-                                                    color: Palette.foreground;
-                                                    opacity: 0.6;
+                                                    color: Theme.text-secondary;
                                                     horizontal-alignment: right;
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
+                                                if row.conflict-index >= 0 && root.single-pane : AppButton {
+                                                    text: "选择";
+                                                    small: true;
+                                                    clicked => { root.open-conflicts(); }
+                                                }
+                                                if row.conflict-index >= 0 && !root.single-pane : HorizontalBox {
+                                                    spacing: Theme.space-1;
+                                                    AppButton {
+                                                        text: "保留对方";
+                                                        small: true;
+                                                        checked: row.choice == 1;
+                                                        clicked => { root.choose-conflict(row.conflict-index, 1); }
+                                                    }
+                                                    AppButton {
+                                                        text: "两边都留";
+                                                        small: true;
+                                                        checked: row.choice == 2;
+                                                        clicked => { root.choose-conflict(row.conflict-index, 2); }
+                                                    }
+                                                    AppButton {
+                                                        text: "保留本地";
+                                                        small: true;
+                                                        checked: row.choice == 3;
+                                                        clicked => { root.choose-conflict(row.conflict-index, 3); }
+                                                    }
+                                                }
+                                        }
+                                    }
+                                    }
+                                }
+                                }
+                                changed height => { root.preview-list-space = self.height; }
+                            }
+
+                            if root.preview-items.length == 0 && !root.summary-open : Text {
+                                text: "当前筛选下没有需要处理的差异。";
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                                vertical-stretch: 1;
+                            }
+
+                            if root.syncing : Rectangle {
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.accent;
+                                border-radius: Theme.radius-md;
+                                height: 92px;
+                                VerticalBox {
+                                    padding: Theme.space-3;
+                                    spacing: Theme.space-1;
+                                    HorizontalBox {
+                                        spacing: Theme.space-2;
+                                        Text {
+                                            text: "正在同步";
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                        }
+                                        Text {
+                                            text: root.progress-count;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-small;
                                             }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: root.progress-speed;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
+                                            }
+                                    }
+                                    ProgressIndicator {
+                                        progress: root.progress;
+                                    }
+                                    HorizontalBox {
+                                        spacing: Theme.space-2;
+                                        Text {
+                                            text: root.progress-label;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: root.progress-bytes;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
+                                        }
+                                        Text {
+                                            text: root.progress-eta;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
                                         }
                                     }
                                 }
                             }
 
-                            if !root.preview-open && root.selected-mapping != "" : VerticalBox {
-                                spacing: Theme.space-md;
+                            if !root.summary-open : Rectangle {
+                                vertical-stretch: 0;
+                                background: Theme.surface;
+                                changed height => { root.preview-footer-height = self.height; }
+                                VerticalBox {
+                                    Divider { }
+                                    padding-top: Theme.space-2;
+                                    padding-bottom: Theme.space-1;
+                                    spacing: Theme.space-1;
+                                    if root.single-pane : Text {
+                                        text: root.can-execute ? "检查完成，可以开始同步。" : root.can-execute-reason;
+                                        font-size: Theme.font-caption;
+                                        color: root.can-execute ? Theme.success : Theme.warning;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalBox {
+                                        width: 100%;
+                                        spacing: Theme.space-2;
+                                        if root.single-pane : Rectangle { horizontal-stretch: 1; }
+                                        if !root.single-pane : Text {
+                                            text: root.can-execute ? "检查完成，可以开始同步。" : root.can-execute-reason;
+                                            font-size: Theme.font-small;
+                                            color: root.can-execute ? Theme.success : Theme.warning;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.short && root.conflict-total > 0 : AppButton {
+                                            text: "解决冲突";
+                                            small: true;
+                                            ghost: true;
+                                            clicked => { root.open-conflicts(); }
+                                        }
+                                        AppButton {
+                                            text: "取消";
+                                            enabled: !root.syncing;
+                                            clicked => { root.leave-preview(); }
+                                        }
+                                        AppButton {
+                                            text: root.needs-delete-confirm ? "确认删除并同步" : "开始同步";
+                                            primary: true;
+                                            danger: root.needs-delete-confirm;
+                                            enabled: root.can-execute && !root.syncing;
+                                            clicked => { root.execute-sync(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !root.preview-open && root.selected-mapping == "" : VerticalBox {
+                            vertical-stretch: 1;
+                            alignment: center;
+                            padding: root.page-pad;
+                            spacing: Theme.space-2;
+                            Icon {
+                                name: "folder";
+                                size: 34px;
+                                color: Theme.text-muted;
+                            }
+                            Text {
+                                text: "选择一个共享目录";
+                                font-size: Theme.font-title;
+                                font-weight: 600;
+                                color: Theme.text;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "查看双方状态、检查变化并开始同步。";
+                                font-size: Theme.font-small;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if !root.preview-open && root.selected-mapping != "" : ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.width;
+                            VerticalBox {
+                                width: 100%;
+                                padding-top: Theme.space-3;
+                                padding-right: Theme.space-1;
+                                padding-bottom: Theme.space-4;
+                                spacing: Theme.space-3;
 
                                 HorizontalBox {
-                                    spacing: Theme.space-lg;
-                                    if root.mobile : Button {
+                                    spacing: Theme.space-2;
+                                    if root.single-pane : AppButton {
                                         text: "‹ 目录";
-                                        enabled: !root.previewing && !root.syncing;
+                                        small: true;
+                                        ghost: true;
                                         clicked => { root.clear-mapping-selection(); }
                                     }
                                     VerticalBox {
                                         horizontal-stretch: 1;
-                                        spacing: Theme.space-3xs;
+                                        spacing: 2px;
                                         Text {
                                             text: root.selected-title;
                                             font-size: Theme.font-heading;
                                             font-weight: 600;
-                                            color: Palette.foreground;
+                                            color: Theme.text;
                                             overflow: elide;
                                         }
                                         Text {
-                                            text: root.selected-state;
+                                            text: root.selected-role + " · " + root.selected-state;
                                             font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
+                                            color: Theme.text-secondary;
                                         }
+                                    }
+                                    Badge {
+                                        text: root.selected-state;
+                                        tone: root.selected-ready ? 2 : root.selected-revoked ? 4 : 0;
                                     }
                                 }
 
-                                HorizontalBox {
-                                    spacing: Theme.space-lg;
+                                if !root.selected-pending : Card {
                                     VerticalBox {
-                                        horizontal-stretch: 1;
-                                        spacing: Theme.space-2xs;
-                                        Text {
-                                            text: "本机目录";
-                                            font-size: Theme.font-caption;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
+                                        padding: Theme.space-3;
+                                        spacing: Theme.space-2;
+                                        HorizontalBox {
+                                            spacing: Theme.space-2;
+                                            FieldLabel { text: "本机目录"; vertical-alignment: center; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            if root.selected-ready : AppButton {
+                                                text: "修改";
+                                                small: true;
+                                                enabled: root.mapping-actions-enabled;
+                                                clicked => { root.edit-mapping-root(root.selected-mapping); }
+                                            }
                                         }
                                         Text {
                                             text: root.selected-root;
-                                            color: Palette.foreground;
+                                            color: Theme.text;
                                             wrap: word-wrap;
+                                            font-size: Theme.font-small;
                                             Tooltip {
                                                 VerticalBox {
                                                     Text {
                                                         text: root.selected-root;
-                                                        color: Palette.foreground;
+                                                        color: Theme.text;
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-                                    if root.selected-ready : Button {
-                                        text: "修改本地目录";
-                                        height: Theme.control-height;
-                                        enabled: root.mapping-actions-enabled;
-                                        clicked => { root.edit-mapping-root(root.selected-mapping); }
-                                    }
-                                }
-
-                                Text {
-                                    text: root.selected-peer-dir;
-                                    font-size: Theme.font-small;
-                                    color: Palette.foreground;
-                                    opacity: 0.7;
-                                    wrap: word-wrap;
-                                }
-
-                                Text {
-                                    text: root.selected-meta;
-                                    font-size: Theme.font-small;
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                    wrap: word-wrap;
-                                }
-
-                                if root.selected-pending : VerticalBox {
-                                    spacing: Theme.space-md;
-                                    Rectangle {
-                                        height: Theme.border-hairline;
-                                        background: Palette.border;
-                                    }
-                                    Text {
-                                        text: "对方公开了该目录。选择本机对应目录以接受映射：";
-                                        color: Palette.foreground;
-                                    }
-                                    LineEdit {
-                                        text <=> root.mapping-root;
-                                        placeholder-text: "本机目录绝对路径";
-                                    }
-                                    HorizontalBox {
-                                        alignment: end;
-                                        Button {
-                                            text: "选择目录并接受";
-                                            primary: true;
-                                            enabled: root.mapping-root != "" && root.mapping-actions-enabled;
-                                            clicked => {
-                                                root.dialog = "accept";
-                                                root.dialog-title = "接受目录映射：" + root.selected-title;
-                                                root.dialog-hint = "为对方公开的目录选择本机目录；接受后双方都可作为源端被拉取。";
-                                                root.dialog-error = "";
-                                                root.dialog-busy = false;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if root.selected-ready : VerticalBox {
-                                    spacing: Theme.space-md;
-                                    Rectangle {
-                                        height: Theme.border-hairline;
-                                        background: Palette.border;
-                                    }
-                                    // 模式用两枚按钮而不是下拉框：640 宽下不再截断文案。
-                                    if !root.compact : HorizontalBox {
-                                        spacing: Theme.space-lg;
                                         Text {
-                                            text: "本次模式";
-                                            color: Palette.foreground;
-                                            vertical-alignment: center;
-                                        }
-                                        Button {
-                                            height: Theme.control-height;
-                                            text: "宽松";
-                                            primary: root.sync-mode-index == 0;
-                                            enabled: !root.syncing && !root.previewing;
-                                            clicked => { root.sync-mode-index = 0; }
-                                        }
-                                        Button {
-                                            height: Theme.control-height;
-                                            text: "严格";
-                                            primary: root.sync-mode-index == 1;
-                                            enabled: !root.syncing && !root.previewing;
-                                            clicked => { root.sync-mode-index = 1; }
-                                        }
-                                        Rectangle {
-                                            horizontal-stretch: 1;
-                                        }
-                                        Button {
-                                            height: Theme.control-height;
-                                            text: root.previewing ? "正在预演……" : "查看差异（预演）";
-                                            primary: true;
-                                            enabled: root.selected-can-preview;
-                                            clicked => { root.preview-mapping(); }
+                                            text: root.selected-peer-dir;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                            font-size: Theme.font-caption;
                                         }
                                     }
-                                    if root.compact : VerticalBox {
-                                        spacing: Theme.space-xs;
+                                }
+
+                                if root.selected-pending : Card {
+                                    VerticalBox {
+                                        padding: Theme.space-3;
+                                        spacing: Theme.space-2;
+                                        Text {
+                                            text: "对方共享了这个目录。选择本机目录以接受：";
+                                            color: Theme.text;
+                                            font-size: Theme.font-small;
+                                        }
                                         HorizontalBox {
-                                            spacing: Theme.space-lg;
-                                            Text {
-                                                text: "本次模式";
-                                                color: Palette.foreground;
-                                                vertical-alignment: center;
+                                            spacing: Theme.space-2;
+                                            FieldLabel { text: "本机目录"; vertical-alignment: center; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            AppButton {
+                                                text: "浏览…";
+                                                small: true;
+                                                clicked => { root.browse-directory(); }
                                             }
-                                            Button {
-                                                height: Theme.control-height;
-                                                text: "宽松";
-                                                primary: root.sync-mode-index == 0;
-                                                enabled: !root.syncing && !root.previewing;
-                                                clicked => { root.sync-mode-index = 0; }
-                                            }
-                                            Button {
-                                                height: Theme.control-height;
-                                                text: "严格";
-                                                primary: root.sync-mode-index == 1;
-                                                enabled: !root.syncing && !root.previewing;
-                                                clicked => { root.sync-mode-index = 1; }
-                                            }
-                                            Rectangle {
-                                                horizontal-stretch: 1;
-                                            }
+                                        }
+                                        LineEdit {
+                                            text <=> root.mapping-root;
+                                            placeholder-text: "本机目录绝对路径";
+                                            min-width: 0px;
                                         }
                                         HorizontalBox {
                                             alignment: end;
-                                            Button {
-                                                height: Theme.control-height;
-                                                text: root.previewing ? "正在预演……" : "查看差异（预演）";
+                                            AppButton {
+                                                text: "接受共享";
                                                 primary: true;
-                                                enabled: root.selected-can-preview;
-                                                clicked => { root.preview-mapping(); }
+                                                enabled: root.mapping-root != "" && root.mapping-actions-enabled;
+                                                clicked => { root.accept-mapping(); }
                                             }
                                         }
                                     }
-                                    Text {
-                                        text: root.sync-mode-index == 1 ? "严格：同步后与源端完全一致；删除前需确认，且先入回收站。" : "宽松：只增不删；本机独有的文件保留。";
-                                        font-size: Theme.font-caption;
-                                        color: Palette.foreground;
-                                        opacity: 0.6;
-                                        wrap: word-wrap;
-                                    }
-                                    if !root.compact : Text {
-                                        text: "预演只读：全扫本机、取对端清单并生成差异计划，不写入任何用户文件。";
-                                        font-size: Theme.font-small;
-                                        color: Palette.foreground;
-                                        opacity: 0.6;
-                                        wrap: word-wrap;
+                                }
+
+                                if root.selected-ready : Card {
+                                    VerticalBox {
+                                        padding: Theme.space-3;
+                                        spacing: Theme.space-2;
+                                        HorizontalBox {
+                                            spacing: Theme.space-2;
+                                            FieldLabel { text: "同步方式"; vertical-alignment: center; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Text {
+                                                text: "仅本次";
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-muted;
+                                                    }
+                                        }
+                                        Segmented {
+                                            options: ["合并（只增不删）", "镜像（与对方一致）"];
+                                            current-index: root.sync-mode-index;
+                                            changed(index) => { root.sync-mode-index = index; }
+                                        }
+                                        Text {
+                                            text: root.sync-mode-index == 1
+                                                ? "镜像：同步后与对方一致；删除先移入回收站，执行前会确认。"
+                                                : "合并：只增不删；本机独有的文件会保留。";
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
                                     }
                                 }
 
-                                if root.selected-hint != "" && !root.previewing : Text {
+                                if root.selected-hint != "" : Notice {
                                     text: root.selected-hint;
-                                    font-size: Theme.font-small;
-                                    color: root.warning-color;
-                                    wrap: word-wrap;
+                                    tone: 2;
+                                }
+                                if root.selected-revoked : Notice {
+                                    text: "该目录已暂停共享，不能检查或同步。";
+                                    tone: 2;
                                 }
 
-                                if root.selected-revoked : Text {
-                                    text: "授权已撤销：该目录不能预演或同步。";
-                                    color: Palette.foreground;
-                                    opacity: 0.7;
-                                    wrap: word-wrap;
-                                }
-
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                }
-
-                                HorizontalBox {
-                                    spacing: Theme.space-lg;
-                                    Rectangle {
+                                if root.selected-ready : HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    AppButton {
+                                        text: root.previewing ? "正在检查…" : "检查变化";
+                                        primary: true;
+                                        enabled: root.selected-can-preview;
+                                        clicked => { root.preview-mapping(); }
+                                    }
+                                    Text {
+                                        text: "检查只读：不会写入任何用户文件。";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
                                         horizontal-stretch: 1;
                                     }
-                                    if root.selected-created : Button {
+                                }
+
+                                Divider { }
+
+                                HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    AppButton {
+                                        text: root.tech-open ? "收起技术详情" : "技术详情";
+                                        small: true;
+                                        ghost: true;
+                                        clicked => { root.toggle-tech(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if root.selected-created : AppButton {
                                         text: "撤销授权";
+                                        small: true;
+                                        ghost: true;
                                         enabled: root.mapping-actions-enabled;
                                         clicked => {
                                             root.dialog = "revoke";
-                                            root.dialog-title = "撤销授权：" + root.selected-title;
-                                            root.dialog-hint = "撤销后该目录不可再同步；本机文件不受影响。";
+                                            root.dialog-title = "撤销授权";
+                                            root.dialog-hint = "撤销后该目录不能再同步；本机文件不受影响。";
                                             root.dialog-error = "";
                                             root.dialog-busy = false;
                                         }
                                     }
-                                    if root.selected-created : Button {
-                                        text: "删除映射";
+                                    if root.selected-created : AppButton {
+                                        text: "停止共享";
+                                        small: true;
+                                        danger: true;
+                                        ghost: true;
                                         enabled: root.mapping-actions-enabled;
-                                        clicked => {
-                                            root.dialog = "delete";
-                                            root.dialog-title = "删除映射：" + root.selected-title;
-                                            root.dialog-hint = "删除映射并撤销本端授权；不会删除任何文件。";
-                                            root.dialog-error = "";
-                                            root.dialog-busy = false;
-                                        }
+                                        clicked => { root.remove-mapping(root.selected-mapping); }
                                     }
                                     if !root.selected-created : Text {
-                                        text: "对方创建的映射由对方删除；本机只管理自己的对应目录。";
-                                        font-size: Theme.font-small;
-                                        color: Palette.foreground;
-                                        opacity: 0.6;
-                                        vertical-alignment: center;
+                                        text: "对方创建的共享目录由对方删除。";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
                                     }
                                 }
-                            }
 
-                            if !root.preview-open && root.selected-mapping == "" : VerticalBox {
-                                padding-top: Theme.space-5xl;
-                                Text {
-                                    text: "选择左侧目录映射查看双方状态与差异。";
-                                    color: Palette.foreground;
-                                    opacity: 0.6;
-                                    wrap: word-wrap;
-                                    horizontal-alignment: center;
+                                if root.tech-open : Card {
+                                    VerticalBox {
+                                        padding: Theme.space-3;
+                                        spacing: Theme.space-1;
+                                        Text {
+                                            text: root.selected-tech;
+                                            font-size: Theme.font-caption;
+                                            font-family: "monospace";
+                                            color: Theme.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1158,458 +1353,376 @@ export component MainWindow inherits Window {
             }
 
             // ==============================================================
-            // 1. 本机：设备信息 + 公开目录管理
+            // 1. 本机
             // ==============================================================
             if root.tab == 1 : VerticalBox {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
-                padding-left: Theme.space-3xl;
-                padding-right: Theme.space-3xl;
-                padding-top: Theme.space-lg;
-                padding-bottom: Theme.space-3xl;
-                spacing: Theme.space-lg;
+                padding-left: root.page-pad;
+                padding-right: root.page-pad;
+                padding-top: Theme.space-5;
+                padding-bottom: Theme.space-4;
+                spacing: Theme.space-3;
 
+                HorizontalBox {
+                    spacing: Theme.space-2;
                     Text {
                         text: "本机";
-                        font-size: Theme.font-title;
+                        font-size: Theme.font-heading;
                         font-weight: 600;
-                        color: Palette.foreground;
+                        color: Theme.text;
+                        }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.mobile : AppButton {
+                        text: "退出 LocalSync";
+                        small: true;
+                        ghost: true;
+                        clicked => { root.request-quit(); }
                     }
+                }
 
-                    HorizontalBox {
-                        spacing: Theme.space-2xl;
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            spacing: Theme.space-2xs;
-                            Text {
-                                text: "设备 ID";
-                                font-size: Theme.font-small;
-                                color: Palette.foreground;
-                                opacity: 0.6;
+                Card {
+                    VerticalBox {
+                        padding: Theme.space-3;
+                        spacing: Theme.space-2;
+
+                        if root.single-pane : VerticalBox {
+                            spacing: Theme.space-1;
+                            HorizontalBox {
+                                spacing: Theme.space-2;
+                                FieldLabel { text: "设备"; }
+                                Text {
+                                    text: root.device-id;
+                                    font-size: Theme.font-small;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
                             }
+                            HorizontalBox {
+                                spacing: Theme.space-2;
+                                FieldLabel { text: "监听"; }
+                                Text {
+                                    text: root.listen;
+                                    font-size: Theme.font-small;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                            HorizontalBox {
+                                spacing: Theme.space-2;
+                                FieldLabel { text: "私钥"; }
+                                Text {
+                                    text: root.protection;
+                                    font-size: Theme.font-small;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        if !root.single-pane : HorizontalBox {
+                            spacing: Theme.space-2;
+                            FieldLabel { text: "设备"; }
                             Text {
                                 text: root.device-id;
-                                color: Palette.foreground;
+                                font-size: Theme.font-small;
+                                color: Theme.text;
+                                horizontal-stretch: 1;
                                 overflow: elide;
                                 Tooltip {
                                     VerticalBox {
                                         Text {
                                             text: root.device-id-full;
-                                            color: Palette.foreground;
+                                            color: Theme.text;
                                         }
                                     }
                                 }
                             }
-                        }
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            spacing: Theme.space-2xs;
-                            Text {
-                                text: "监听";
-                                font-size: Theme.font-small;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                            }
+                            FieldLabel { text: "监听"; }
                             Text {
                                 text: root.listen;
-                                color: Palette.foreground;
+                                font-size: Theme.font-small;
+                                color: Theme.text;
                                 overflow: elide;
                             }
-                        }
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            spacing: Theme.space-2xs;
-                            Text {
-                                text: "私钥保护";
-                                font-size: Theme.font-small;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                            }
+                            FieldLabel { text: "私钥"; }
                             Text {
                                 text: root.protection;
-                                color: Palette.foreground;
+                                font-size: Theme.font-small;
+                                color: Theme.text;
                                 overflow: elide;
                             }
                         }
                     }
+                }
 
-                    Rectangle {
-                        height: Theme.border-hairline;
-                        background: Palette.border;
-                    }
-
-                    HorizontalBox {
-                        spacing: Theme.space-lg;
-                        Text {
-                            text: "公开的目录";
-                            font-size: Theme.font-title;
-                            font-weight: 600;
-                            color: Palette.foreground;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: "\{root.published.length} 条";
-                            font-size: Theme.font-small;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            vertical-alignment: center;
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1;
-                        }
-                        create-button := Button {
-                            text: "公开新目录";
-                            primary: true;
-                            enabled: root.trusted-names.length > 0 && root.mapping-actions-enabled;
-                            changed height => { root.create-button-height = self.height; }
-                            clicked => {
-                                root.dialog = "create";
-                                root.dialog-title = "公开目录";
-                                root.dialog-hint = "选择一个本机目录公开给已配对设备；对方下次连接后看到该目录，选择其本地目录接受后即可同步。";
-                                root.mapping-root = "";
-                                root.create-peer-index = 0;
-                                root.create-mode-index = 0;
-                                root.dialog-error = "";
-                                root.dialog-busy = false;
-                            }
-                        }
-                    }
-
+                HorizontalBox {
+                    spacing: Theme.space-2;
                     Text {
-                        text: "公开的目录是只读源：对方只能从中拉取；写入与删除永远只发生在本机。默认宽松模式（只增不删），单次同步可临时改用严格模式。";
-                        font-size: Theme.font-small;
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        wrap: word-wrap;
+                        text: "我共享的目录";
+                        font-size: Theme.font-title;
+                        font-weight: 600;
+                        color: Theme.text;
+                        }
+                    Badge {
+                        text: "\{root.published.length}";
+                        tone: 0;
                     }
-
-                    if root.trusted-names.length == 0 : Text {
-                        text: "还没有已配对设备。请先到「发现」页完成配对，再公开目录。";
-                        font-size: Theme.font-small;
-                        color: root.warning-color;
-                        wrap: word-wrap;
+                    Rectangle { horizontal-stretch: 1; }
+                    create-button := AppButton {
+                        text: "添加共享目录";
+                        primary: true;
+                        enabled: root.trusted-names.length > 0 && root.mapping-actions-enabled;
+                        changed height => { root.create-button-height = self.height; }
+                        clicked => {
+                            root.dialog = "create";
+                            root.dialog-title = "共享目录";
+                            root.dialog-hint = "选择一个本机目录共享给已配对设备；对方接受并选择其本地目录后即可同步。";
+                            root.mapping-root = "";
+                            root.create-peer-index = 0;
+                            root.create-mode-index = 0;
+                            root.dialog-error = "";
+                            root.dialog-busy = false;
+                        }
                     }
+                }
 
-                    if root.connected && !root.outbound : Text {
-                        text: "对端发起会话中：本机正在提供只读服务；修改公开目录将在会话结束后可用。";
-                        font-size: Theme.font-caption;
-                        color: root.warning-color;
-                        wrap: word-wrap;
+                Text {
+                    text: "共享目录是只读源：对方只能读取；写入与删除永远只发生在本机。";
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                if root.trusted-names.length == 0 : Notice {
+                    text: "还没有已配对设备。先到「发现」页完成配对，再共享目录。";
+                    tone: 2;
+                    action-text: "去配对";
+                    action => { root.switch-tab(2); }
+                }
+
+                if root.connected && !root.outbound : Notice {
+                    text: "本次会话由对方发起；共享目录的修改将在会话结束后可用。";
+                    tone: 2;
+                }
+
+                if root.published.length == 0 : EmptyState {
+                    icon-name: "folder";
+                    title: "还没有共享目录";
+                    body: "添加一个本机目录，让已配对设备可以只读地获取它。";
+                    action-text: root.trusted-names.length > 0 ? "添加共享目录" : "";
+                    action => {
+                        root.dialog = "create";
+                        root.dialog-title = "共享目录";
+                        root.dialog-hint = "选择一个本机目录共享给已配对设备。";
+                        root.mapping-root = "";
+                        root.create-peer-index = 0;
+                        root.create-mode-index = 0;
+                        root.dialog-error = "";
+                        root.dialog-busy = false;
                     }
+                }
 
-                    if root.published.length == 0 : Text {
-                        text: "还没有公开目录。点击「公开新目录」选择本机目录；对方下次连接后在「设备」页看到，选择其本地目录接受即可。";
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        font-size: Theme.font-small;
-                        wrap: word-wrap;
-                        vertical-stretch: 1;
-                        vertical-alignment: top;
-                    }
-
-                    if root.published.length > 0 : ListView {
-                        for row in root.published : VerticalBox {
-                            padding-bottom: Theme.space-md;
-                            Rectangle {
-                                height: Theme.published-card-height;
-                                background: Palette.alternate-background;
-                                border-width: Theme.border-hairline;
-                                border-color: Palette.border;
-                                border-radius: Theme.radius-md;
-
+                if root.published.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for row in root.published : VerticalBox {
+                        padding-bottom: Theme.space-2;
+                        Card {
+                            width: 100%;
+                            VerticalBox {
+                                padding: Theme.space-3;
+                                spacing: 3px;
                                 HorizontalBox {
-                                    padding: Theme.space-lg;
-                                    spacing: Theme.space-lg;
-
-                                    VerticalBox {
+                                    spacing: Theme.space-2;
+                                    Text {
+                                        text: row.title;
+                                        font-weight: 600;
+                                        color: Theme.text;
                                         horizontal-stretch: 1;
-                                        spacing: Theme.space-2xs;
-                                        Text {
-                                            text: row.root;
-                                            font-weight: 600;
-                                            color: Palette.foreground;
-                                            overflow: elide;
-                                            Tooltip {
-                                                VerticalBox {
-                                                    Text {
-                                                        text: row.root;
-                                                        color: Palette.foreground;
-                                                    }
-                                                }
+                                        overflow: elide;
+                                    }
+                                    Badge {
+                                        text: row.state;
+                                        tone: row.state == "已共享" ? 2 : 0;
+                                    }
+                                }
+                                Text {
+                                    text: row.root;
+                                    font-size: Theme.font-small;
+                                    color: Theme.text-secondary;
+                                    overflow: elide;
+                                    Tooltip {
+                                        VerticalBox {
+                                            Text {
+                                                text: row.root;
+                                                color: Theme.text;
                                             }
                                         }
-                                        Text {
-                                            text: row.title;
-                                            font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.7;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: row.meta + " · " + row.state;
-                                            font-size: Theme.font-caption;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
-                                            overflow: elide;
-                                        }
                                     }
-
-                                    VerticalBox {
-                                        alignment: center;
-                                        spacing: Theme.space-xs;
-                                        Button {
-                                            text: "修改目录";
-                                            height: Theme.control-height;
-                                            enabled: root.mapping-actions-enabled && (row.state == "已就绪" || row.state == "已公开");
-                                            clicked => { root.edit-mapping-root(row.id); }
-                                        }
-                                        Button {
-                                            text: "停止公开";
-                                            height: Theme.control-height;
-                                            enabled: root.mapping-actions-enabled;
-                                            clicked => { root.remove-mapping(row.id); }
-                                        }
+                                }
+                                HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    Text {
+                                        text: row.meta;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        horizontal-stretch: 1;
+                                    }
+                                    AppButton {
+                                        text: "修改";
+                                        small: true;
+                                        enabled: root.mapping-actions-enabled && (row.state == "已就绪" || row.state == "已共享");
+                                        clicked => { root.edit-mapping-root(row.id); }
+                                    }
+                                    AppButton {
+                                        text: "停止共享";
+                                        small: true;
+                                        danger: true;
+                                        ghost: true;
+                                        enabled: root.mapping-actions-enabled;
+                                        clicked => { root.remove-mapping(row.id); }
                                     }
                                 }
                             }
                         }
                     }
+                }
             }
 
             // ==============================================================
-            // 2. 发现：发现、配对、连接
+            // 2. 发现
             // ==============================================================
-            if root.tab == 2 : ScrollView {
+            if root.tab == 2 : VerticalBox {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
-                content-width: self.width;
-                VerticalBox {
-                    width: 100%;
-                    padding-left: Theme.space-3xl;
-                    padding-right: Theme.space-3xl;
-                    padding-top: Theme.space-lg;
-                    padding-bottom: Theme.space-3xl;
-                    spacing: Theme.space-lg;
+                padding-left: root.page-pad;
+                padding-right: root.page-pad;
+                padding-top: Theme.space-5;
+                padding-bottom: Theme.space-4;
+                spacing: Theme.space-3;
 
-                    HorizontalBox {
-                        spacing: Theme.space-lg;
-                        Text {
-                            text: "发现新设备";
-                            font-size: Theme.font-title;
-                            font-weight: 600;
-                            color: Palette.foreground;
-                            vertical-alignment: center;
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1;
-                        }
-                        Button {
-                            text: "等待对端配对…";
-                            height: Theme.control-height;
-                            enabled: root.actions-enabled;
-                            clicked => { root.wait-pair(); }
-                        }
-                    }
-
+                HorizontalBox {
+                    spacing: Theme.space-2;
                     Text {
-                        text: "同一 WiFi 下自动发现（IPv4）。首次连接需核对 6 位短码完成配对，之后免配对。";
-                        font-size: Theme.font-small;
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        wrap: word-wrap;
-                    }
-
-                    if root.peers.length == 0 : Text {
-                        text: "尚未发现设备。让另一台设备在同一 WiFi 下运行 LocalSync，或直接让对端发起配对。";
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                        vertical-stretch: 1;
-                    }
-
-                    if root.peers.length > 0 : VerticalBox {
-                        for peer in root.peers : VerticalBox {
-                            padding-bottom: Theme.space-lg;
-                            Rectangle {
-                                height: root.compact ? Theme.peer-card-height-compact : Theme.peer-card-height;
-                                background: Palette.alternate-background;
-                                border-width: Theme.border-hairline;
-                                border-color: Palette.border;
-                                border-radius: Theme.radius-md;
-
-                                HorizontalBox {
-                                    padding: Theme.space-xl;
-                                    spacing: Theme.space-xl;
-
-                                    VerticalBox {
-                                        horizontal-stretch: 1;
-                                        spacing: Theme.space-xs;
-
-                                        HorizontalBox {
-                                            spacing: Theme.space-md;
-                                            Text {
-                                                text: peer.title;
-                                                font-weight: 600;
-                                                color: Palette.foreground;
-                                                overflow: elide;
-                                                horizontal-stretch: 1;
-                                            }
-                                            Rectangle {
-                                                height: 18px;
-                                                width: 56px;
-                                                border-radius: Theme.radius-pill;
-                                                background: peer.trusted ? Palette.accent-background : transparent;
-                                                border-width: peer.trusted ? 0px : Theme.border-hairline;
-                                                border-color: Palette.border;
-                                                Text {
-                                                    width: 100%;
-                                                    height: 100%;
-                                                    text: peer.trusted ? "已配对" : "未配对";
-                                                    font-size: Theme.font-caption;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                    color: peer.trusted ? Palette.accent-foreground : Palette.foreground;
-                                                }
-                                            }
-                                        }
-                                        if !root.compact : Text {
-                                            text: peer.host;
-                                            font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.7;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: peer.addresses;
-                                            font-size: Theme.font-small;
-                                            color: Palette.foreground;
-                                            opacity: 0.7;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    VerticalBox {
-                                        alignment: center;
-                                        Button {
-                                            text: peer.trusted ? "连接" : "配对";
-                                            primary: true;
-                                            enabled: root.actions-enabled;
-                                            clicked => {
-                                                if (peer.trusted) {
-                                                    root.connect-peer(peer.prefix, peer.title);
-                                                } else {
-                                                    root.pair-peer(peer.prefix, peer.title);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        height: Theme.border-hairline;
-                        background: Palette.border;
-                    }
-
-                    Text {
-                        text: "已配对设备";
-                        font-size: Theme.font-title;
+                        text: "添加设备";
+                        font-size: Theme.font-heading;
                         font-weight: 600;
-                        color: Palette.foreground;
+                        color: Theme.text;
+                        }
+                    Rectangle { horizontal-stretch: 1; }
+                    AppButton {
+                        text: "开始配对";
+                        enabled: root.actions-enabled;
+                        clicked => { root.wait_pair(); }
                     }
+                }
 
-                    if root.trusted.length == 0 : Text {
-                        text: "还没有已配对设备。配对成功后，设备会出现在这里，之后可直接连接。";
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        font-size: Theme.font-small;
-                        wrap: word-wrap;
-                    }
+                Text {
+                    text: "同一 WiFi 下自动发现。首次连接需核对 6 位短码，之后免配对。";
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
 
-                    if root.trusted.length > 0 : VerticalBox {
-                        for device in root.trusted : VerticalBox {
-                            padding-bottom: Theme.space-md;
-                            Rectangle {
-                                height: root.compact ? Theme.trusted-card-height-compact : Theme.trusted-card-height;
-                                background: Palette.alternate-background;
-                                border-width: Theme.border-hairline;
-                                border-color: Palette.border;
-                                border-radius: Theme.radius-md;
+                if root.connected : Notice {
+                    text: "当前已有会话。断开后可以添加或切换其他设备。";
+                    tone: 0;
+                    action-text: "断开";
+                    action => { root.disconnect(); }
+                }
 
-                                HorizontalBox {
-                                    padding: Theme.space-lg;
-                                    spacing: Theme.space-lg;
+                if root.peers.length == 0 : EmptyState {
+                    icon-name: "search";
+                    title: "正在搜索附近设备…";
+                    body: "让另一台设备在同一 WiFi 下运行 LocalSync，或让对方点「开始配对」后在这里连接。";
+                }
 
-                                    VerticalBox {
-                                        horizontal-stretch: 1;
-                                        spacing: Theme.space-2xs;
+                if root.peers.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for peer in root.peers : VerticalBox {
+                        padding-bottom: Theme.space-2;
+                        Card {
+                            width: 100%;
+                            min-height: 76px;
+                            HorizontalBox {
+                                padding: Theme.space-3;
+                                spacing: Theme.space-3;
 
-                                        Text {
-                                            text: device.title;
-                                            font-weight: 600;
-                                            color: Palette.foreground;
-                                            overflow: elide;
-                                        }
-                                        if !root.compact : Text {
-                                            text: device.id;
-                                            font-size: Theme.font-caption;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: device.seen;
-                                            font-size: Theme.font-caption;
-                                            color: Palette.foreground;
-                                            opacity: 0.6;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    VerticalBox {
-                                        alignment: center;
-                                        Button {
-                                            text: "连接";
-                                            enabled: root.actions-enabled;
-                                            clicked => { root.connect-trusted(device.prefix, device.addr, device.title); }
-                                        }
+                                Rectangle {
+                                    width: 40px;
+                                    height: 40px;
+                                    border-radius: Theme.radius-md;
+                                    background: peer.online ? Theme.accent-soft : Theme.surface-muted;
+                                    Icon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        name: "device";
+                                        size: 20px;
+                                        color: peer.online ? Theme.accent : Theme.text-muted;
                                     }
                                 }
 
-                                Tooltip {
-                                    VerticalBox {
-                                        spacing: Theme.space-2xs;
+                                VerticalBox {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    HorizontalBox {
+                                        spacing: Theme.space-2;
                                         Text {
-                                            text: device.title;
-                                            color: Palette.foreground;
+                                            text: peer.title;
                                             font-weight: 600;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
                                         }
-                                        Text {
-                                            text: "设备 ID：" + device.id-full;
-                                            color: Palette.foreground;
-                                            font-size: Theme.font-small;
+                                        Badge {
+                                            text: peer.state;
+                                            tone: peer.online ? (peer.trusted ? 2 : 1) : 0;
                                         }
-                                        Text {
-                                            text: device.paired;
-                                            color: Palette.foreground;
-                                            font-size: Theme.font-small;
-                                        }
-                                        if device.addr != "" : Text {
-                                            text: "最近地址：" + device.addr;
-                                            color: Palette.foreground;
-                                            font-size: Theme.font-small;
+                                    }
+                                    if peer.host != "" : Text {
+                                        text: peer.host;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: peer.addresses;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                if peer.action == "已连接" : Badge {
+                                    text: "已连接";
+                                    tone: 2;
+                                }
+                                if peer.action != "已连接" : AppButton {
+                                    text: peer.action;
+                                    primary: true;
+                                    enabled: root.actions-enabled;
+                                    clicked => {
+                                        if peer.trusted && peer.online {
+                                            root.connect-peer(peer.prefix, peer.title);
+                                        } else if peer.trusted {
+                                            root.connect-trusted(peer.prefix, peer.addresses, peer.title);
+                                        } else {
+                                            root.pair-peer(peer.prefix, peer.title);
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    Rectangle {
-                        vertical-stretch: 1;
-                    }
+                }
+
+                Text {
+                    text: "已配对设备离线时也会保留在列表中。";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-muted;
                 }
             }
 
@@ -1619,90 +1732,79 @@ export component MainWindow inherits Window {
             if root.tab == 3 : VerticalBox {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
-                padding-left: Theme.space-3xl;
-                padding-right: Theme.space-3xl;
-                padding-top: Theme.space-lg;
-                padding-bottom: Theme.space-3xl;
-                spacing: Theme.space-md;
+                padding-left: root.page-pad;
+                padding-right: root.page-pad;
+                padding-top: Theme.space-5;
+                padding-bottom: Theme.space-4;
+                spacing: Theme.space-3;
 
                 HorizontalBox {
-                    spacing: Theme.space-lg;
+                    spacing: Theme.space-2;
                     Text {
                         text: "回收站";
-                        font-size: Theme.font-title;
+                        font-size: Theme.font-heading;
                         font-weight: 600;
-                        color: Palette.foreground;
-                        vertical-alignment: center;
+                        color: Theme.text;
+                        }
+                    Badge {
+                        text: "\{root.trash.length}";
+                        tone: 0;
                     }
-                    Text {
-                        text: "\{root.trash.length} 条";
-                        font-size: Theme.font-small;
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        vertical-alignment: center;
-                    }
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-                    Button {
+                    Rectangle { horizontal-stretch: 1; }
+                    AppButton {
                         text: "刷新";
+                        small: true;
                         enabled: root.mapping-actions-enabled;
                         clicked => { root.refresh-trash(); }
                     }
                 }
 
                 Text {
-                    text: "删除与覆盖前的旧版本保存在这里；恢复会放回原路径，目标已存在时拒绝覆盖。";
+                    text: "删除与替换前的旧版本保存在这里。恢复会放回原路径，目标已存在时拒绝覆盖。";
                     font-size: Theme.font-small;
-                    color: Palette.foreground;
-                    opacity: 0.6;
+                    color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
 
-                if root.trash-notice != "" : Text {
+                if root.trash-notice != "" : Notice {
                     text: root.trash-notice;
-                    font-size: Theme.font-small;
-                    color: root.warning-color;
-                    wrap: word-wrap;
+                    tone: 2;
                 }
 
-                if root.trash.length == 0 : Text {
-                    text: "回收站为空。";
-                    color: Palette.foreground;
-                    opacity: 0.6;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    vertical-stretch: 1;
+                if root.trash.length == 0 : EmptyState {
+                    icon-name: "trash";
+                    title: "回收站为空";
+                    body: "镜像模式删除或替换前的旧版本会出现在这里。";
                 }
 
                 if root.trash.length > 0 : ListView {
+                    vertical-stretch: 1;
                     for entry in root.trash : VerticalBox {
-                        padding-bottom: Theme.space-md;
-                        Rectangle {
-                            height: Theme.trash-card-height;
-                            background: Palette.alternate-background;
-                            border-width: Theme.border-hairline;
-                            border-color: Palette.border;
-                            border-radius: Theme.radius-md;
-
+                        padding-bottom: Theme.space-2;
+                        Card {
+                            width: 100%;
+                            min-height: 62px;
                             HorizontalBox {
-                                padding: Theme.space-lg;
-                                spacing: Theme.space-lg;
-
+                                padding: Theme.space-3;
+                                spacing: Theme.space-2;
+                                Icon {
+                                    name: "trash";
+                                    size: 16px;
+                                    color: Theme.text-muted;
+                                }
                                 VerticalBox {
                                     horizontal-stretch: 1;
-                                    spacing: Theme.space-2xs;
-
+                                    spacing: 2px;
                                     Text {
                                         text: entry.title;
                                         font-weight: 600;
-                                        color: Palette.foreground;
+                                        color: Theme.text;
                                         overflow: elide;
                                         Tooltip {
                                             VerticalBox {
                                                 Text {
                                                     text: entry.title;
-                                                    color: Palette.foreground;
+                                                    color: Theme.text;
                                                 }
                                             }
                                         }
@@ -1710,25 +1812,19 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: entry.detail;
                                         font-size: Theme.font-caption;
-                                        color: Palette.foreground;
-                                        opacity: 0.65;
+                                        color: Theme.text-secondary;
                                         overflow: elide;
                                     }
                                 }
-
-                                VerticalBox {
-                                    alignment: center;
-                                    if entry.restorable : Button {
-                                        text: "恢复";
-                                        enabled: root.mapping-actions-enabled;
-                                        clicked => { root.trash-restore(entry.id); }
-                                    }
-                                    if !entry.restorable : Text {
-                                        text: "目标已存在";
-                                        font-size: Theme.font-caption;
-                                        color: root.warning-color;
-                                        vertical-alignment: center;
-                                    }
+                                if entry.restorable : AppButton {
+                                    text: "恢复";
+                                    small: true;
+                                    enabled: root.mapping-actions-enabled;
+                                    clicked => { root.trash-restore(entry.id); }
+                                }
+                                if !entry.restorable : Badge {
+                                    text: "目标已存在";
+                                    tone: 3;
                                 }
                             }
                         }
@@ -1736,27 +1832,81 @@ export component MainWindow inherits Window {
                 }
             }
         }
+
+        // ------------------------------------------------------------------
+        // 移动端底部导航
+        // ------------------------------------------------------------------
+        if root.mobile : Rectangle {
+            height: 52px + root.safe-area-insets.bottom;
+            background: Theme.surface;
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: Theme.border;
+            }
+            HorizontalBox {
+                padding-bottom: root.safe-area-insets.bottom;
+                NavTab { text: "设备"; selected: root.tab == 0; enabled: !root.syncing && !root.previewing; clicked => { root.switch-tab(0); } }
+                NavTab { text: "发现"; selected: root.tab == 2; enabled: !root.syncing && !root.previewing; clicked => { root.switch-tab(2); } }
+                NavTab { text: "本机"; selected: root.tab == 1; enabled: !root.syncing && !root.previewing; clicked => { root.switch-tab(1); } }
+                NavTab { text: "回收站"; selected: root.tab == 3; enabled: !root.syncing && !root.previewing; clicked => { root.switch-tab(3); } }
+            }
+        }
     }
 
-    // 配对浮层：遮住主界面，避免配对期间触发其他会话命令。
+    // ----------------------------------------------------------------------
+    // 浮层：目录选择、配对、映射对话框、冲突、删除确认、退出确认、Toast
+    // ----------------------------------------------------------------------
+    if root.toast != "" : Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - (root.mobile ? 76px : 28px);
+        width: min(parent.width - 32px, 440px);
+        height: 44px;
+        border-radius: Theme.radius-md;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: root.toast-error ? Theme.danger : Theme.border;
+
+        HorizontalBox {
+            padding-left: Theme.space-3;
+            padding-right: Theme.space-3;
+            spacing: Theme.space-2;
+            Icon {
+                name: root.toast-error ? "alert" : "check";
+                size: 16px;
+                color: root.toast-error ? Theme.danger : Theme.success;
+            }
+            Text {
+                text: root.toast;
+                font-size: Theme.font-small;
+                color: Theme.text;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+    }
+
+
     if root.pairing : Rectangle {
         x: 0;
         y: 0;
-        width: parent.width;
-        height: parent.height;
+        width: 100%;
+        height: 100%;
         background: Theme.scrim;
+        TouchArea { width: 100%; height: 100%; }
 
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(parent.width - 48px, 440px);
-            height: Theme.pairing-panel-height;
-            background: Palette.background;
-            border-width: Theme.border-hairline;
-            border-color: Palette.border;
+            width: min(parent.width - 32px, 440px);
+            height: min(parent.height - 40px, 400px);
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
             border-radius: Theme.radius-lg;
 
-            pair-focus := FocusScope {
+            pairing-focus := FocusScope {
                 init => { self.focus(); }
                 key-pressed(event) => {
                     if (event.text == Key.Escape && !root.pair-busy) {
@@ -1767,65 +1917,61 @@ export component MainWindow inherits Window {
                 }
 
                 VerticalBox {
-                    padding: Theme.space-4xl;
-                    spacing: Theme.space-xl;
+                    padding: Theme.dialog-padding;
+                    spacing: Theme.space-3;
 
                     Text {
                         text: root.pair-title;
-                        font-size: Theme.font-dialog;
-                        font-weight: 700;
-                        color: Palette.foreground;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                        color: Theme.text;
                         overflow: elide;
                     }
+
                     Text {
-                        text: "请确认两台设备显示相同的 6 位短码。不一致时务必取消。";
-                        color: Palette.foreground;
-                        opacity: 0.75;
-                        font-size: Theme.font-body;
+                        text: "两端显示相同的 6 位短码后，各自确认。不一致时务必取消。";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-small;
                         wrap: word-wrap;
                     }
 
                     if root.pair-code == "" : Text {
-                        text: "等待短码……";
-                        font-size: Theme.font-display;
+                        text: "等待对端短码…";
+                        font-size: Theme.font-title;
                         font-weight: 600;
-                        color: Palette.foreground;
-                        opacity: 0.6;
+                        color: Theme.text-secondary;
                         horizontal-alignment: center;
-                        vertical-alignment: center;
-                        vertical-stretch: 1;
+                            vertical-stretch: 1;
                     }
 
                     if root.pair-code != "" : Text {
                         text: root.pair-code;
                         font-size: Theme.font-pair-code;
-                        font-weight: 700;
-                        letter-spacing: Theme.space-md;
-                        color: Palette.foreground;
+                        font-weight: 600;
+                        letter-spacing: 4px;
+                        color: Theme.text;
                         horizontal-alignment: center;
-                        vertical-alignment: center;
-                        vertical-stretch: 1;
+                            vertical-stretch: 1;
                     }
 
-                    Text {
+                    if root.pair-hint != "" : Text {
                         text: root.pair-hint;
-                        color: Palette.foreground;
-                        opacity: 0.7;
-                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
 
                     HorizontalBox {
                         alignment: end;
-                        spacing: Theme.space-lg;
-                        Button {
+                        spacing: Theme.space-2;
+                        AppButton {
                             text: "取消";
                             enabled: !root.pair-busy;
                             clicked => { root.pair-cancel(); }
                         }
-                        Button {
-                            text: "短码一致，确认";
+                        AppButton {
+                            text: "代码一致，确认";
                             primary: true;
                             enabled: root.pair-code != "" && !root.pair-busy;
                             clicked => { root.pair-respond(true); }
@@ -1836,178 +1982,124 @@ export component MainWindow inherits Window {
         }
     }
 
-    // 映射对话框：公开 / 接受 / 修改本机目录 / 删除 / 撤销授权。
-    if root.dialog != "" : Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
-        background: Theme.scrim;
+    DialogShell {
+        open: root.dialog != "";
+        title: root.dialog-title;
+        subtitle: root.dialog-hint;
+        error: root.dialog-error;
+        busy: root.dialog-busy;
+        danger: root.dialog == "delete" || root.dialog == "revoke";
+        tall: root.dialog == "create";
+        panel-height: root.dialog == "create" ? 480px
+            : (root.dialog == "delete" || root.dialog == "revoke") ? 360px
+            : 460px;
+        confirm-text: root.dialog-confirm-label;
+        confirm-enabled: root.dialog-confirm-enabled;
+        cancel => { root.mapping-dialog-cancel(); }
+        confirm => { root.mapping-dialog-confirm(); }
 
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(parent.width - 48px, 460px);
-            height: min(parent.height - 40px, root.mobile ? 440px : Theme.dialog-panel-height);
-            background: Palette.background;
-            border-width: Theme.border-hairline;
-            border-color: Palette.border;
-            border-radius: Theme.radius-lg;
+        if root.dialog == "create" : VerticalBox {
+            spacing: Theme.space-2;
+            FieldLabel { text: "共享给"; }
+            ComboBox {
+                model: root.trusted-names;
+                current-index <=> root.create-peer-index;
+                enabled: root.trusted-names.length > 0;
+            }
+            if root.trusted-names.length == 0 : Notice {
+                text: "还没有已配对设备，请先到「发现」页完成配对。";
+                tone: 2;
+            }
+            FieldLabel { text: "默认同步方式"; }
+            Segmented {
+                options: ["合并（只增不删）", "镜像（与对方一致）"];
+                current-index: root.create-mode-index;
+                changed(index) => { root.create-mode-index = index; }
+            }
+            Text {
+                text: "创建后默认方式不可修改；单次同步可临时改用另一种方式。";
+                font-size: Theme.font-caption;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+        }
 
-            mapping-focus := FocusScope {
-                init => { self.focus(); }
-                key-pressed(event) => {
-                    if (event.text == Key.Escape && !root.dialog-busy) {
-                        root.mapping-dialog-cancel();
-                        return accept;
-                    }
-                    return reject;
+        if root.dialog == "create" || root.dialog == "accept" || root.dialog == "change-root" : VerticalBox {
+            spacing: Theme.space-2;
+            HorizontalBox {
+                spacing: Theme.space-2;
+                FieldLabel { text: root.dialog == "change-root" ? "新的本机目录" : "本机目录"; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                AppButton {
+                    text: "浏览…";
+                    small: true;
+                    clicked => { root.browse-directory(); }
                 }
+            }
+            LineEdit {
+                init => { self.focus(); }
+                text <=> root.mapping-root;
+                placeholder-text: "本机目录绝对路径";
+                accessible-label: "本机目录";
+                min-width: 0px;
+            }
+            if root.dialog == "change-root" : Text {
+                text: "修改后旧目录的哈希缓存与同步基线会清空，下次同步重新扫描；不会移动或删除任何文件。";
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
 
-                VerticalBox {
-                    padding: Theme.space-4xl;
-                    spacing: Theme.space-lg;
+        if root.dialog == "accept" : Notice {
+            text: "接受后，本机目录也会作为只读源；对方可以在下一次连接时读取。";
+            tone: 0;
+        }
 
-                    Text {
-                        text: root.dialog-title;
-                        font-size: Theme.font-dialog;
-                        font-weight: 700;
-                        color: Palette.foreground;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.dialog-hint;
-                        font-size: Theme.font-body;
-                        color: Palette.foreground;
-                        opacity: 0.75;
-                        wrap: word-wrap;
-                    }
-
-                    if root.dialog == "create" : VerticalBox {
-                        spacing: Theme.space-md;
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            spacing: Theme.space-2xs;
-                            Text {
-                                text: "公开给";
-                                font-size: Theme.font-small;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                            }
-                            ComboBox {
-                                model: root.trusted-names;
-                                current-index <=> root.create-peer-index;
-                                enabled: root.trusted-names.length > 0;
-                            }
-                        }
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            spacing: Theme.space-2xs;
-                            Text {
-                                text: "默认模式";
-                                font-size: Theme.font-small;
-                                color: Palette.foreground;
-                                opacity: 0.6;
-                            }
-                            ComboBox {
-                                model: ["宽松（只增不删）", "严格（与源端一致）"];
-                                current-index <=> root.create-mode-index;
-                            }
-                        }
-                        if root.trusted-names.length > 0 : Text {
-                            text: "创建后默认模式不可修改；单次同步可临时覆盖。";
-                            font-size: Theme.font-caption;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            wrap: word-wrap;
-                        }
-                        if root.trusted-names.length == 0 : Text {
-                            text: "还没有已配对设备，请先到「发现」页完成配对。";
-                            font-size: Theme.font-small;
-                            color: root.warning-color;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    if root.dialog == "create" || root.dialog == "accept" || root.dialog == "change-root" : VerticalBox {
-                        spacing: Theme.space-2xs;
-                        Text {
-                            text: root.dialog == "change-root" ? "新的本机目录" : "本机目录";
-                            font-size: Theme.font-small;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                        }
-                        LineEdit {
-                            init => { self.focus(); }
-                            text <=> root.mapping-root;
-                            placeholder-text: "本机目录绝对路径";
-                        }
-                        if root.dialog == "change-root" : Text {
-                            text: "修改后旧目录的哈希缓存与同步基线会清空，下次同步重新扫描；不会移动或删除任何文件。";
-                            font-size: Theme.font-caption;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    if root.dialog == "delete" || root.dialog == "revoke" : Text {
-                        text: root.selected-root;
-                        font-size: Theme.font-small;
-                        color: Palette.foreground;
-                        opacity: 0.6;
-                        wrap: word-wrap;
-                    }
-
-                    if root.dialog-error != "" : Text {
-                        text: root.dialog-error;
-                        font-size: Theme.font-small;
-                        color: root.error-color;
-                        wrap: word-wrap;
-                    }
-
-                    Rectangle {
-                        vertical-stretch: 1;
-                    }
-
-                    HorizontalBox {
-                        alignment: end;
-                        spacing: Theme.space-lg;
-                        Button {
-                            text: "取消";
-                            enabled: !root.dialog-busy;
-                            clicked => { root.mapping-dialog-cancel(); }
-                        }
-                        Button {
-                            text: root.dialog-confirm-label;
-                            primary: true;
-                            enabled: !root.dialog-busy
-                                && (root.dialog != "create" || root.trusted-names.length > 0)
-                                && ((root.dialog != "create" && root.dialog != "accept" && root.dialog != "change-root") || root.mapping-root != "");
-                            clicked => { root.mapping-dialog-confirm(); }
-                        }
-                    }
+        if root.dialog == "delete" || root.dialog == "revoke" : Card {
+            VerticalBox {
+                padding: Theme.space-3;
+                spacing: Theme.space-1;
+                Text {
+                    text: root.selected-title;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.selected-root;
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.dialog == "delete"
+                        ? "停止共享后，对方将不能再读取该目录；本机文件不受影响。"
+                        : "撤销授权后，该目录不能再同步；本机文件不受影响。";
+                    font-size: Theme.font-caption;
+                    color: root.dialog == "delete" ? Theme.danger : Theme.text-secondary;
+                    wrap: word-wrap;
                 }
             }
         }
     }
 
-    // 冲突处理：逐项三选项；保存后才会写回预演结果。
     if root.conflict-dialog-open : Rectangle {
         x: 0;
         y: 0;
-        width: parent.width;
-        height: parent.height;
+        width: 100%;
+        height: 100%;
         background: Theme.scrim;
+        TouchArea { width: 100%; height: 100%; }
 
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(parent.width - 48px, 620px);
-            height: min(parent.height - 40px, 420px);
-            background: Palette.background;
-            border-width: Theme.border-hairline;
-            border-color: Palette.border;
+            width: min(parent.width - 32px, 680px);
+            height: min(parent.height - 40px, 560px);
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
             border-radius: Theme.radius-lg;
 
             conflict-focus := FocusScope {
@@ -2021,89 +2113,78 @@ export component MainWindow inherits Window {
                 }
 
                 VerticalBox {
-                    padding: Theme.space-4xl;
-                    spacing: Theme.space-lg;
+                    padding: Theme.dialog-padding;
+                    spacing: Theme.space-2;
 
                     Text {
-                        text: "处理冲突";
-                        font-size: Theme.font-dialog;
-                        font-weight: 700;
-                        color: Palette.foreground;
+                        text: "解决冲突";
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                        color: Theme.text;
                     }
                     Text {
-                        text: "逐项选择终局；全部选择后才能执行。保留本地会把该条目标为待定。";
-                        font-size: Theme.font-body;
-                        color: Palette.foreground;
-                        opacity: 0.75;
+                        text: "逐项选择终局；全部选择后才能同步。保留本机会把该条目标为待定。";
+                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
                         wrap: word-wrap;
                     }
 
                     HorizontalBox {
-                        spacing: Theme.space-md;
+                        spacing: Theme.space-2;
                         Text {
-                            text: "批量选择";
-                            font-size: Theme.font-small;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            vertical-alignment: center;
+                            text: "批量";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
                         }
-                        Button {
+                        AppButton {
                             text: "保留对方";
+                            small: true;
                             clicked => { root.choose-all-conflicts(1); }
                         }
-                        Button {
+                        AppButton {
                             text: "两边都留";
+                            small: true;
                             clicked => { root.choose-all-conflicts(2); }
                         }
-                        Button {
+                        AppButton {
                             text: "保留本地";
+                            small: true;
                             clicked => { root.choose-all-conflicts(3); }
                         }
-                        Rectangle {
-                            horizontal-stretch: 1;
-                        }
-                        Text {
+                        Rectangle { horizontal-stretch: 1; }
+                        Badge {
                             text: "\{root.conflict-draft-chosen}/\{root.conflict-total} 已选择";
-                            font-size: Theme.font-small;
-                            color: Palette.foreground;
-                            opacity: 0.6;
-                            vertical-alignment: center;
+                            tone: root.conflict-draft-chosen == root.conflict-total ? 2 : 0;
                         }
                     }
 
                     if root.conflicts.length == 0 : Text {
                         text: "当前没有需要处理的冲突。";
-                        color: Palette.foreground;
-                        opacity: 0.6;
+                        color: Theme.text-secondary;
                         vertical-stretch: 1;
                         horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                        }
 
                     if root.conflicts.length > 0 : ListView {
+                        vertical-stretch: 1;
                         for conflict[index] in root.conflicts : VerticalBox {
-                            padding-bottom: Theme.space-md;
-                            Rectangle {
-                                height: Theme.conflict-card-height;
-                                background: Palette.alternate-background;
-                                border-width: Theme.border-hairline;
-                                border-color: Palette.border;
-                                border-radius: Theme.radius-md;
-
+                            padding-bottom: Theme.space-2;
+                            Card {
+                                width: 100%;
+                                min-height: 96px;
                                 VerticalBox {
-                                    padding: Theme.space-lg;
-                                    spacing: Theme.space-sm;
-
+                                    padding: Theme.space-2;
+                                    spacing: Theme.space-1;
                                     Text {
                                         text: conflict.path;
                                         font-weight: 600;
-                                        color: Palette.foreground;
+                                        color: Theme.text;
                                         overflow: elide;
                                         Tooltip {
                                             VerticalBox {
                                                 Text {
                                                     text: conflict.path;
-                                                    color: Palette.foreground;
+                                                    color: Theme.text;
                                                 }
                                             }
                                         }
@@ -2111,25 +2192,30 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: conflict.detail;
                                         font-size: Theme.font-caption;
-                                        color: Palette.foreground;
-                                        opacity: 0.65;
+                                        color: Theme.text-secondary;
                                         overflow: elide;
                                     }
                                     HorizontalBox {
-                                        spacing: Theme.space-sm;
-                                        Button {
+                                        spacing: Theme.space-1;
+                                        AppButton {
                                             text: "保留对方";
-                                            primary: conflict.choice == 1;
+                                            small: true;
+                                            checked: conflict.choice == 1;
+                                            horizontal-stretch: 1;
                                             clicked => { root.choose-conflict(index, 1); }
                                         }
-                                        Button {
+                                        AppButton {
                                             text: "两边都留";
-                                            primary: conflict.choice == 2;
+                                            small: true;
+                                            checked: conflict.choice == 2;
+                                            horizontal-stretch: 1;
                                             clicked => { root.choose-conflict(index, 2); }
                                         }
-                                        Button {
+                                        AppButton {
                                             text: "保留本地";
-                                            primary: conflict.choice == 3;
+                                            small: true;
+                                            checked: conflict.choice == 3;
+                                            horizontal-stretch: 1;
                                             clicked => { root.choose-conflict(index, 3); }
                                         }
                                     }
@@ -2140,12 +2226,12 @@ export component MainWindow inherits Window {
 
                     HorizontalBox {
                         alignment: end;
-                        spacing: Theme.space-lg;
-                        Button {
+                        spacing: Theme.space-2;
+                        AppButton {
                             text: "取消";
                             clicked => { root.conflict-dialog-cancel(); }
                         }
-                        Button {
+                        AppButton {
                             text: "保存选择";
                             primary: true;
                             enabled: root.conflict-draft-chosen == root.conflict-total;
@@ -2157,21 +2243,21 @@ export component MainWindow inherits Window {
         }
     }
 
-    // 严格删除确认（G3）：展示方向与待删清单，确认后才发送执行命令。
     if root.delete-dialog-open : Rectangle {
         x: 0;
         y: 0;
-        width: parent.width;
-        height: parent.height;
+        width: 100%;
+        height: 100%;
         background: Theme.scrim;
+        TouchArea { width: 100%; height: 100%; }
 
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(parent.width - 48px, 560px);
-            height: min(parent.height - 40px, 400px);
-            background: Palette.background;
-            border-width: Theme.border-emphasis;
+            width: min(parent.width - 32px, 560px);
+            height: min(parent.height - 40px, 480px);
+            background: Theme.surface;
+            border-width: 2px;
             border-color: Theme.danger;
             border-radius: Theme.radius-lg;
 
@@ -2186,75 +2272,59 @@ export component MainWindow inherits Window {
                 }
 
                 VerticalBox {
-                    padding: Theme.space-4xl;
-                    spacing: Theme.space-lg;
+                    padding: Theme.dialog-padding;
+                    spacing: Theme.space-2;
 
                     HorizontalBox {
-                        spacing: Theme.space-md;
+                        spacing: Theme.space-2;
                         Text {
-                            text: "确认严格删除";
-                            font-size: Theme.font-dialog;
-                            font-weight: 700;
-                            color: Palette.foreground;
+                            text: "确认删除";
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                            color: Theme.text;
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        Rectangle {
-                            height: 22px;
-                            width: 44px;
-                            border-radius: Theme.radius-pill;
-                            background: Theme.danger-soft;
-                            Text {
-                                width: 100%;
-                                height: 100%;
-                                text: "危险";
-                                font-size: Theme.font-caption;
-                                font-weight: 600;
-                                color: Theme.danger;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                        Badge {
+                            text: "危险";
+                            tone: 4;
                         }
                     }
                     Text {
                         text: root.delete-hint;
-                        font-size: Theme.font-body;
-                        color: Palette.foreground;
-                        opacity: 0.75;
+                        font-size: Theme.font-small;
+                        color: Theme.text;
                         wrap: word-wrap;
                     }
                     Text {
-                        text: "以下本机条目将移入回收站后从映射目录删除（取消则不做任何写入）：";
-                        font-size: Theme.font-small;
+                        text: "以下本机条目将先移入回收站，再从共享目录删除。取消则不做任何写入。";
+                        font-size: Theme.font-caption;
                         color: Theme.danger;
                         wrap: word-wrap;
                     }
 
                     if root.delete-paths.length == 0 : Text {
                         text: "没有待删条目。";
-                        color: Palette.foreground;
-                        opacity: 0.6;
+                        color: Theme.text-secondary;
                         vertical-stretch: 1;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
                     }
 
                     if root.delete-paths.length > 0 : ListView {
+                        vertical-stretch: 1;
                         for path in root.delete-paths : Rectangle {
-                            height: 28px;
+                            min-height: 30px;
                             Text {
                                 width: 100%;
                                 text: path;
                                 font-size: Theme.font-small;
-                                color: Palette.foreground;
+                                color: Theme.text;
                                 horizontal-alignment: left;
                                 overflow: elide;
-                                vertical-alignment: center;
-                                Tooltip {
+                                    Tooltip {
                                     VerticalBox {
                                         Text {
                                             text: path;
-                                            color: Palette.foreground;
+                                            color: Theme.text;
                                         }
                                     }
                                 }
@@ -2264,14 +2334,14 @@ export component MainWindow inherits Window {
 
                     HorizontalBox {
                         alignment: end;
-                        spacing: Theme.space-lg;
-                        Button {
+                        spacing: Theme.space-2;
+                        AppButton {
                             text: "取消";
                             clicked => { root.delete-dialog-cancel(); }
                         }
-                        Button {
-                            text: "确认删除并执行";
-                            primary: true;
+                        AppButton {
+                            text: "移入回收站并同步";
+                            danger: true;
                             clicked => { root.delete-dialog-confirm(); }
                         }
                     }
@@ -2279,4 +2349,199 @@ export component MainWindow inherits Window {
             }
         }
     }
+
+    if root.quit-confirm-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.scrim;
+        TouchArea { width: 100%; height: 100%; }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 32px, 420px);
+            height: min(parent.height - 40px, 240px);
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            quit-focus := FocusScope {
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.cancel-quit();
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                VerticalBox {
+                    padding: Theme.dialog-padding;
+                    spacing: Theme.space-3;
+                    Text {
+                        text: "退出 LocalSync？";
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: "正在同步或检查变化。退出会中断当前操作；未完成的文件会保留在回收站或临时目录中。";
+                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalBox {
+                        alignment: end;
+                        spacing: Theme.space-2;
+                        AppButton {
+                            text: "继续使用";
+                            clicked => { root.cancel-quit(); }
+                        }
+                        AppButton {
+                            text: "退出";
+                            danger: true;
+                            clicked => { root.confirm-quit(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.picker-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.scrim;
+        TouchArea { width: 100%; height: 100%; }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 32px, 680px);
+            height: min(parent.height - 40px, 560px);
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            picker-focus := FocusScope {
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.picker-cancel();
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                VerticalBox {
+                    padding: Theme.dialog-padding;
+                    spacing: Theme.space-2;
+
+                    HorizontalBox {
+                        spacing: Theme.space-2;
+                        Text {
+                            text: root.picker-title;
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                            color: Theme.text;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        AppButton {
+                            text: "取消";
+                            small: true;
+                            ghost: true;
+                            clicked => { root.picker-cancel(); }
+                        }
+                    }
+
+                    Text {
+                        text: root.picker-path;
+                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    if root.picker-error != "" : Notice {
+                        text: root.picker-error;
+                        tone: 3;
+                    }
+
+                    if root.picker-entries.length == 0 : Text {
+                        text: "这个目录下没有子目录。";
+                        color: Theme.text-secondary;
+                        vertical-stretch: 1;
+                    }
+
+                    if root.picker-entries.length > 0 : ListView {
+                        vertical-stretch: 1;
+                        for entry in root.picker-entries : VerticalBox {
+                            padding-bottom: 2px;
+                            ClickableCard {
+                                width: 100%;
+                                min-height: 46px;
+                                label: entry.name;
+                                clicked => { root.picker-browse(entry.path); }
+                                HorizontalBox {
+                                    padding-left: Theme.space-3;
+                                    padding-right: Theme.space-3;
+                                    spacing: Theme.space-2;
+                                    Icon {
+                                        name: entry.parent ? "arrow-left" : "folder";
+                                        size: 16px;
+                                        color: Theme.text-muted;
+                                    }
+                                    Text {
+                                        text: entry.name;
+                                        color: Theme.text;
+                                        font-size: Theme.font-small;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if !entry.parent : Icon {
+                                        name: "chevron-right";
+                                        size: 15px;
+                                        color: Theme.text-muted;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalBox {
+                        alignment: end;
+                        spacing: Theme.space-2;
+                        AppButton {
+                            text: "取消";
+                            clicked => { root.picker-cancel(); }
+                        }
+                        AppButton {
+                            text: "使用此目录";
+                            primary: true;
+                            enabled: root.picker-path != "";
+                            clicked => { root.picker-select(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 仅用于强制整窗重绘：透明度极低，肉眼不可见。
+    if root.repaint-pulse > 0.0 : Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.background;
+        opacity: root.repaint-pulse;
+    }
+
 }

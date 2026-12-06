@@ -4,4 +4,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=ui/main.slint");
     println!("cargo:rerun-if-changed=ui/theme.slint");
+    println!("cargo:rerun-if-changed=ui/components.slint");
 }

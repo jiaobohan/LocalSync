@@ -196,9 +196,15 @@ async fn pull_creates_files_directories_mtime_and_baselines() {
     });
 
     let mut seen = 0_u64;
+    let mut saw_overall = false;
     let mut progress = |update: PullProgress| {
         seen = seen.max(update.received);
         assert!(update.received <= update.total);
+        if update.files_total > 0 {
+            saw_overall = true;
+            assert!(update.file_index < update.files_total);
+            assert!(update.bytes_done <= update.bytes_total);
+        }
     };
     let summary = engine_b
         .pull_mapping(
@@ -218,6 +224,7 @@ async fn pull_creates_files_directories_mtime_and_baselines() {
     assert_eq!(summary.deleted_files, 0);
     assert_eq!(summary.deleted_dirs, 0);
     assert!(seen > 0);
+    assert!(saw_overall, "执行同步时必须上报整体文件 / 字节进度");
 
     assert_eq!(b_root.read("hello.txt"), b"hello world");
     assert_eq!(b_root.read("nested/two.bin"), vec![0xab; 4096]);
