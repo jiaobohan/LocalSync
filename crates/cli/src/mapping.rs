@@ -165,7 +165,9 @@ fn print_mappings(store: &Store) -> Result<(), CliError> {
         let pending = store.pending_count(record.mapping_id)?;
         println!(
             "  本机目录={root}  授权={}  本机代数={}  本机摘要={local_digest}  对端代数={}  对端摘要={peer_digest}  待定={pending}",
-            if record.grant_revoked {
+            if !record.accepted {
+                "未接受"
+            } else if record.grant_revoked {
                 "已撤销"
             } else {
                 "有效"

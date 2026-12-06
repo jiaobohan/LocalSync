@@ -1820,6 +1820,7 @@ mod tests {
     use super::*;
     use localsync_engine::{ConnectionView, DeletePreviewView, PreviewCounts};
     use slint::Model as _;
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
 
     /// Slint 的平台是线程局部的；每个测试线程初始化自己的无头后端。
@@ -2007,6 +2008,113 @@ mod tests {
             trusted: true,
             outbound,
         })
+    }
+
+    /// 进程内点击：与 chain-note 的 UI 测试方式一致，不依赖系统合成输入。
+    fn click_at(window: &MainWindow, x: f32, y: f32) {
+        let w = window.window();
+        let position = slint::LogicalPosition::new(x, y);
+        w.dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        w.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        w.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    }
+
+    fn show_sized(window: &MainWindow, width: f32, height: f32) {
+        window.set_compact(height < 520.0);
+        window.show().unwrap();
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(width, height));
+    }
+
+    fn loose_counts() -> PreviewCounts {
+        PreviewCounts {
+            total: 17,
+            same: 10,
+            remote_only: 2,
+            local_only: 1,
+            different: 3,
+            pulls: 2,
+            overwrites: 3,
+            trashes: 1,
+            retains: 1,
+            ..PreviewCounts::default()
+        }
+    }
+
+    /// 预演面板里的按钮必须能被鼠标点中（面板已包在 ScrollView 里）。
+    #[test]
+    fn preview_actions_respond_to_pointer() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        h.apply(connected_event(0xab, "laptop"));
+        h.window.set_tab(1);
+        h.select(accepted.mapping_id);
+        h.apply(preview_event(
+            accepted.mapping_id,
+            loose_counts(),
+            vec![item(
+                "docs/reports/2026-12-plan.md",
+                PreviewClass::RemoteOnly,
+                PreviewAction::Pull,
+                None,
+                Some(4096),
+            )],
+            None,
+        ));
+        show_sized(&h.window, 900.0, 600.0);
+
+        let fired = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fired);
+        h.window.on_leave_preview(move || flag.set(true));
+
+        // 面板布局可能随字体微调，「取消预演」按钮附近的小范围扫描即可覆盖。
+        'probe: for y in (400..=450).step_by(6) {
+            for x in (340..=700).step_by(12) {
+                let (x, y) = (f64::from(x) as f32, f64::from(y) as f32);
+                click_at(&h.window, x, y);
+                if fired.get() {
+                    break 'probe;
+                }
+            }
+        }
+        assert!(fired.get(), "预演面板内的按钮必须响应鼠标点击");
+    }
+
+    /// 接受面板的路径输入框必须点击即聚焦，否则只能靠 Tab 才能输入。
+    #[test]
+    fn accept_path_input_focuses_on_click() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0x01, "phone")]));
+        let pending = mapping(0x03, 0x01, false, false, false, SyncMode::Strict);
+        h.apply(HostEvent::Mappings(vec![pending.clone()]));
+        h.apply(connection_event(0x01, "phone", false));
+        h.window.set_tab(1);
+        h.select(pending.mapping_id);
+        h.window.set_mapping_root("".into());
+        show_sized(&h.window, 900.0, 600.0);
+
+        click_at(&h.window, 600.0, 443.0);
+        h.window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "abc".into() });
+        assert_eq!(
+            h.window.get_mapping_root(),
+            "abc",
+            "点击路径输入框后应能直接输入"
+        );
     }
 
     #[test]

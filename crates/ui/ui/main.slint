@@ -409,7 +409,8 @@ export component MainWindow inherits Window {
                             padding-bottom: 8px;
                             Rectangle {
                                 // 最小窗口下收紧卡片，保证至少一张设备卡完整可见；内容更高时随内容增长。
-                                min-height: root.compact ? 64px : 88px;
+                                // 高度按内容（三行文本 + 内边距）留足余量，任何缩放下都不压边框。
+                                height: root.compact ? 80px : 98px;
                                 background: Palette.alternate-background;
                                 border-width: 1px;
                                 border-color: Palette.border;
@@ -554,7 +555,7 @@ export component MainWindow inherits Window {
                         for device in root.trusted : VerticalBox {
                             padding-bottom: 6px;
                             Rectangle {
-                                min-height: root.compact ? 56px : 68px;
+                                height: root.compact ? 60px : 72px;
                                 background: Palette.alternate-background;
                                 border-width: 1px;
                                 border-color: Palette.border;
@@ -673,7 +674,7 @@ export component MainWindow inherits Window {
                         for mapping in root.mappings : VerticalBox {
                             padding-bottom: 6px;
                             Rectangle {
-                                min-height: 76px;
+                                height: 88px;
                                 background: Palette.alternate-background;
                                 border-width: mapping.selected ? 2px : 1px;
                                 border-color: mapping.selected ? Palette.accent-background : Palette.border;
@@ -900,7 +901,7 @@ export component MainWindow inherits Window {
                                 for item in root.preview-items : VerticalBox {
                                     padding-bottom: 4px;
                                     Rectangle {
-                                        min-height: 44px;
+                                        height: 56px;
                                         background: Palette.alternate-background;
                                         border-width: 1px;
                                         border-color: Palette.border;
@@ -1201,7 +1202,7 @@ export component MainWindow inherits Window {
                     for entry in root.trash : VerticalBox {
                         padding-bottom: 6px;
                         Rectangle {
-                            min-height: 64px;
+                            height: 72px;
                             background: Palette.alternate-background;
                             border-width: 1px;
                             border-color: Palette.border;
@@ -1562,7 +1563,7 @@ export component MainWindow inherits Window {
                     for conflict[index] in root.conflicts : VerticalBox {
                         padding-bottom: 6px;
                         Rectangle {
-                            min-height: 92px;
+                            height: 100px;
                             background: Palette.alternate-background;
                             border-width: 1px;
                             border-color: Palette.border;

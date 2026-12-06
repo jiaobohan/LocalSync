@@ -24,7 +24,8 @@ pub enum MappingOrigin {
     Mirrored = 1,
 }
 
-/// 一条映射记录。`grant_revoked` 由 `grants.revoked_at` 联接得出，不是独立列。
+/// 一条映射记录。`grant_revoked` 由 `grants.revoked_at` 联接得出，不是独立列；
+/// 只有「已接受」的映射才谈得上撤销。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingRecord {
     /// 映射标识，双端同值。
@@ -55,7 +56,7 @@ pub struct MappingRecord {
     pub accepted: bool,
     /// 对端镜像行连续缺失完整列表的次数。
     pub missing_listings: u32,
-    /// 本端授权是否已撤销（或从未建立）。
+    /// 本端授权是否已撤销（仅对已接受映射成立；待接受映射为 `false`）。
     pub grant_revoked: bool,
 }
 
@@ -646,7 +647,7 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<MappingRecord> {
         accepted,
         missing_listings: u32::try_from(missing_listings)
             .map_err(|_| row_error("missing_listings", "超出 u32"))?,
-        grant_revoked: grant_id.is_none() || revoked_at.is_some(),
+        grant_revoked: accepted && (grant_id.is_none() || revoked_at.is_some()),
     })
 }
 
@@ -828,6 +829,32 @@ mod tests {
         let change = store.apply_listing(peer, &listing(Vec::new()), 11).unwrap();
         assert_eq!(change.deleted, 1);
         assert!(store.mapping(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_mirror_is_not_reported_as_revoked() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let id = mapping(1);
+        store
+            .apply_listing(peer, &listing(vec![info(id, SyncMode::Loose)]), 10)
+            .unwrap();
+        let record = store.mapping(id).unwrap().unwrap();
+        assert!(!record.accepted, "列表下发的镜像映射默认待接受");
+        assert!(
+            !record.grant_revoked,
+            "待接受映射尚未建立授权，不得标记为已撤销"
+        );
+
+        store.accept_mapping(id, b"/b", 11).unwrap();
+        let record = store.mapping(id).unwrap().unwrap();
+        assert!(record.accepted);
+        assert!(!record.grant_revoked);
+
+        store.revoke_mapping_grant(id, 12).unwrap();
+        assert!(store.mapping(id).unwrap().unwrap().grant_revoked);
     }
 
     #[test]

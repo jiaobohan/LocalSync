@@ -393,6 +393,20 @@
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（315 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿。
 - 遗留：预演差异列表可视行数仍受头部信息密度限制（900×600 客户区下头部约占 214 px，列表仅余约 104 px ≈ 2 行），需 M7f 重排统计 / 操作行；640×420 下下拉项文案省略；自定义对话框 Esc 不关闭。
 
+**进度（2026-12-06，M7e 真机验收第三轮：待接受语义、卡片高度与进程内交互测试）**：
+
+- 缺陷与修复：
+  - 待接受映射误显示「授权已撤销：该映射不能预演或同步」：`MappingRecord.grant_revoked` 原为 `grant_id.is_none() || revoked_at.is_some()`，镜像行在接受前本就没有授权。改为 `accepted && (grant_id.is_none() || revoked_at.is_some())`；引擎各处本就先判 `accepted`，授权门禁不变。CLI `mapping list` 的授权列区分 `未接受` / `有效` / `已撤销`。
+  - 预演差异行、映射卡、设备卡等卡片内容压边框：卡片 `min-height` 不随内容增高，改为按内容留足余量的固定高度（设备卡 98/80、已配对卡 72/60、映射卡 88、差异行 56、回收站行 72、冲突行 100，单位为逻辑像素）。
+- 验收结论修正：S5/S8 期间记录的「面板内按钮点击无效」「路径输入框点击不聚焦」确认为自动化脚本坐标换算误差（按钮行随内容移动），产品无缺陷；改为进程内驱动后两项均通过。
+- 测试方式调整（参考 chain-note）：不再使用 xdg-desktop-portal RemoteDesktop 合成系统输入，改为 `i-slint-backend-testing` + `WindowEvent` 在进程内点击/输入；视觉证据用无头快照（`render_m7_screenshots`）。新增两个交互用例：`preview_actions_respond_to_pointer`（点击预演面板按钮触发 `leave-preview`）、`accept_path_input_focuses_on_click`（点击路径输入框后可直接键入）。
+- 证据：
+  - `crates/store` 新增 `pending_mirror_is_not_reported_as_revoked`（待接受/已接受/已撤销三态）；
+  - `crates/ui` 交互用例 2 个（总数 29，含 1 个截图生成器忽略项）；
+  - 无头快照复验：`m7d-preview-900x600.png` 差异行说明文字回到卡片内、`m7d-mappings-min-640x420.png` 映射卡三行完整；
+  - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（315 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿。
+- 遗留：640×420 下「本次模式」下拉项文案在弹层内仍被省略（M7f 项）；自定义对话框 Esc 不关闭（M7f 项）；双机完整重跑待执行，M7e 仍不能标为完成。
+
 **M7f 视觉与交互打磨（S–M，未开始）**：
 
 **目标**：在 M7e 功能验收之后统一视觉与交互细节，不改变同步语义、不新增协议。
