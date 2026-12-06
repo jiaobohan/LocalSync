@@ -1,5 +1,5 @@
-//! M7e Slint 界面：设备发现与配对、映射管理、差异预演、同步进度、
-//! 冲突三选项、严格删除确认与回收站撤销。
+//! M7f Slint 界面：设备发现与配对、映射管理、差异预演、同步进度、
+//! 冲突三选项、严格删除确认与回收站撤销；视觉 token 在 `ui/theme.slint`。
 //!
 //! 只使用宿主已经提供的命令 / 事件通道。Slint 在主线程，`HostHandle`
 //! 自带宿主线程，UI 定时器非阻塞取事件。
@@ -64,6 +64,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     wire_callbacks(&window, &host, &state, &models);
 
+    // 原生标题栏在窗口创建后立即跟随主题；之后由定时器检测深浅色切换。
+    window.show()?;
+    let mut last_dark = window.get_dark_theme();
+    sync_title_bar(&window, last_dark);
+
     // 100ms 轮询：宿主事件只在本机吞吐，轮询延迟对界面无感；不用额外异步线程。
     let timer = Timer::default();
     {
@@ -79,6 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[allow(clippy::cast_precision_loss)]
             let logical_height = window.window().size().height as f32 / scale;
             window.set_compact(logical_height < 520.0);
+            let dark = window.get_dark_theme();
+            if dark != last_dark {
+                sync_title_bar(&window, dark);
+                last_dark = dark;
+            }
             loop {
                 let Ok(event) = host.borrow_mut().try_next_event() else {
                     break;
@@ -104,6 +114,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         host.into_inner().shutdown();
     }
     Ok(())
+}
+
+/// 原生标题栏跟随主题：Windows 由 DWM 绘制，其它平台由桌面环境统一绘制。
+///
+/// 平台差异集中在 `localsync_platform::set_dark_title_bar`：这里只取当前窗口的
+/// 原始句柄；无原生窗口（测试后端 / 窗口尚未创建）时静默跳过。
+fn sync_title_bar(window: &MainWindow, dark: bool) {
+    use slint::winit_030::WinitWindowAccessor as _;
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    let _ = window.window().with_winit_window(|winit_window| {
+        winit_window
+            .window_handle()
+            .ok()
+            .is_some_and(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(win32) => {
+                    localsync_platform::set_dark_title_bar(win32.hwnd.get(), dark)
+                }
+                _ => false,
+            })
+    });
 }
 
 /// 界面侧缓存的宿主事件数据。
@@ -679,7 +710,7 @@ fn default_status(state: &UiState) -> String {
                 format!("对端已连接：{name}（{addr}）")
             }
         }
-        _ if state.peers.is_empty() => "发现已启动，等待对端上线".to_owned(),
+        _ if state.peers.is_empty() => "正在搜索同一 WiFi 下的设备…".to_owned(),
         _ => format!("已发现 {} 台设备", state.peers.len()),
     }
 }
@@ -737,7 +768,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_dialog_error("".into());
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
-            window.set_status("发现已启动，等待对端上线".into());
+            window.set_status("正在搜索同一 WiFi 下的设备…".into());
         }
         HostEvent::Peers(list) => {
             state.peers = list;
@@ -745,7 +776,14 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 .peers
                 .set_vec(peer_rows(&state.peers, &state.trusted));
             if !window.get_pairing() && !window.get_connected() && !window.get_connecting() {
-                window.set_status(format!("已发现 {} 台设备", state.peers.len()).into());
+                window.set_status(
+                    if state.peers.is_empty() {
+                        "正在搜索同一 WiFi 下的设备…".to_owned()
+                    } else {
+                        format!("已发现 {} 台设备", state.peers.len())
+                    }
+                    .into(),
+                );
             }
         }
         HostEvent::Trusted(list) => {
@@ -843,7 +881,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_pair_wait_mode(false);
                 window.set_pair_cancelling(false);
             }
-            window.set_status(format!("配对失败：{detail}").into());
+            window.set_status(format!("配对失败：{detail}；请让对端进入等待后重试").into());
         }
         HostEvent::Mappings(list) => {
             state.mappings = list;
@@ -889,26 +927,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         HostEvent::Preview(preview) => {
             state.previewing = false;
             window.set_previewing(false);
-            let (line1, line2, note) = preview_texts(&preview);
+            let (counts, counts_detail) = preview_texts(&preview);
             let title = preview_title(&preview, &state.mappings, &state.trusted);
             let confirmation = preview.confirmation.is_some();
             window.set_preview_title(title.into());
             window.set_preview_mode(mode_label(preview.mode).into());
-            window.set_preview_counts_line1(line1.into());
-            window.set_preview_counts_line2(line2.into());
-            window.set_preview_counts_compact(
-                format!(
-                    "共 {} 项 · 拉取 {} · 覆盖 {} · 删除 {} · 冲突 {} · 待定 {}",
-                    preview.counts.total,
-                    preview.counts.pulls,
-                    preview.counts.overwrites,
-                    preview.counts.trashes,
-                    preview.counts.conflicts,
-                    preview.counts.pending
-                )
-                .into(),
-            );
-            window.set_preview_note(note.into());
+            window.set_preview_counts(counts.into());
+            window.set_preview_counts_detail(counts_detail.into());
             window.set_preview_open(true);
             window.set_summary_open(false);
             window.set_summary_text("".into());
@@ -1045,7 +1070,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             }
             window.set_preview_warning("".into());
             window.set_needs_delete_confirm(false);
-            window.set_status(format!("错误：{detail}").into());
+            window.set_status(
+                format!("错误：{detail}。请确认对端在线、映射目录可读写后重试。").into(),
+            );
             update_selected(window, state);
             refresh_can_execute(window, state);
         }
@@ -1633,14 +1660,15 @@ fn save_conflict_choices(window: &MainWindow, state: &mut UiState, models: &Mode
     true
 }
 
-fn preview_texts(view: &SyncPreviewView) -> (String, String, String) {
+/// 预演头部的一行统计与完整口径。
+///
+/// 常规窗口（900×600）下必须保持单行：头部每多一行，差异列表就少一行可见
+/// （M7e 验收时 7 项差异只能看到约 2 行）。完整分类放在悬停提示里。
+fn preview_texts(view: &SyncPreviewView) -> (String, String) {
     let counts = &view.counts;
-    let line1 = format!(
-        "共 {} 项 · 仅源端 {} · 仅本机 {} · 双方不同 {} · 碰撞 {}",
-        counts.total, counts.remote_only, counts.local_only, counts.different, counts.collisions
-    );
-    let line2 = format!(
-        "拉取 {} · 覆盖 {} · 删除 {} · 保留 {} · 冲突 {} · 待定 {}",
+    let summary = format!(
+        "共 {} 项 · 拉取 {} · 覆盖 {} · 删除 {} · 保留 {} · 冲突 {} · 待定 {}",
+        counts.total,
         counts.pulls,
         counts.overwrites,
         counts.trashes,
@@ -1648,8 +1676,16 @@ fn preview_texts(view: &SyncPreviewView) -> (String, String, String) {
         counts.conflicts,
         counts.pending
     );
-    let note = format!("一致 {} 项未列出 · 共 {} 项", counts.same, counts.total);
-    (line1, line2, note)
+    let detail = format!(
+        "总条目 {} · 一致 {} 项（列表未列出） · 仅源端 {} · 仅本机 {} · 双方不同 {} · 路径碰撞 {}",
+        counts.total,
+        counts.same,
+        counts.remote_only,
+        counts.local_only,
+        counts.different,
+        counts.collisions
+    );
+    (summary, detail)
 }
 
 fn preview_title(
@@ -2140,6 +2176,167 @@ mod tests {
         }
     }
 
+    fn press_escape(window: &MainWindow) {
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+    }
+
+    /// 无原生窗口（测试后端 / 窗口尚未创建）时标题栏同步必须是空操作。
+    #[test]
+    fn title_bar_sync_is_a_no_op_without_native_window() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        sync_title_bar(&window, true);
+        sync_title_bar(&window, false);
+    }
+
+    /// 自定义对话框按 Esc 关闭；提交 / 配对进行中不响应，避免中途丢失状态。
+    #[test]
+    fn escape_closes_custom_dialogs() {
+        init_headless_backend();
+        let h = Harness::new();
+        show_sized(&h.window, 900.0, 600.0);
+
+        let mapping_cancels = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&mapping_cancels);
+            h.window
+                .on_mapping_dialog_cancel(move || flag.set(flag.get() + 1));
+        }
+        h.window.set_dialog("delete".into());
+        let _ = h.window.window().take_snapshot();
+        press_escape(&h.window);
+        assert_eq!(mapping_cancels.get(), 1, "映射对话框 Esc 应取消");
+
+        // 提交中：Esc 不关闭，避免请求已发出后界面状态与宿主不一致。
+        h.window.set_dialog_busy(true);
+        press_escape(&h.window);
+        assert_eq!(mapping_cancels.get(), 1, "提交中的映射对话框不应响应 Esc");
+        h.window.set_dialog_busy(false);
+        h.window.set_dialog("".into());
+
+        let conflict_cancels = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&conflict_cancels);
+            h.window.on_conflict_dialog_cancel(move || flag.set(true));
+        }
+        h.window.set_conflict_dialog_open(true);
+        let _ = h.window.window().take_snapshot();
+        press_escape(&h.window);
+        assert!(conflict_cancels.get(), "冲突对话框 Esc 应放弃草稿");
+        h.window.set_conflict_dialog_open(false);
+
+        let delete_cancels = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&delete_cancels);
+            h.window.on_delete_dialog_cancel(move || flag.set(true));
+        }
+        h.window.set_delete_dialog_open(true);
+        let _ = h.window.window().take_snapshot();
+        press_escape(&h.window);
+        assert!(delete_cancels.get(), "删除确认 Esc 应取消");
+        h.window.set_delete_dialog_open(false);
+
+        let pair_cancels = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&pair_cancels);
+            h.window.on_pair_cancel(move || flag.set(flag.get() + 1));
+        }
+        h.window.set_pairing(true);
+        let _ = h.window.window().take_snapshot();
+        press_escape(&h.window);
+        assert_eq!(pair_cancels.get(), 1, "配对浮层 Esc 应取消");
+
+        h.window.set_pair_busy(true);
+        press_escape(&h.window);
+        assert_eq!(pair_cancels.get(), 1, "配对进行中不应响应 Esc");
+    }
+
+    /// 创建 / 接受映射的路径输入框打开即聚焦，Esc 仍会冒泡到对话框。
+    #[test]
+    fn create_dialog_focuses_path_input_and_keeps_escape() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        show_sized(&h.window, 900.0, 600.0);
+
+        h.window.set_dialog("create".into());
+        h.window.set_mapping_root("".into());
+        let _ = h.window.window().take_snapshot();
+        h.window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: "D:/sync".into(),
+            });
+        assert_eq!(h.window.get_mapping_root(), "D:/sync");
+
+        let cancelled = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&cancelled);
+            h.window.on_mapping_dialog_cancel(move || flag.set(true));
+        }
+        press_escape(&h.window);
+        assert!(cancelled.get(), "输入框聚焦时 Esc 仍应取消对话框");
+    }
+
+    /// 预演头部重排后，900×600 常规窗口要能看到 ≥5 行差异。
+    #[test]
+    fn preview_header_leaves_room_for_five_rows() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        h.apply(connected_event(0xab, "laptop"));
+        h.window.set_tab(1);
+        h.select(accepted.mapping_id);
+        let items = (0..7)
+            .map(|index| {
+                item(
+                    &format!("docs/reports/2026-12-plan-{index}.md"),
+                    PreviewClass::RemoteOnly,
+                    PreviewAction::Pull,
+                    None,
+                    Some(4096),
+                )
+            })
+            .collect();
+        h.apply(preview_event(
+            accepted.mapping_id,
+            loose_counts(),
+            items,
+            None,
+        ));
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+
+        let viewport = h.window.get_detail_viewport_height();
+        let header = h.window.get_preview_header_height();
+        let space = h.window.get_preview_list_space();
+        let pitch = h.window.get_preview_row_pitch();
+        assert!(header > 0.0, "预演头部高度未随布局更新");
+        assert!(pitch > 0.0, "预演行距未随布局更新");
+        assert!(
+            space >= 5.0 * pitch,
+            "常规窗口差异列表不足 5 行：viewport={viewport} header={header} list={space} pitch={pitch}"
+        );
+
+        // 最小窗口允许滚动，但头部与列表都必须有可用空间。
+        show_sized(&h.window, 640.0, 420.0);
+        let _ = h.window.window().take_snapshot();
+        let space = h.window.get_preview_list_space();
+        eprintln!(
+            "min list={space} header={}",
+            h.window.get_preview_header_height()
+        );
+        assert!(space > 0.0, "640×420 下不能把差异列表压没");
+    }
+
     /// 预演面板里的按钮必须能被鼠标点中（面板已包在 ScrollView 里）。
     #[test]
     fn preview_actions_respond_to_pointer() {
@@ -2170,9 +2367,9 @@ mod tests {
         let flag = Rc::clone(&fired);
         h.window.on_leave_preview(move || flag.set(true));
 
-        // 面板布局可能随字体微调，「取消预演」按钮附近的小范围扫描即可覆盖。
-        'probe: for y in (400..=450).step_by(6) {
-            for x in (340..=700).step_by(12) {
+        // 面板布局可能随字体微调：在标题行右侧「取消预演」附近扫描。
+        'probe: for y in (220..=300).step_by(4) {
+            for x in (600..=880).step_by(8) {
                 let (x, y) = (f64::from(x) as f32, f64::from(y) as f32);
                 click_at(&h.window, x, y);
                 if fired.get() {
@@ -2198,9 +2395,9 @@ mod tests {
         h.window.set_mapping_root("".into());
         show_sized(&h.window, 900.0, 600.0);
 
-        // 输入框纵向位置随字体 / 卡片高度略有变化：在中心线附近扫描，命中即输入。
+        // 输入框纵向位置随字体 / 卡片高度 / 页头密度变化：在详情面板中部扫描，命中即输入。
         let mut focused = false;
-        for y in (400..=450).step_by(3) {
+        for y in (300..=420).step_by(3) {
             h.window.set_mapping_root("".into());
             click_at(&h.window, 600.0, f64::from(y) as f32);
             h.window
@@ -3436,6 +3633,7 @@ mod tests {
         conflicts.window.set_conflict_draft_chosen(2);
         conflicts.window.set_conflict_dialog_open(true);
         conflicts.snapshot(&out.join("m7e-conflicts-900x600.png"), 900.0, 600.0);
+        conflicts.snapshot(&out.join("m7e-conflicts-min-640x420.png"), 640.0, 420.0);
 
         // M7e：严格删除确认。
         let mut deletes = Harness::new();
@@ -3473,6 +3671,11 @@ mod tests {
             &deletes.models,
         );
         deletes.snapshot(&out.join("m7e-delete-confirm-900x600.png"), 900.0, 600.0);
+        deletes.snapshot(
+            &out.join("m7e-delete-confirm-min-640x420.png"),
+            640.0,
+            420.0,
+        );
 
         // M7e：回收站页签。
         let mut trash = Harness::new();
@@ -3512,5 +3715,40 @@ mod tests {
         trash.window.set_tab(2);
         trash.snapshot(&out.join("m7e-trash-900x600.png"), 900.0, 600.0);
         trash.snapshot(&out.join("m7e-trash-min-640x420.png"), 640.0, 420.0);
+
+        // M7f：头部重排后的预演密度（7 项差异）与 640 宽模式按钮。
+        let mut dense = Harness::new();
+        dense.apply(ready_event());
+        dense.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        dense.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        dense.apply(connected_event(0xab, "laptop"));
+        dense.select(accepted.mapping_id);
+        dense.window.set_tab(1);
+        let dense_items = (0..7)
+            .map(|index| {
+                item(
+                    &format!("docs/reports/2026-12-plan-{index}.md"),
+                    PreviewClass::RemoteOnly,
+                    PreviewAction::Pull,
+                    None,
+                    Some(4096),
+                )
+            })
+            .collect();
+        dense.apply(preview_event(
+            accepted.mapping_id,
+            PreviewCounts {
+                total: 7,
+                remote_only: 7,
+                pulls: 7,
+                ..PreviewCounts::default()
+            },
+            dense_items,
+            None,
+        ));
+        dense.snapshot(&out.join("m7f-preview-dense-900x600.png"), 900.0, 600.0);
+        dense.snapshot(&out.join("m7f-preview-dense-640x420.png"), 640.0, 420.0);
+        dense.window.set_sync_mode_index(1);
+        dense.snapshot(&out.join("m7f-mode-strict-640x420.png"), 640.0, 420.0);
     }
 }

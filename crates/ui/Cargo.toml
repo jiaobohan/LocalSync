@@ -20,6 +20,8 @@ slint = { workspace = true, features = [
     "compat-1-18",
     "backend-winit",
     "renderer-software",
+    # 读取当前 winit 窗口句柄，把 Windows 原生标题栏切到深色（M7f）。
+    "unstable-winit-030",
 ] }
 
 [build-dependencies]

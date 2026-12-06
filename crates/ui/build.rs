@@ -3,4 +3,5 @@ fn main() {
         panic!("编译 Slint UI 失败：{error}");
     }
     println!("cargo:rerun-if-changed=ui/main.slint");
+    println!("cargo:rerun-if-changed=ui/theme.slint");
 }

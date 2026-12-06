@@ -15,7 +15,8 @@ crates/
 ├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
 ├── platform/           数据目录、私钥安全存储（DPAPI / Secret Service / 0600 回退）、
 │                       路径编解码、根路径归一化、mtime 容差、文件监听
-│                       （inotify / ReadDirectoryChangesW）、原子替换 / mtime / 剩余空间（M2–M5、M7）
+│                       （inotify / ReadDirectoryChangesW）、原子替换 / mtime / 剩余空间、
+│                       原生标题栏深浅色（DWM）（M2–M5、M7）
 ├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存、
 │                       哈希缓存与基线、同步记录（M2–M5）
 ├── fs/                 全量扫描、BLAKE3 哈希缓存、规范清单摘要、折叠碰撞、
@@ -25,12 +26,13 @@ crates/
 │                       文件拉取执行器与只读文件源（M3–M5）、
 │                       预演 / 执行拆分与命令 / 事件宿主（M7）
 ├── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
-└── ui/                 Slint 桌面骨架：设备 / 私钥保护 / 发现列表（M7b）
+└── ui/                 Slint 桌面界面：设备 / 配对 / 映射 / 预演 / 冲突 / 回收站，
+                        视觉 token 在 `ui/theme.slint`（M7b–M7f）
 
 tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
 ```
 
-`ui` 只通过 `HostHandle` 的命令 / 事件通道与引擎交互；配对、映射、差异、冲突与回收站界面按 M7c–M7e 接入。
+`ui` 只通过 `HostHandle` 的命令 / 事件通道与引擎交互；M7f 只调整视觉与交互，不新增宿主命令 / 事件。
 
 分层与依赖方向见 `AGENTS.md` 第 3 节。`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
@@ -41,7 +43,7 @@ tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不
 | rustc / cargo | 1.99.1 |
 | edition | 2024（`rust-version = 1.92`，Slint 1.18 的 MSRV） |
 | 已装 target | `x86_64-pc-windows-msvc`、`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`、`x86_64-unknown-linux-gnu`（std；无 Linux C 工具链） |
-| Android SDK | `C:\Users\14383\AppData\Local\Android\Sdk`（`ANDROID_HOME`） |
+| Android SDK | Android SDK 安装目录（`ANDROID_HOME`） |
 | Android 包 | `cmdline-tools;19.0`、`platform-tools;37.0.3`（adb）、`platforms;android-35`、`build-tools;35.0.0`、`ndk;27.3.13750724`（r27d） |
 | `ANDROID_NDK_HOME` | `%ANDROID_HOME%\ndk\27.3.13750724` |
 | cargo-ndk | 4.1.2 |
@@ -190,7 +192,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
-| 代理误配：`~/.gitconfig` 的 `http.proxy=127.0.0.1:7897` 指向未运行的本地代理，cargo 也会读它 | 访问 crates.io 报 `Failed to connect ... over proxy 127.0.0.1` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器删该文件或改回代理地址 |
+| 代理误配：用户全局 git 配置的 `http.proxy=127.0.0.1:7897` 指向未运行的本地代理，cargo 也会读它 | 访问 crates.io 报 `Failed to connect ... over proxy 127.0.0.1` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器删该文件或改回代理地址 |
 | 本机只有 Windows 与 Android target；`x86_64-unknown-linux-gnu` std 已装，但缺少 Linux C 工具链 | `ring` / SQLite 的交叉构建需要 `x86_64-linux-gnu-gcc`，本机无法完成 Debian 全量 check | `platform` 的 Secret Service 适配已用独立临时 crate 对 `secret-service` API 做过编译验证；M7b / M7e 必须在 Debian 原生环境构建并做钥匙环实测 |
 | 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址，link-local 无 scope id 不可拨号） | v1 只承诺 IPv4 局域网；IPv6-only 网络列入二期评估 |
 | Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`（API 30+），全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |
@@ -325,13 +327,13 @@ adb shell am start -n dev.localsync.t1notify/.MainActivity
 
 ```bash
 git bundle create localsync.bundle --all     # 约 109 KB，含完整提交历史
-scp localsync.bundle <user>@<debian>:/tmp/
+scp localsync.bundle <user>@<debian>:<临时目录>/
 ```
 
 Debian 侧：
 
 ```bash
-git clone /tmp/localsync.bundle localsync && cd localsync
+git clone <临时目录>/localsync.bundle localsync && cd localsync
 ```
 
 不要在 Windows 侧交叉编译：仓库只保证 host 目标，Linux 二进制在 Debian 上原生构建最省事。
@@ -341,7 +343,7 @@ git clone /tmp/localsync.bundle localsync && cd localsync
 ```bash
 sudo apt update && sudo apt install -y build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-source "$HOME/.cargo/env"
+# 确保 cargo 已在 PATH 中
 rustc --version          # 必须 >= 1.92（edition 2024 + Slint 1.18）；Debian apt 自带的多半过旧
 cargo build --release -p localsync-cli
 ```
@@ -413,14 +415,15 @@ cargo ndk -t arm64-v8a --platform 30 build -p localsync-cli      通过（Unix �
 
 ### 1. 双实例配对实测（本机 127.0.0.1）
 
-同一台机器跑两个实例必须用不同的 `--data-dir`（否则设备 ID 相同、仲裁失效）：
+同一台机器跑两个实例必须用不同的 `--data-dir`（否则设备 ID 相同、仲裁失效）。
+下列 `<data-a>` / `<data-b>` / `<data-c>` 为自选临时数据目录：
 
 ```bash
 # 终端 A：等待入站
-localsync pair --wait --listen 127.0.0.1:47001 --timeout 25 --name waiter --data-dir /tmp/ls-a
+localsync pair --wait --listen 127.0.0.1:47001 --timeout 25 --name waiter --data-dir <data-a>
 
 # 终端 B：主动拨号
-localsync pair --to 127.0.0.1:47001 --timeout 10 --name dialer --listen 127.0.0.1:47002 --data-dir /tmp/ls-b
+localsync pair --to 127.0.0.1:47001 --timeout 10 --name dialer --listen 127.0.0.1:47002 --data-dir <data-b>
 ```
 
 两端都打印同一短码（本次 `127275`），各自输入 `y` 后两端均打印"配对成功"。
@@ -431,11 +434,11 @@ localsync pair --to 127.0.0.1:47001 --timeout 10 --name dialer --listen 127.0.0.
 
 ```bash
 # 已配对设备：直连成功
-localsync serve   --listen 127.0.0.1:47010 --timeout 20 --name waiter --data-dir /tmp/ls-a
-localsync connect --to 127.0.0.1:47010 --once --timeout 10 --name dialer --data-dir /tmp/ls-b
+localsync serve   --listen 127.0.0.1:47010 --timeout 20 --name waiter --data-dir <data-a>
+localsync connect --to 127.0.0.1:47010 --once --timeout 10 --name dialer --data-dir <data-b>
 
 # 未配对设备：被拒绝（两端都有提示）
-localsync connect --to 127.0.0.1:47010 --once --timeout 10 --name stranger --data-dir /tmp/ls-c
+localsync connect --to 127.0.0.1:47010 --once --timeout 10 --name stranger --data-dir <data-c>
 ```
 
 同一 `--data-dir` 重启后设备 ID 不变，信任库（`<data-dir>/localsync.db`）保留，`connect` 直接成功。
@@ -470,23 +473,24 @@ cargo check -p localsync-platform --target x86_64-pc-windows-msvc  通过
 
 ### 2. 双进程映射与清单实测（本机 127.0.0.1）
 
-沿用 M2 的已配对实例；A 为本端创建方，B 为接受方：
+沿用 M2 的已配对实例；A 为本端创建方，B 为接受方。
+`<data-a>` / `<data-b>` / `<root-a>` / `<root-b>` 为自选临时目录：
 
 ```bash
 # A 创建映射（对端用 B 的设备 ID 前缀）
-localsync mapping create --peer a7bb03a7 --root D:/tmp/ls-root-a --mode loose --data-dir D:/tmp/ls-a
+localsync mapping create --peer a7bb03a7 --root <root-a> --mode loose --data-dir <data-a>
 # A 提供服务，夹具 10 条、代数 7
 localsync serve --listen 127.0.0.1:47102 --timeout 25 \
-  --fixture-entries 10 --fixture-generation 7 --data-dir D:/tmp/ls-a
+  --fixture-entries 10 --fixture-generation 7 --data-dir <data-a>
 # B 对账，看到待接受
-localsync connect --to 127.0.0.1:47102 --once --data-dir D:/tmp/ls-b
-localsync mapping list --data-dir D:/tmp/ls-b
+localsync connect --to 127.0.0.1:47102 --once --data-dir <data-b>
+localsync mapping list --data-dir <data-b>
 
 # B 接受后拉取清单
-localsync mapping accept <mapping_id> --root D:/tmp/ls-root-b --data-dir D:/tmp/ls-b
+localsync mapping accept <mapping_id> --root <root-b> --data-dir <data-b>
 localsync serve --listen 127.0.0.1:47103 --timeout 20 \
-  --fixture-entries 10 --fixture-generation 7 --data-dir D:/tmp/ls-a
-localsync connect --to 127.0.0.1:47103 --once --fetch <mapping_id> --data-dir D:/tmp/ls-b
+  --fixture-entries 10 --fixture-generation 7 --data-dir <data-a>
+localsync connect --to 127.0.0.1:47103 --once --fetch <mapping_id> --data-dir <data-b>
 ```
 
 本次结果：
@@ -599,8 +603,10 @@ M6 退出门槛证据：`doc/Roadmap.md` M6 进度节（18 个集成用例 + 回
 
 | 主机 | 角色 | 数据目录 | 测试根目录 |
 | --- | --- | --- | --- |
-| Windows 11 | 创建映射 / 目标 / 反向源 | `D:\LocalSyncTest\data-win` | `D:\LocalSyncTest\root-win` |
-| Debian | 接受映射 / 源 | `~/localsync-test/data-debian` | `~/localsync-test/root-debian` |
+| Windows 11 | 创建映射 / 目标 / 反向源 | `<Windows 数据目录>` | `<Windows 测试根>` |
+| Debian | 接受映射 / 源 | `<Debian 数据目录>` | `<Debian 测试根>` |
+
+以上目录均为占位符，使用时替换为自选临时目录。
 
 - 两台机器同一网段，Windows 网络配置文件为“专用”；
 - 关闭 VPN / 确保路由器未开 AP 隔离；
@@ -612,7 +618,7 @@ M6 退出门槛证据：`doc/Roadmap.md` M6 进度节（18 个集成用例 + 回
 Windows（PowerShell）：
 
 ```powershell
-cd D:\Code\LocalSync
+cd <仓库根>
 cargo build --release -p localsync-cli
 ```
 
@@ -621,11 +627,11 @@ Debian：
 ```bash
 # Windows 侧
 git bundle create localsync-m6.bundle --all
-scp localsync-m6.bundle <user>@<debian>:/tmp/
+scp localsync-m6.bundle <user>@<debian>:<临时目录>/
 
 # Debian 侧
 sudo apt install -y build-essential
-git clone /tmp/localsync-m6.bundle ~/localsync && cd ~/localsync
+git clone <临时目录>/localsync-m6.bundle <仓库目录> && cd <仓库目录>
 cargo build --release -p localsync-cli
 ./target/release/localsync --help | grep -E 'trash|conflict'
 ```
@@ -648,7 +654,7 @@ sudo ufw allow 47001/udp
 Debian：
 
 ```bash
-DATA=$HOME/localsync-test/data-debian
+DATA="<Debian 数据目录>"
 mkdir -p "$DATA"
 ./target/release/localsync pair --wait --name debian \
   --listen 0.0.0.0:47001 --data-dir "$DATA"
@@ -657,7 +663,7 @@ mkdir -p "$DATA"
 Windows：
 
 ```powershell
-$Data = "D:\LocalSyncTest\data-win"
+$Data = "<Windows 数据目录>"
 New-Item -ItemType Directory -Force $Data
 .\target\release\localsync.exe pair --to <debian 设备ID前16位> --name win11 --data-dir $Data
 ```
@@ -669,7 +675,7 @@ New-Item -ItemType Directory -Force $Data
 Windows 创建映射：
 
 ```powershell
-$Root = "D:\LocalSyncTest\root-win"
+$Root = "<Windows 测试根>"
 New-Item -ItemType Directory -Force $Root
 .\target\release\localsync.exe mapping create --peer <debian 前缀> --root $Root --mode loose --data-dir $Data
 ```
@@ -679,7 +685,7 @@ New-Item -ItemType Directory -Force $Root
 Debian 启动源端（保持运行）：
 
 ```bash
-ROOT=$HOME/localsync-test/root-debian
+ROOT="<Debian 测试根>"
 mkdir -p "$ROOT"
 ./target/release/localsync serve --scan --listen 0.0.0.0:47001 \
   --name debian --data-dir "$DATA"
@@ -1005,11 +1011,13 @@ M7b 证据：
 
 **M7b 收尾（2026-12-05）**：其余骨架项经用户复核通过，M7b 标为完成；Windows 真实系统 150% DPI 与深色原生标题栏转入 M7f 统一验收（第十八节清单保持未勾选）。
 
-## 十八、M7f 视觉验收清单（未开始）
+## 十八、M7f 视觉验收清单（进行中：2026-12-06 实现，Windows 本机部分验证）
 
 目标：M7e 功能验收完成后，在 Windows 11 + Debian 各跑一轮，每项留截图，不改变同步语义。
 
 > M7b 已在 Debian 与 Windows 覆盖其中适用于骨架的部分：`Palette` 单一颜色来源、中文、100% / 200%（Windows 为 150% 模拟）、深色客户端、最小窗口、Tab / Enter / Esc、空态与发现态（见第十七节截图）。Windows 深色标题栏、最大化留白与其余功能状态仍待 M7e 后统一验收；本节复选框保持未勾选。
+>
+> 2026-12-06：M7f 实现已完成，Windows 本机补了深色标题栏、预演头部重排、640 宽模式按钮与 Esc 关闭对话框的证据（见第二十二节与本地系统内证据）。**系统内完整清单仍缺 Debian 一轮与 Windows 真实 150% 系统缩放**，因此以下复选框保持未勾选，待 M7e Debian 双机验收一并执行后统一勾选。
 
 ### 1. 主题与排版
 
@@ -1240,3 +1248,57 @@ cargo build --workspace --all-targets --offline                  通过
 ```
 
 Windows 交叉检查未在本机执行：Debian 未安装 `x86_64-pc-windows-msvc` 目标，修复不涉及平台专属代码，由 Windows 侧构建验证。
+
+## 二十二、M7f 门禁记录（2026-12-06）
+
+**范围**：视觉与交互打磨，不改变同步语义、不新增协议消息或宿主命令。M7e 的 Debian 双机验收仍待执行，因此 M7f 只记为「实现完成、验收进行中」。
+
+**主题与排版**：
+
+- 新增 `crates/ui/ui/theme.slint`：`Theme` 全局是间距、圆角、字号层级、语义色（危险 / 警告 / 遮罩）与卡片尺寸的唯一来源；常规前景 / 背景 / 边框继续取 Slint `Palette`，深浅色由控件库统一切换。
+- `crates/ui/ui/main.slint` 移除全部字面色值、字面间距 / 字号 / 圆角（`grep` 校验），`build.rs` 监听 `theme.slint`。
+- 预演头部重排：标题行内联「处理冲突 / 执行同步 / 取消预演」，统计合并为单行，移除「逐项差异」说明行；完整分类与一致项放入统计行的悬停提示。紧凑窗口操作退到第二行。
+- 预演差异行高 56 → 44 px，尺寸列固定 112 px 右对齐并带 tooltip；差异列表在 900×600 下由约 2 行提升到 ≥5 行（新用例按 `行高 + 行间距` 断言可用列表空间 ≥ 5 × 行距）。
+- 「本次模式」由下拉框改为「宽松 / 严格」两枚切换按钮，640 宽不再出现弹层文案截断；模式说明随选择即时更新。
+- 设备元信息行只在「设备」页展示，映射 / 回收站页把纵向空间留给列表；完整信息仍在标题 tooltip。
+- 状态文案：空发现改为「正在搜索同一 WiFi 下的设备…」；宿主错误追加可读的下一步建议；配对失败非等待模式提示「请让对端进入等待后重试」。
+- 危险操作：严格删除对话框改为危险色描边 + 「危险」徽标 + 危险色说明，待删清单左对齐；覆盖行继续用警告色，二次确认不变。
+
+**平台与交互**：
+
+- Windows 原生标题栏跟随深浅色：`platform::set_dark_title_bar` 调 `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`，旧系统回退属性号 19；UI 从 winit 句柄取原始 HWND，无原生窗口时静默跳过。
+- 自定义对话框（配对 / 映射 / 冲突 / 删除确认）包 `FocusScope`：Esc 等同「取消」；配对 / 提交进行中不响应 Esc；创建 / 接受映射的路径输入框打开即聚焦，输入后 Esc 仍可取消。
+- 无新增同步语义；`slint` 增加 `unstable-winit-030` 特性仅用于读取窗口句柄，`windows-sys` 增加 `Win32_Graphics_Dwm`。
+
+**新增测试（UI 37 passed / 1 ignored；platform 26 passed）**：
+
+- `preview_header_leaves_room_for_five_rows`：900×600 下预演列表空间 ≥ 5 × 行距，640×420 下列表空间 > 0。
+- `escape_closes_custom_dialogs`：四类自定义对话框 Esc 取消；提交中 / 配对中不取消。
+- `create_dialog_focuses_path_input_and_keeps_escape`：创建对话框输入框自动聚焦且 Esc 冒泡。
+- `title_bar_sync_is_a_no_op_without_native_window`：测试后端无原生窗口时标题栏同步不 panic。
+- `platform::window::invalid_handle_is_a_no_op`：非法句柄返回 false，不 panic。
+
+**门禁（2026-12-06）**：
+
+```bash
+cargo fmt --all -- --check                                       通过
+cargo clippy --workspace --all-targets --offline -- -D warnings   通过
+cargo test --workspace --offline                                  通过（327 passed / 0 failed / 2 ignored）
+cargo build --workspace --all-targets --offline                   通过
+cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs   通过
+```
+
+- Linux 目标交叉检查仍受本机缺少 `x86_64-linux-gnu-gcc` 限制，未执行；Windows 宿主已验证 `window.rs` 的 Windows 分支，Android 检查覆盖非 Windows 分支。
+
+**证据**：
+
+- 无头布局截图由 `render_m7_screenshots` 用例生成（产物不入库）；覆盖预演密集列表、640 宽严格模式与 640 宽冲突 / 删除对话框；生成命令 `cargo test -p localsync-ui --offline render_m7_screenshots -- --ignored`。
+- Windows 系统内截图（本地证据）：浅色标题栏、深色标题栏与客户端、`SLINT_SCALE_FACTOR=1.5` 模拟 150% 设备页；对应日志均为 0 字节，无 panic。
+- 150% 为缩放因子模拟，不是系统显示缩放；深色模式通过注册表 `AppsUseLightTheme=0` 切换，截图后已恢复为 1。
+
+**未完成 / 待验收**：
+
+- Debian 侧完整视觉清单（X11 / Wayland、Secret Service、系统字体缺失场景、深色 KDE）仍待执行；
+- Windows 真实系统 150% DPI 未验证（本轮仍为 `SLINT_SCALE_FACTOR` 模拟）；
+- 系统内逐项清单（连接 / 配对失败 / 回收站恢复 / 校验失败 / tooltip / Tab / Enter）尚未逐项截图；无头用例覆盖了布局与状态数据，不替代系统内人工验收；
+- M7e Debian 双机功能验收仍待执行，M7f 不能标记为完成。

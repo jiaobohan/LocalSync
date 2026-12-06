@@ -24,6 +24,7 @@ mod secure;
 mod storage;
 mod transfer;
 mod watch;
+mod window;
 
 pub use path::{decode_path, decode_relative_path, encode_path, encode_relative_path};
 pub use roots::{
@@ -33,6 +34,7 @@ pub use roots::{
 pub use storage::{IdentityStore, KEY_FILE_NAME};
 pub use transfer::{atomic_replace, available_space, requires_windows_compat, set_mtime};
 pub use watch::{WATCH_FALLBACK_INTERVAL, Watcher, watch};
+pub use window::set_dark_title_bar;
 
 use std::path::PathBuf;
 

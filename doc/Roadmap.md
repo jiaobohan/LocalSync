@@ -90,7 +90,7 @@
   - `crates/proto`：只追加 tag 16 `PairConfirm { code_hash: Digest }`，`proto_version = 1` 不变；
   - `crates/pairing`：`derive_short_code`（HKDF-SHA256：exporter + 排序后的双方 SPKI，取 8 字节 `mod 10^6` → 6 位短码）、`ShortCode::to_digest`（BLAKE3 域分隔）、`AttemptGate`（连续 5 次失败进冷却，30 秒起指数增长、封顶 15 分钟，成功清零）；
   - `crates/identity`：`Identity::from_key_der` 从 PKCS#8 重建身份；`Debug` 隐藏私钥（`<redacted>`），修掉 M1 的密钥泄漏隐患；
-  - `crates/platform`：数据目录（`LOCALSYNC_DATA_DIR` → `%LOCALAPPDATA%\LocalSync` / `XDG_DATA_HOME` / `~/.local/share/localsync`）、`IdentityStore`（Windows DPAPI 当前用户；Unix `0700` 目录 + `0600` 文件）、损坏密钥拒绝静默重建；
+  - `crates/platform`：数据目录（`LOCALSYNC_DATA_DIR` 或平台默认数据目录）、`IdentityStore`（Windows DPAPI 当前用户；Unix `0700` 目录 + `0600` 文件）、损坏密钥拒绝静默重建；
   - `crates/transport`：握手后控制流保持打开（`send_message` / `recv_message`）、`export_keying_material`、`SessionInfo.peer_public_key`、重复握手拒绝；
   - `crates/store`：`note_connection`（未配对设备先入库，刷新最近连接，不改写信任）、`pair_device`（同一事务写 `Trusted` + `paired_at`）；
   - `crates/cli`：`pair --to`（拨号）与 `pair`（等待入站）两种模式、短码展示 + 双端 y/N 确认、互发 `PairConfirm` 与 `Bye` 收尾；`serve` / `connect` 对未配对设备回 `Fault{Unauthorized}` + `Bye`；`--data-dir` 隔离测试实例。
@@ -267,7 +267,7 @@
 | M7c | 设备列表、发现、配对与信任展示 | M7b | 进行中（自动化门禁通过；待视觉验收，双机 GUI 验收并入 M7e） |
 | M7d | 映射管理 / 授权、差异预演视图、同步进度 | M7c | 进行中（自动化门禁通过；待系统内视觉与双机验收，并入 M7e） |
 | M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 进行中（本机 A+B 验收与 S9 缺陷修复通过；Debian 双机完整重跑待执行） |
-| M7f | 视觉与交互打磨：主题、状态设计、中文排版、高 DPI、深色模式 | M7e | 未开始 |
+| M7f | 视觉与交互打磨：主题、状态设计、中文排版、高 DPI、深色模式 | M7e | 进行中（2026-12-06；实现与 Windows 本机部分验证通过，Debian 视觉轮待执行） |
 
 **M7a 边界**：命令 / 事件通道的契约写在 `doc/Design.md` 第五节；会话状态机新增 `Prepared`（`doc/StateMachine.md` 第六节）。宿主负责独占引擎、发现、端点、连接与会话状态，CLI 与 UI 都只发命令收事件，不再各自持有会话。M7a 不引入 Slint 依赖，用无界面集成测试驱动完整会话。
 
@@ -422,7 +422,7 @@
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（322 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿；release UI 重建后复验，日志 0 字节。
 - 遗留：完整 Debian 双机验收（Secret Service / X11 / Wayland / ufw / 跨机 mDNS）仍待执行；640×420 预演按钮首次点击偶发无响应未复现为稳定产品缺陷，保留观察；M7e 仍不能标为完成。
 
-**M7f 视觉与交互打磨（S–M，未开始）**：
+**M7f 视觉与交互打磨（S–M，进行中：2026-12-06）**：
 
 **目标**：在 M7e 功能验收之后统一视觉与交互细节，不改变同步语义、不新增协议。
 
@@ -437,12 +437,19 @@
 
 **已知问题（2026-12-05 收尾状态）**：
 
-- 预演差异列表可视行数受头部信息密度限制：900×600 客户区下头部（标题 / 两行统计 / 操作行 / 分隔线 / 说明行）约占 214 px，列表仅余约 104 px（≈2 行），7 项条目仍要滚面板才能逐条核。M7f 方向：重排头部——统计合并为单行、操作按钮并入标题行、去掉冗余说明行，目标常规窗口 ≥5 行可见；不改预演数据与统计口径。
-- 640×420 下「本次模式」下拉弹层内文案省略（「严格（与源端一…）」）。
-- 自定义对话框 Esc 不关闭（沿用 Debian 侧记录，不作为 M7e 失败项）。
+- 预演差异列表可视行数受头部信息密度限制：900×600 客户区下头部（标题 / 两行统计 / 操作行 / 分隔线 / 说明行）约占 214 px，列表仅余约 104 px（≈2 行），7 项条目仍要滚面板才能逐条核。M7f 方向：重排头部——统计合并为单行、操作按钮并入标题行、去掉冗余说明行，目标常规窗口 ≥5 行可见；不改预演数据与统计口径。**已修（2026-12-06）**：操作并入标题行、统计单行、行高 44 px；900×600 列表空间 316 px（≈6.5 行），新增布局回归用例按行距断言 ≥5 行。
+- 640×420 下「本次模式」下拉弹层内文案省略（「严格（与源端一…）」）。**已修（2026-12-06）**：改为「宽松 / 严格」两枚切换按钮，无弹层。
+- 自定义对话框 Esc 不关闭（沿用 Debian 侧记录，不作为 M7e 失败项）。**已修（2026-12-06）**：配对 / 映射 / 冲突 / 删除确认四个对话框 Esc 取消，提交中与配对中不响应。
 - 已修（保留以便复查，不重复进 M7f 范围）：页签未纵向伸展导致矮窗口底部按钮被窗口边缘裁掉；640 宽模式行挤出「预演」；状态行被回收站提示覆盖后不恢复；主动断开文案重复「已断开：已断开」；卡片固定高度导致三行文案压线；回收站「目标已存在」恒不生效。
 
 **退出标准**：Windows 11 + Debian 各一轮视觉清单（截图留档）通过；功能回归全绿；无占位控件。清单见 `doc/Dev.md` 第十八节。
+
+**进度（2026-12-06，M7f 实现完成、验收进行中）**：
+
+- 范围：视觉 token（`crates/ui/ui/theme.slint` 单一来源）、预演头部重排（≥5 行）、640 宽模式按钮、设备元信息按页签收纳、状态与错误文案、危险操作视觉、Windows 深色原生标题栏、自定义对话框 Esc 与初始焦点。不新增协议消息 / 宿主命令，不改同步语义。
+- 证据：`doc/Dev.md` 第二十二节；无头截图与更新后的 `m7d-*` / `m7e-*`；Windows 系统内截图（本地证据），日志 0 字节。
+- 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（327 passed / 0 failed / 2 ignored）/ `build --all-targets` / Android NDK check 全绿。
+- 遗留：Debian 视觉清单（X11 / Wayland、KDE 深色、系统字体缺失）、Windows 真实 150% 系统缩放、系统内逐项状态截图；M7e Debian 双机功能验收仍待执行。M7f 不能标为完成。
 
 ### M8 Android（L）
 
