@@ -2548,6 +2548,7 @@ dependencies = [
  "localsync-platform",
  "localsync-proto",
  "localsync-store",
+ "localsync-testkit",
  "localsync-transport",
  "ring",
  "thiserror 2.0.21",
@@ -2601,6 +2602,7 @@ name = "localsync-proto"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "localsync-testkit",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2612,6 +2614,23 @@ dependencies = [
  "localsync-proto",
  "rusqlite",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "localsync-testkit"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "localsync-diff",
+ "localsync-engine",
+ "localsync-fs",
+ "localsync-identity",
+ "localsync-platform",
+ "localsync-proto",
+ "localsync-store",
+ "localsync-transport",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

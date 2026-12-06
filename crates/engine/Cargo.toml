@@ -26,4 +26,5 @@ workspace = true
 
 [dev-dependencies]
 blake3 = { workspace = true }
+localsync-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

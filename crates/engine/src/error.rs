@@ -4,6 +4,8 @@ use localsync_proto::{ByeReason, FaultCode, MappingId};
 use localsync_store::{StageError, StoreError};
 use localsync_transport::TransportError;
 
+use crate::HookError;
+
 /// 引擎层错误。
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -93,6 +95,9 @@ pub enum EngineError {
 
     #[error("系统随机源不可用")]
     Random,
+
+    #[error("{0}")]
+    Hook(#[from] HookError),
 }
 
 /// 清单来源错误。M4 的 `fs` 实现用它携带扫描 / IO 失败。

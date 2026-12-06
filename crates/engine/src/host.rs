@@ -726,7 +726,7 @@ impl Host {
             None
         };
 
-        let host = Self {
+        let mut host = Self {
             endpoint,
             device_id,
             listen,
@@ -740,6 +740,8 @@ impl Host {
             prepared: None,
             stop: false,
         };
+        // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
+        let _ = host.engine.recover_trash_index();
         host.emit(HostEvent::Ready {
             device_id,
             listen,
@@ -843,7 +845,8 @@ impl Host {
             },
             HostCommand::TrashList { mapping_id } => self.emit_trash(mapping_id),
             HostCommand::TrashRestore { trash_id } => {
-                match restore_trash(self.engine.store_mut(), trash_id, now_ms()) {
+                let now = self.engine.now_ms();
+                match restore_trash(self.engine.store_mut(), trash_id, now) {
                     Ok(entry) => self.emit_trash(Some(entry.mapping_id)),
                     Err(error) => self.error(&error),
                 }
@@ -967,6 +970,7 @@ impl Host {
         };
         let mapping_id = prepared.mapping_id;
         let mode = prepared.mode;
+        let now = self.engine.now_ms();
         let log_id = match self.engine.store_mut().begin_sync(
             mapping_id,
             match generate_session_id() {
@@ -979,7 +983,7 @@ impl Host {
             },
             *session.peer_device_id().as_bytes(),
             mode,
-            now_ms(),
+            now,
         ) {
             Ok(log_id) => log_id,
             Err(error) => {
@@ -1014,6 +1018,7 @@ impl Host {
 
         match result {
             Ok(summary) => {
+                let finished_at = self.engine.now_ms();
                 let status = match summary.terminal {
                     SyncTerminal::Consistent => SyncStatus::Consistent,
                     SyncTerminal::Pending => SyncStatus::Pending,
@@ -1030,18 +1035,19 @@ impl Host {
                     status,
                     Some(summary.verify_diff),
                     reason.as_deref(),
-                    now_ms(),
+                    finished_at,
                 );
                 self.emit(HostEvent::Finished(summary_view(mapping_id, &summary)));
                 self.emit_mappings();
             }
             Err(error) => {
+                let finished_at = self.engine.now_ms();
                 let _ = self.engine.store_mut().finish_sync(
                     log_id,
                     SyncStatus::Failed,
                     None,
                     Some(&error.to_string()),
-                    now_ms(),
+                    finished_at,
                 );
                 self.error(&error);
             }
@@ -1268,10 +1274,11 @@ impl Host {
         match peer_message {
             Msg::PairConfirm(confirm) if confirm.code_hash == local_hash => {
                 let addr = session.remote_address().to_string();
+                let now = self.engine.now_ms();
                 if let Err(error) =
                     self.engine
                         .store_mut()
-                        .pair_device(&new_device(info), &addr, now_ms())
+                        .pair_device(&new_device(info, now), &addr, now)
                 {
                     self.error(&error);
                     session.close();
@@ -1338,10 +1345,11 @@ impl Host {
 
     fn note_connection(&mut self, session: &Session, info: &SessionInfo) -> bool {
         let addr = session.remote_address().to_string();
+        let now = self.engine.now_ms();
         match self
             .engine
             .store_mut()
-            .note_connection(&new_device(info), &addr, now_ms())
+            .note_connection(&new_device(info, now), &addr, now)
         {
             Ok(TrustState::Trusted) => true,
             Ok(_) => false,
@@ -1684,13 +1692,13 @@ fn connection_view(
     }
 }
 
-fn new_device(info: &SessionInfo) -> NewDevice {
+fn new_device(info: &SessionInfo, now_ms: i64) -> NewDevice {
     NewDevice {
         device_id: info.peer_device_id,
         public_key: info.peer_public_key.clone(),
         display_name: info.peer_name.to_string(),
         trust_state: TrustState::Pending,
-        now_ms: now_ms(),
+        now_ms,
     }
 }
 

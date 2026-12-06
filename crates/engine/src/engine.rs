@@ -18,7 +18,6 @@ use std::{
     fmt,
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use localsync_diff::{Baseline, ConflictChoice, MappingPlan, plan_mapping};
@@ -34,7 +33,8 @@ use localsync_store::{HashCacheEntry, MappingRecord, Store};
 use localsync_transport::Session;
 
 use crate::{
-    EngineError, LocalManifestSource, LocalSnapshot, ManifestSource, Result, StoreHashCache,
+    EngineError, EngineHooks, HookPoint, LocalManifestSource, LocalSnapshot, ManifestSource,
+    NoHooks, Result, SharedClock, StoreHashCache, SystemClock,
     receiver::{ManifestReceiver, ManifestSummary},
 };
 
@@ -96,6 +96,10 @@ pub struct Engine {
     watchers: HashMap<MappingId, Watcher>,
     /// 严格同步的方向租约（映射 → 租约）。宽松模式不仲裁。
     strict_leases: HashMap<MappingId, StrictLease>,
+    /// 时间源；测试可注入确定性时钟。
+    clock: SharedClock,
+    /// 持久化边界故障注入点；生产为空钩子。
+    hooks: Arc<dyn EngineHooks>,
 }
 
 impl fmt::Debug for Engine {
@@ -119,6 +123,8 @@ impl Engine {
             scanning: None,
             watchers: HashMap::new(),
             strict_leases: HashMap::new(),
+            clock: Arc::new(SystemClock),
+            hooks: Arc::new(NoHooks),
         }
     }
 
@@ -141,7 +147,31 @@ impl Engine {
             }),
             watchers: HashMap::new(),
             strict_leases: HashMap::new(),
+            clock: Arc::new(SystemClock),
+            hooks: Arc::new(NoHooks),
         }
+    }
+
+    /// 替换时间源。测试夹具在创建引擎后注入 `TestClock`。
+    pub fn set_clock(&mut self, clock: SharedClock) {
+        self.clock = clock;
+    }
+
+    /// 替换故障注入钩子。生产路径保持默认 [`NoHooks`]。
+    pub fn set_hooks(&mut self, hooks: Arc<dyn EngineHooks>) {
+        self.hooks = hooks;
+    }
+
+    /// 当前时间（Unix 毫秒）。
+    #[must_use]
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// 到达注入点；未注入时立即返回。
+    pub(crate) fn hit(&self, point: HookPoint) -> Result<()> {
+        self.hooks.hit(point)?;
+        Ok(())
     }
 
     /// 抢占某映射的严格方向。已有活动严格会话时返回 [`EngineError::StrictBusy`]。
@@ -243,7 +273,7 @@ impl Engine {
         let mapping_id = generate_mapping_id()?;
         Ok(self
             .store
-            .create_mapping(mapping_id, peer, &local_root, mode, now_ms())?)
+            .create_mapping(mapping_id, peer, &local_root, mode, self.now_ms())?)
     }
 
     /// 接受镜像映射。
@@ -255,7 +285,7 @@ impl Engine {
         self.ensure_root_available(&local_root, Some(mapping_id))?;
         Ok(self
             .store
-            .accept_mapping(mapping_id, &local_root, now_ms())?)
+            .accept_mapping(mapping_id, &local_root, self.now_ms())?)
     }
 
     /// 删除映射（同事务撤销本端授权），并丢弃快照与监听。
@@ -265,12 +295,12 @@ impl Engine {
             local.remove(mapping_id);
         }
         self.received_manifests.remove(&mapping_id);
-        Ok(self.store.delete_mapping(mapping_id, now_ms())?)
+        Ok(self.store.delete_mapping(mapping_id, self.now_ms())?)
     }
 
     /// 只撤销本端授权，保留映射；对端下次对账会看到 `GrantRevoked`。
     pub fn revoke_grant(&mut self, mapping_id: MappingId) -> Result<()> {
-        Ok(self.store.revoke_mapping_grant(mapping_id, now_ms())?)
+        Ok(self.store.revoke_mapping_grant(mapping_id, self.now_ms())?)
     }
 
     /// 全部映射（CLI 展示）。
@@ -319,7 +349,9 @@ impl Engine {
             scan(&root, &options, Some(&cache))?
         };
 
+        self.hit(HookPoint::ScanBeforeHashPersist)?;
         self.persist_hashes(mapping_id, &report, config.style)?;
+        self.hit(HookPoint::ScanBeforeGeneration)?;
 
         if !report.complete {
             return Err(EngineError::ScanIncomplete {
@@ -334,7 +366,8 @@ impl Engine {
             mapping.generation.saturating_add(1)
         };
         self.store
-            .set_local_manifest(mapping_id, generation, report.digest, now_ms())?;
+            .set_local_manifest(mapping_id, generation, report.digest, self.now_ms())?;
+        self.hit(HookPoint::ScanBeforePublish)?;
 
         let index = report
             .entries
@@ -402,7 +435,7 @@ impl Engine {
                 })
                 .collect();
             self.store
-                .hash_cache_put_batch(mapping_id, &rows, now_ms())?;
+                .hash_cache_put_batch(mapping_id, &rows, self.now_ms())?;
         }
 
         if report.complete {
@@ -630,7 +663,7 @@ impl Engine {
         peer: localsync_proto::DeviceId,
         listing: &MappingsListing,
     ) -> Result<localsync_store::ListingChange> {
-        Ok(self.store.apply_listing(peer, listing, now_ms())?)
+        Ok(self.store.apply_listing(peer, listing, self.now_ms())?)
     }
 
     /// 建立会话后的对账：双方对称发送 `MappingsGet`，各自回列表。
@@ -802,11 +835,12 @@ impl Engine {
                     let (_, digest) = known.ok_or_else(|| {
                         EngineError::Protocol("对端回复未修改但本端没有已知摘要".to_owned())
                     })?;
+                    self.hit(HookPoint::ManifestBeforeStore)?;
                     self.store.set_peer_manifest(
                         mapping_id,
                         not_modified.generation,
                         digest,
-                        now_ms(),
+                        self.now_ms(),
                     )?;
                     return Ok((
                         ManifestOutcome::NotModified {
@@ -873,11 +907,12 @@ impl Engine {
                     } else {
                         (receiver.finish(&end)?, Vec::new())
                     };
+                    self.hit(HookPoint::ManifestBeforeStore)?;
                     self.store.set_peer_manifest(
                         mapping_id,
                         summary.generation,
                         summary.digest,
-                        now_ms(),
+                        self.now_ms(),
                     )?;
                     self.received_manifests.insert(mapping_id, summary.digest);
                     return Ok((ManifestOutcome::Received(summary), entries));
@@ -1017,6 +1052,7 @@ impl Engine {
                 bytes = bytes.saturating_add(entry.size);
             }
             if let Some(chunk_entries) = chunker.push(entry)? {
+                self.hit(HookPoint::ManifestBeforeChunk)?;
                 session
                     .send_message(&Msg::ManifestChunk(ManifestChunk {
                         seq: chunk_count,
@@ -1031,6 +1067,7 @@ impl Engine {
             }
         }
         if let Some(chunk_entries) = chunker.finish() {
+            self.hit(HookPoint::ManifestBeforeChunk)?;
             session
                 .send_message(&Msg::ManifestChunk(ManifestChunk {
                     seq: chunk_count,
@@ -1054,6 +1091,7 @@ impl Engine {
             });
         }
 
+        self.hit(HookPoint::ManifestBeforeEnd)?;
         session
             .send_message(&Msg::ManifestEnd(ManifestEnd {
                 mapping_id,
@@ -1094,13 +1132,6 @@ fn random_bytes(bytes: &mut [u8]) -> Result<()> {
 
     let random = ring::rand::SystemRandom::new();
     random.fill(bytes).map_err(|_| EngineError::Random)
-}
-
-fn now_ms() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
-        Err(_) => 0,
-    }
 }
 
 pub(crate) fn truncate_detail(detail: &str) -> String {

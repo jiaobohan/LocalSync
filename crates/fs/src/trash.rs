@@ -6,8 +6,9 @@
 //! 布局（都在映射根的排除区内，不进入清单）：
 //!
 //! ```text
-//! <root>/.localsync/trash/<时间戳>[-序号]/<相对路径>
-//! <root>/.localsync/conflicts/<时间戳>[-序号]/<相对路径>
+//! <root>/.localsync/trash/<时间戳>[-序号>/<相对路径>
+//! <root>/.localsync/trash/<时间戳>[-序号>/.localsync   ← 移动元数据（崩溃恢复用）
+//! <root>/.localsync/conflicts/<时间戳>[-序号>/<相对路径>
 //! ```
 //!
 //! 纪律：
@@ -31,6 +32,28 @@ use crate::{FsError, scan::EXCLUDED_DIR, transfer::ensure_directories};
 pub const TRASH_DIR: &str = "trash";
 /// 冲突归档目录名（`.localsync/` 下一层）。
 pub const CONFLICT_DIR: &str = "conflicts";
+/// 回收站移动元数据文件名。
+///
+/// 放在时间戳目录内而不是数据库：文件移动与索引写入之间崩溃时，元数据仍在
+/// 磁盘上，启动 / 下一轮同步据此补 `trash_index`。第一段 `.localsync` 是保留
+/// 排除区，不可能与用户被移动的相对路径冲突。
+pub const TRASH_META_FILE: &str = ".localsync";
+const TRASH_META_MAGIC: &[u8; 4] = b"LST1";
+
+/// 回收站中一条可恢复的条目（来自磁盘元数据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashItem {
+    /// 原位置（相对映射根）。
+    pub original_relative: PathBuf,
+    /// 实际落点（相对映射根，位于 `.localsync/trash/` 下）。
+    pub trash_relative: PathBuf,
+    /// 文件 / 目录。
+    pub kind: EntryKind,
+    /// 文件字节数；目录为 0。
+    pub size: u64,
+    /// 删除时间（Unix 毫秒）。
+    pub deleted_at: i64,
+}
 
 /// 一次移动的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,10 +96,18 @@ pub fn move_to_trash(root: &Path, path: &PathBytes, now_ms: i64) -> Result<Moved
     let directory = create_unique_dir(&base, now_ms)?;
     let destination = directory.join(&relative);
     ensure_parent(&root, &destination)?;
-    fs::rename(&source, &destination).map_err(|source_error| FsError::Io {
-        path: format!("{} → {}", source.display(), destination.display()),
-        source: source_error,
-    })?;
+    // 先写元数据、再移动：移动成功后即使索引没写，下一轮也能补记。
+    if let Err(error) = write_trash_meta(&directory, &relative, kind, size, now_ms) {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(error);
+    }
+    if let Err(source_error) = fs::rename(&source, &destination) {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(FsError::Io {
+            path: format!("{} → {}", source.display(), destination.display()),
+            source: source_error,
+        });
+    }
 
     let trash_relative = destination
         .strip_prefix(&root)
@@ -198,6 +229,114 @@ pub fn trash_exists(root: &Path, trash_relative: &Path) -> bool {
 #[must_use]
 pub fn restore_available(root: &Path, original_relative: &Path, trash_relative: &Path) -> bool {
     trash_exists(root, trash_relative) && root.join(original_relative).symlink_metadata().is_err()
+}
+
+/// 列出回收站中由 [`move_to_trash`] 写入且副本仍在的条目。
+///
+/// 只读取带元数据的目录；损坏 / 旧版目录跳过，不影响其它条目。
+#[must_use = "回收站条目需要被索引或展示"]
+pub fn list_trash(root: &Path) -> Result<Vec<TrashItem>, FsError> {
+    let root = canonical_root(root)?;
+    let base = root.join(EXCLUDED_DIR).join(TRASH_DIR);
+    let entries = match fs::read_dir(&base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(io_error(&base, source)),
+    };
+
+    let mut items = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| io_error(&base, source))?;
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(io_error(&path, source)),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let meta_path = path.join(TRASH_META_FILE);
+        let bytes = match fs::read(&meta_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(io_error(&meta_path, source)),
+        };
+        let Some(meta) = decode_trash_meta(&bytes) else {
+            continue;
+        };
+        let trash_relative = path.join(&meta.original_relative);
+        if fs::symlink_metadata(&trash_relative).is_err() {
+            continue;
+        }
+        let relative = trash_relative
+            .strip_prefix(&root)
+            .map_err(|_| rejected(&trash_relative, "回收站落点不在映射根内"))?
+            .to_path_buf();
+        items.push(TrashItem {
+            original_relative: meta.original_relative,
+            trash_relative: relative,
+            kind: meta.kind,
+            size: meta.size,
+            deleted_at: meta.deleted_at,
+        });
+    }
+    items.sort_by(|a, b| a.trash_relative.cmp(&b.trash_relative));
+    Ok(items)
+}
+
+struct TrashMeta {
+    original_relative: PathBuf,
+    kind: EntryKind,
+    size: u64,
+    deleted_at: i64,
+}
+
+fn write_trash_meta(
+    directory: &Path,
+    relative: &Path,
+    kind: EntryKind,
+    size: u64,
+    deleted_at: i64,
+) -> Result<(), FsError> {
+    let encoded = platform::encode_path(relative)?;
+    let length =
+        u32::try_from(encoded.len()).map_err(|_| rejected(relative, "回收站元数据路径过长"))?;
+    let mut bytes = Vec::with_capacity(4 + 1 + 8 + 8 + 4 + encoded.len());
+    bytes.extend_from_slice(TRASH_META_MAGIC);
+    bytes.push(kind as u8);
+    bytes.extend_from_slice(&size.to_le_bytes());
+    bytes.extend_from_slice(&deleted_at.to_le_bytes());
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(&encoded);
+    let path = directory.join(TRASH_META_FILE);
+    fs::write(&path, bytes).map_err(|source| io_error(&path, source))
+}
+
+fn decode_trash_meta(bytes: &[u8]) -> Option<TrashMeta> {
+    if bytes.len() < 4 + 1 + 8 + 8 + 4 || &bytes[..4] != TRASH_META_MAGIC {
+        return None;
+    }
+    let kind = match bytes[4] {
+        0 => EntryKind::File,
+        1 => EntryKind::Dir,
+        _ => return None,
+    };
+    let size = u64::from_le_bytes(bytes[5..13].try_into().ok()?);
+    let deleted_at = i64::from_le_bytes(bytes[13..21].try_into().ok()?);
+    let length = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+    let length = usize::try_from(length).ok()?;
+    let encoded = bytes.get(25..)?.get(..length)?;
+    let relative = platform::decode_path(encoded).ok()?;
+    if ensure_normal(&relative).is_err() || reject_excluded(&relative).is_err() {
+        return None;
+    }
+    Some(TrashMeta {
+        original_relative: relative,
+        kind,
+        size,
+        deleted_at,
+    })
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, FsError> {
@@ -393,6 +532,43 @@ mod tests {
         assert_eq!(second.kind, EntryKind::Dir);
         assert_ne!(first.trash_relative, second.trash_relative);
         assert!(root.0.join(&second.trash_relative).join("a.txt").exists());
+    }
+
+    #[test]
+    fn lists_moved_entries_from_disk_metadata() {
+        let root = TempRoot::new("list");
+        root.write("dir/a.txt", b"hello");
+        root.write("b.txt", b"world");
+
+        let file = move_to_trash(&root.0, &path("b.txt"), 1_000).unwrap();
+        let directory = move_to_trash(&root.0, &path("dir"), 2_000).unwrap();
+        let items = list_trash(&root.0).unwrap();
+        assert_eq!(items.len(), 2, "每个时间戳目录只恢复一个被移动条目");
+
+        let listed_file = items
+            .iter()
+            .find(|item| item.trash_relative == file.trash_relative)
+            .unwrap();
+        assert_eq!(listed_file.original_relative, Path::new("b.txt"));
+        assert_eq!(listed_file.kind, EntryKind::File);
+        assert_eq!(listed_file.size, 5);
+        assert_eq!(listed_file.deleted_at, 1_000);
+
+        let listed_dir = items
+            .iter()
+            .find(|item| item.trash_relative == directory.trash_relative)
+            .unwrap();
+        assert_eq!(listed_dir.original_relative, Path::new("dir"));
+        assert_eq!(listed_dir.kind, EntryKind::Dir);
+        assert_eq!(listed_dir.size, 0);
+        assert_eq!(listed_dir.deleted_at, 2_000);
+    }
+
+    #[test]
+    fn list_trash_skips_legacy_directories_without_metadata() {
+        let root = TempRoot::new("legacy");
+        root.write(".localsync/trash/123/legacy.txt", b"no meta");
+        assert!(list_trash(&root.0).unwrap().is_empty());
     }
 
     #[test]

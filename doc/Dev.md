@@ -94,6 +94,16 @@ cargo check -p localsync-platform --target x86_64-pc-windows-msvc
 cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs
 ```
 
+T2 测试基建回归：
+
+```bash
+cargo test -p localsync-engine --test t2_fixture --offline   # 双引擎夹具冒烟
+cargo test -p localsync-engine --test t2_crash --offline     # 崩溃注入 / 重跑收敛
+cargo test -p localsync-engine --test t2_corpus --offline    # 恶意清单语义语料
+cargo test -p localsync-proto --test t2_wire_fuzz --offline  # 线缆语料 + 确定性变异
+cargo test -p localsync-fs --offline trash                   # 回收站元数据 / 列表 / 恢复原语
+```
+
 M4 的针对性回归：
 
 ```bash
@@ -171,8 +181,9 @@ cargo test -p localsync-store --offline trash              # 索引事务 / 待�
 | `secret-service` | 5.1.0（zbus 5.13） | `platform`（Linux 桌面） | Secret Service 私钥存储；`crypto-rust` + `rt-async-io`，使用阻塞 API，不引入 tokio 运行时；Android / Windows 不编译 |
 | `slint` | 1.18.1（精确版本） | `ui` | GPLv3 桌面 UI；`default-features = false` + `backend-winit` + `renderer-software`；MSRV 1.92，Android 后端在 M8 单独启用 |
 | `slint-build` | 1.18.1（精确版本） | `ui`（build-dependencies） | 编译 `ui/main.slint` |
+| `localsync-testkit` | workspace | `engine` / `proto`（dev-dependencies） | T2 夹具：双引擎、可控时钟、故障注入、模型与恶意语料；`publish = false`，不进入发布产物 |
 
-尚未引入：`slint`（M7b，`ui`；许可已定 GPLv3）。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
+尚未引入：无。M3 的夹具摘要已改为规范 BLAKE3（M4），接收侧对夹具同样重算校验。
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm 的本机构建链，当前环境没有。M1 接入时用 `ring`：
 

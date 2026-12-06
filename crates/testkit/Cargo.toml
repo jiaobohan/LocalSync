@@ -1,0 +1,24 @@
+[package]
+name = "localsync-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "T2 测试基建：临时目录、可控时钟、双引擎夹具、故障注入与恶意清单语料"
+publish = false
+
+[dependencies]
+localsync-diff = { path = "../diff" }
+localsync-engine = { path = "../engine" }
+localsync-fs = { path = "../fs" }
+localsync-identity = { path = "../identity" }
+localsync-platform = { path = "../platform" }
+localsync-proto = { path = "../proto" }
+localsync-store = { path = "../store" }
+localsync-transport = { path = "../transport" }
+bincode = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

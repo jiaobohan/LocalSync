@@ -230,18 +230,20 @@ CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored
 | 列 | 语义 |
 | --- | --- |
 | `original_path` / `path_key` | 被删除或覆盖前的原位置 |
-| `trash_path` | `.localsync/trash/<时间戳>[-序号>/<相对路径>` 的实际落点 |
+| `trash_path` | `.localsync/trash/<时间戳>[-序号>/<相对路径>` 的实际落点；同目录的 `.localsync` 文件存移动元数据（T2 崩溃恢复用，不入库） |
 | `expires_at` | `deleted_at + 30 天`；到期由清理任务删除 |
 | `restored_at` | 撤销时间；非 `NULL` 表示已恢复 |
 
 索引行与文件移动必须同事务：先移动成功再写行，移动失败不写行。行存在但 `trash_path` 不存在的记录视为已丢失，展示时标记 `missing` 并可清理。
+
+**崩溃恢复**：移动前先在时间戳目录写 `.localsync` 元数据（原相对路径 / 类型 / 大小 / 删除时间）；移动成功但索引未写时，宿主启动、CLI `trash list` 与每轮同步执行开头调用 `Engine::recover_trash_index()` 从元数据补记索引。没有元数据的旧版孤儿目录保持原状，不自动认领。
 
 **M6 落地约定**：
 
 - `original_path` / `trash_path` 存**平台编码的相对路径**（Unix 原始字节 / Windows UTF-16LE），由 `platform::encode_path` / `decode_path` 无损互转；表里没有独立编码列；
 - `record_trash` 在写索引的同一事务里删除该 `path_key` 的旧基线，并给 `sync_log.deleted_items + 1`；文件移动失败或索引写失败都必须回滚（索引失败时调用方尽力把文件移回）；
 - 同一毫秒内多次删除用时间戳目录后缀 `-1`、`-2` 区分，不覆盖已有回收站内容；
-- 过期清理先删文件 / 目录，再删索引行；没有索引行的孤儿文件不在自动清理范围；
+- 过期清理先删文件 / 目录，再删索引行；有移动元数据但无索引行的孤儿由启动 / 下一轮同步补记，旧版无元数据目录不在自动清理范围；
 - 恢复要求目标路径不存在，绝不覆盖；恢复后不写基线，下一轮同步按实际内容重新判定。
 
 ## 三、事务边界

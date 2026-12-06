@@ -3,12 +3,13 @@
 //! 只做参数解析、展示与调用 `fs` / `store`；文件移动与索引事务分别归
 //! `localsync-fs` 与 `localsync-store`。
 
+use localsync_engine::Engine;
 use localsync_platform as platform;
 use localsync_proto::MappingId;
 use localsync_store::TrashEntry;
 use pico_args::Arguments;
 
-use crate::{CliError, open_store, profile};
+use crate::{CliError, capabilities, open_store, profile};
 
 /// `localsync trash <list|restore>`。
 pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
@@ -29,6 +30,10 @@ fn list(args: &mut Arguments) -> Result<(), CliError> {
     let include_restored = args.contains("--all");
     let profile = profile(args)?;
     let store = open_store(&profile)?;
+    // 上次进程在"移动回收站文件 → 写索引"之间退出时，先补记再展示。
+    let mut engine = Engine::with_scanning(store, capabilities(), platform::path_style());
+    let _ = engine.recover_trash_index();
+    let store = engine.store();
 
     let mappings = match mapping_text {
         Some(text) => {

@@ -10,6 +10,7 @@
 | 协议消息表、编解码、路径编码、版本与能力位 | `doc/Protocol.md` + `crates/proto` |
 | 差异分类、动作矩阵、冲突终局、会话状态机 | `doc/StateMachine.md` |
 | SQLite schema、事务边界、迁移规则 | `doc/Database.md` |
+| 测试基建、夹具、注入点与语料 | `doc/Testing.md` |
 | 构建方式与门禁命令 | `doc/Dev.md` |
 | 里程碑、顺序、退出标准、决策节点 | `doc/Roadmap.md` |
 | 仓库结构与分层 | 本文件 |
@@ -65,6 +66,7 @@ proto（契约：消息、编码、路径、版本）
 - 核心层禁止依赖 Slint；UI 不持有引擎内部状态，只通过命令 / 事件通道交互；
 - 平台差异集中在 `platform` 模块，禁止把 `cfg(windows)` / `cfg(target_os)` 散落到业务层；
 - 文件数据不跨 FFI 边界，胶水层只传控制信息。
+- `crates/testkit` 是仅测试使用的夹具 crate，只允许出现在 `dev-dependencies`，不得被生产代码依赖。
 
 ## 4. 数据归属
 

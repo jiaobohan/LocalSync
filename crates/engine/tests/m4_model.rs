@@ -10,150 +10,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    path::PathBuf,
 };
 
-use localsync_diff::{
-    Action, Baseline, ChangeSide, ConflictChoice, DiffClass, MappingPlan, plan_mapping,
-};
+use localsync_diff::{Action, Baseline, ConflictChoice, DiffClass, MappingPlan, plan_mapping};
 use localsync_platform as platform;
 use localsync_proto::{Digest, ManifestEntry, PathKey, PathStyle, SyncMode};
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let unique = format!(
-            "localsync-m4-{label}-{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let path = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// 参考模型的一个条目。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ModelEntry {
-    Dir,
-    File(Vec<u8>),
-}
-
-impl ModelEntry {
-    fn is_dir(&self) -> bool {
-        matches!(self, Self::Dir)
-    }
-
-    fn content(&self) -> Option<&Vec<u8>> {
-        match self {
-            Self::File(bytes) => Some(bytes),
-            Self::Dir => None,
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-struct Model {
-    entries: BTreeMap<String, ModelEntry>,
-}
-
-impl Model {
-    fn write(&mut self, path: &str, contents: Vec<u8>, root: &Path) {
-        for ancestor in ancestors(path) {
-            if !self.entries.contains_key(&ancestor) {
-                self.entries.insert(ancestor.clone(), ModelEntry::Dir);
-                fs::create_dir_all(root.join(&ancestor)).unwrap();
-            }
-        }
-        self.entries
-            .insert(path.to_owned(), ModelEntry::File(contents.clone()));
-        let target = root.join(path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(target, contents).unwrap();
-    }
-
-    fn delete_file(&mut self, path: &str, root: &Path) {
-        if self.entries.remove(path).is_some() {
-            let _ = fs::remove_file(root.join(path));
-        }
-    }
-
-    fn delete_dir(&mut self, path: &str, root: &Path) {
-        if !matches!(self.entries.get(path), Some(ModelEntry::Dir)) {
-            return;
-        }
-        let empty = !self
-            .entries
-            .keys()
-            .any(|key| key != path && key.starts_with(&format!("{path}/")));
-        if empty {
-            self.entries.remove(path);
-            let _ = fs::remove_dir(root.join(path));
-        }
-    }
-
-    fn contents(&self, path: &str) -> Option<&Vec<u8>> {
-        self.entries.get(path).and_then(ModelEntry::content)
-    }
-}
-
-fn ancestors(path: &str) -> Vec<String> {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    parts.pop();
-    let mut result = Vec::new();
-    let mut current = String::new();
-    for part in parts {
-        if !current.is_empty() {
-            current.push('/');
-        }
-        current.push_str(part);
-        result.push(current.clone());
-    }
-    result
-}
-
-/// 独立参考实现：只回答"这条路径应属于哪一类"。生产实现是 `diff::classify`。
-fn reference_class(
-    local: Option<&ModelEntry>,
-    remote: Option<&ModelEntry>,
-    baseline: Option<&ModelEntry>,
-) -> DiffClass {
-    match (local, remote) {
-        (None, None) => DiffClass::Same,
-        (None, Some(_)) => DiffClass::RemoteOnly,
-        (Some(_), None) => DiffClass::LocalOnly,
-        (Some(l), Some(r)) if l == r => DiffClass::Same,
-        (Some(l), Some(r)) => {
-            let Some(baseline) = baseline else {
-                return DiffClass::Different(ChangeSide::Both);
-            };
-            match (l == baseline, r == baseline) {
-                (true, false) => DiffClass::Different(ChangeSide::RemoteChanged),
-                (false, true) => DiffClass::Different(ChangeSide::LocalChanged),
-                _ => DiffClass::Different(ChangeSide::Both),
-            }
-        }
-    }
-}
+use localsync_testkit::{
+    TempDir,
+    model::{Model, ModelEntry, random_bytes, read_tree, reference_class},
+};
 
 struct Harness {
     // 持有临时目录，`Drop` 时清理。
@@ -172,8 +38,8 @@ impl Harness {
         let local_temp = TempDir::new(&format!("{label}-local"));
         let remote_temp = TempDir::new(&format!("{label}-remote"));
         Self {
-            local_root: local_temp.path.clone(),
-            remote_root: remote_temp.path.clone(),
+            local_root: local_temp.path().to_path_buf(),
+            remote_root: remote_temp.path().to_path_buf(),
             _local_temp: local_temp,
             _remote_temp: remote_temp,
             local: Model::default(),
@@ -373,41 +239,6 @@ impl Harness {
             );
         }
     }
-}
-
-fn read_tree(root: &Path) -> BTreeMap<String, ModelEntry> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let relative = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            let metadata = entry.metadata().unwrap();
-            if metadata.is_dir() {
-                entries.insert(relative, ModelEntry::Dir);
-                stack.push(path);
-            } else {
-                entries.insert(relative, ModelEntry::File(fs::read(&path).unwrap()));
-            }
-        }
-    }
-    entries
-}
-
-fn random_bytes(rng: &mut u64, len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|_| {
-            *rng ^= *rng << 13;
-            *rng ^= *rng >> 7;
-            *rng ^= *rng << 17;
-            (*rng & 0xff) as u8
-        })
-        .collect()
 }
 
 const PATHS: [&str; 6] = [

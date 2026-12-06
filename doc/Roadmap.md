@@ -9,7 +9,7 @@
 - **v1.0 三端可用**（M8–M9）：Android 适配完成，发布就绪。
 
 关键路径：M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 → M8 → M9
-并行轨道：T1 Android 前置验证（M0 起）、T2 测试基建（M1 起，持续）
+并行轨道：T1 Android 前置验证（M0 起）、T2 测试基建（M1 起，已完成 2026-12-06）
 
 | 里程碑 | 主题 | 关键交付 | 规模（参考） | 状态 |
 |---|---|---|---|---|
@@ -507,9 +507,38 @@ Rust 构建链（cargo-ndk、NDK r27+、16 KB 页面对齐）；Slint 最小应�
 
 **产出（2026-12-04）**：Slint 在 Android 真机可用（Windows 桌面已跑通，Debian 留到 M7 首轮构建验证），三端统一 Slint，不启用 Compose 降级；SAF 仍不在范围内。不阻塞 M1–M6，但必须早于 M7 定案——现已定案。
 
-### T2 测试基建（M1 起，持续）
+### T2 测试基建（M1 起，已完成 2026-12-06）
 
 双引擎进程内夹具（临时目录 + 可控时钟 + 故障注入）；模型对照器；崩溃注入点清单；恶意清单 fuzz corpus。
+
+**交付（2026-12-06，已完成）**：
+
+- 双引擎夹具：`crates/testkit`（dev-only，不发布）提供 `DualEngine` / `Peer`（两个真实引擎 + 真实 QUIC 回环 + 临时目录 + 信任库 + 已接受映射）、`TempDir`、`TestClock`、`FaultScript`；`sync_a_to_b` / `sync_b_to_a` 在同进程内驱动服务端与客户端。
+- 可控时钟：`engine::Clock` / `SystemClock` 注入（`Engine::set_clock`），所有记录型时间戳改走时钟；`TestClock` 固定 / 推进 Unix 毫秒。
+- 故障注入：`EngineHooks` / `HookPoint` / `NoHooks`（`Engine::set_hooks`）在扫描、清单收发、文件替换、回收站、校验前共 10 个持久化边界可中止操作；`FaultScript` 记录命中并支持一次 / 多次 / 永远失败。
+- 崩溃注入点清单：`doc/Testing.md` 逐点记录中止后的持久化状态与重跑恢复；**10 个点全部有对应崩溃测试**。
+- 回收站崩溃恢复：`fs::move_to_trash` 移动前写磁盘元数据（`.localsync/trash/<时间戳>/.localsync`）；`Engine::recover_trash_index()` 在宿主启动与每轮同步开头补记索引，`trash.after_move` 不再产生"数据在但不可见"的孤儿。
+- 模型对照器：从 `m4_model.rs` 提取到 `testkit::model`，`m4_model` 改为复用，参考实现仍独立于生产 `diff`；随机操作序列、幂等与收敛断言保留。
+- 恶意清单语料：5 个清单结构语料、3 个语义攻击语料（保留前缀 / 折叠碰撞 / Windows 保留名）、14 个线缆语料 + 合法帧逐字节翻转 / 截断的确定性变异 fuzz。
+
+**证据（2026-12-06）**：
+
+- `cargo test -p localsync-engine --test t2_fixture --offline` 3 passed；
+- `cargo test -p localsync-engine --test t2_crash --offline` 9 passed（覆盖全部 10 个注入点，含回收站元数据恢复）；
+- `cargo test -p localsync-engine --test t2_corpus --offline` 4 passed（Windows 上运行，含保留前缀、折叠碰撞、`CON.txt` 拒绝）；
+- `cargo test -p localsync-proto --test t2_wire_fuzz --offline` 2 passed；
+- `cargo test -p localsync-fs --offline trash` 9 passed（元数据、列表、移动 / 恢复 / 清理原语）；
+- `cargo test -p localsync-engine --test m4_model --offline` 4 passed；
+- 全量 `cargo test --workspace --offline` 349 passed / 3 ignored；
+- 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo build --workspace --all-targets --offline` 全绿。
+
+**T2 之外（不阻塞完成）**：
+
+- 真实进程强杀（`kill -9` / `TerminateProcess`）仍归 CLI 手工矩阵；当前注入点是持久化边界返回错误的模拟，覆盖残留状态，不验证文件系统缓存与 SQLite WAL 的强杀落盘行为；
+- 线缆 fuzz 是随门禁运行的确定性变异，不接入需要 nightly 的 libfuzzer / cargo-fuzz；
+- 无元数据的旧版回收站孤儿目录保持原状，不自动认领。
+
+**设计与清单**：`doc/Testing.md`。
 
 ## 四、发布门槛
 

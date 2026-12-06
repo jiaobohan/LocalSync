@@ -16,7 +16,7 @@
 //! [`Engine::execute_sync`]（执行 + 校验），宿主据此把确认与冲突选择变成事件 / 命令往返。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
     path::Path,
@@ -28,7 +28,7 @@ use localsync_diff::{
 };
 use localsync_fs::{
     FileSink, FsError, MAX_FILE_BYTES, PullTarget, archive_conflict, cleanup_stale_temps,
-    ensure_directory, file_stamp, move_to_trash, remove_trash, restore_from_trash,
+    ensure_directory, file_stamp, list_trash, move_to_trash, remove_trash, restore_from_trash,
 };
 use localsync_platform as platform;
 use localsync_proto::{
@@ -39,7 +39,7 @@ use localsync_store::{BaselineRecord, BaselineStatus, NewTrashEntry, Store, Sync
 use localsync_transport::Session;
 
 use crate::{
-    Engine, EngineError, Result,
+    Engine, EngineError, HookPoint, Result,
     engine::{StrictPhase, truncate_detail},
     local::LocalSnapshot,
 };
@@ -407,6 +407,7 @@ impl Engine {
             });
         }
 
+        self.hit(HookPoint::FileBeforeFinalize)?;
         let receipt = match sink.finish() {
             Ok(receipt) => receipt,
             Err(FsError::DigestMismatch { .. }) if accept.offset > 0 => {
@@ -425,11 +426,12 @@ impl Engine {
             }
         };
 
+        self.hit(HookPoint::FileAfterReplace)?;
         let baseline = BaselineRecord {
             size: receipt.bytes,
             mtime_ns: accept.mtime_ns,
             hash: receipt.digest,
-            synced_at: now_ms(),
+            synced_at: self.now_ms(),
             status: BaselineStatus::Synced,
             pending_since: None,
         };
@@ -623,6 +625,8 @@ impl Engine {
         let mapping_id = prepared.mapping_id;
         let mode = prepared.mode;
         let root = platform::root_from_bytes(&mapping.local_root)?;
+        let style = self.path_style()?;
+        self.recover_mapping_trash(mapping_id, &root, style)?;
         let _ = cleanup_stale_temps(&root);
         self.cleanup_expired_trash(mapping_id, &root)?;
 
@@ -747,7 +751,7 @@ impl Engine {
                             size: local.size,
                             mtime_ns: local.mtime_ns,
                             hash,
-                            synced_at: now_ms(),
+                            synced_at: self.now_ms(),
                             status: BaselineStatus::Synced,
                             pending_since: None,
                         };
@@ -767,6 +771,7 @@ impl Engine {
             }
         }
 
+        self.hit(HookPoint::SyncBeforeVerify)?;
         self.set_strict_phase(mapping_id, StrictPhase::Verifying);
         summary.verify_diff = self.verify_mapping(session, mapping_id, mode).await?;
         summary.terminal = if summary.verify_diff > 0 {
@@ -828,7 +833,8 @@ impl Engine {
             return Ok(());
         }
 
-        let moved = move_to_trash(root, &local.path, now_ms())?;
+        let moved = move_to_trash(root, &local.path, self.now_ms())?;
+        self.hit(HookPoint::TrashAfterMove)?;
         let original_path = platform::encode_path(&moved.original_relative)?;
         let trash_path = platform::encode_path(&moved.trash_relative)?;
         let style = self.path_style()?;
@@ -841,7 +847,7 @@ impl Engine {
             size: moved.size,
             hash: local.hash,
             trash_path: &trash_path,
-            deleted_at: now_ms(),
+            deleted_at: self.now_ms(),
         };
         if let Err(error) = self.store_mut().record_trash(&entry, log_id) {
             // 索引写失败时尽力把文件移回，避免留下无法撤销的孤儿。
@@ -868,7 +874,7 @@ impl Engine {
         if !entry_exists(&root.join(&relative))? {
             return Ok(());
         }
-        archive_conflict(root, &local.path, now_ms())?;
+        archive_conflict(root, &local.path, self.now_ms())?;
         summary.archived_conflicts += 1;
         Ok(())
     }
@@ -882,13 +888,14 @@ impl Engine {
             return Ok(());
         };
         let hash = local.hash.unwrap_or_else(|| Digest::from_bytes([0_u8; 32]));
+        let now = self.now_ms();
         self.store_mut().put_pending(
             mapping_id,
             item.key.as_bytes(),
             local.size,
             local.mtime_ns,
             hash,
-            now_ms(),
+            now,
         )?;
         Ok(())
     }
@@ -934,9 +941,75 @@ impl Engine {
         Ok(diff)
     }
 
+    /// 扫描所有本机映射的回收站目录，把"文件已移动、索引未写"的孤儿补记入库。
+    ///
+    /// 只读回收站元数据（`fs::list_trash`），不移动、不删除任何用户文件。
+    /// 启动时由宿主调用；单条映射失败不影响其它映射。
+    pub fn recover_trash_index(&mut self) -> Result<usize> {
+        let Some(style) = self.scanning_style() else {
+            return Ok(0);
+        };
+        let records = self.store().mappings()?;
+        let mut recovered = 0;
+        for record in records {
+            if !record.accepted || record.grant_revoked || record.local_root.is_empty() {
+                continue;
+            }
+            let Ok(root) = platform::root_from_bytes(&record.local_root) else {
+                continue;
+            };
+            if let Ok(count) = self.recover_mapping_trash(record.mapping_id, &root, style) {
+                recovered += count;
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// 补记一条映射的孤儿回收站条目。返回新增行数。
+    fn recover_mapping_trash(
+        &mut self,
+        mapping_id: MappingId,
+        root: &Path,
+        style: localsync_proto::PathStyle,
+    ) -> Result<usize> {
+        let items = list_trash(root)?;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let indexed: HashSet<Vec<u8>> = self
+            .store()
+            .trash_entries(mapping_id, true)?
+            .into_iter()
+            .map(|entry| entry.trash_path)
+            .collect();
+        let mut recovered = 0;
+        for item in items {
+            let trash_path = platform::encode_path(&item.trash_relative)?;
+            if indexed.contains(&trash_path) {
+                continue;
+            }
+            let path_bytes = platform::encode_relative_path(&item.original_relative)?;
+            let path_key = path_bytes.key(style);
+            let original_path = platform::encode_path(&item.original_relative)?;
+            let entry = NewTrashEntry {
+                mapping_id,
+                original_path: &original_path,
+                path_key: path_key.as_bytes(),
+                kind: item.kind,
+                size: item.size,
+                hash: None,
+                trash_path: &trash_path,
+                deleted_at: item.deleted_at,
+            };
+            self.store_mut().record_trash(&entry, None)?;
+            recovered += 1;
+        }
+        Ok(recovered)
+    }
+
     /// 清理过期回收站：先删文件，再删索引行；单条失败不影响本轮同步。
     fn cleanup_expired_trash(&mut self, mapping_id: MappingId, root: &Path) -> Result<()> {
-        for entry in self.store().expired_trash(mapping_id, now_ms())? {
+        for entry in self.store().expired_trash(mapping_id, self.now_ms())? {
             let Ok(trash_relative) = platform::decode_path(&entry.trash_path) else {
                 continue;
             };
@@ -1273,13 +1346,6 @@ fn entry_exists(path: &Path) -> Result<bool, FsError> {
     }
 }
 
-fn now_ms() -> i64 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
-        Err(_) => 0,
-    }
-}
-
 /// 撤销一条回收站记录：把内容移回原路径并标记已恢复。
 ///
 /// 目标已存在时 [`restore_from_trash`] 会拒绝，不覆盖任何现有文件。CLI 与宿主
@@ -1327,7 +1393,10 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "localsync-engine-{label}-{}-{}",
                 process::id(),
-                now_ms()
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis())
+                    .unwrap_or(0)
             ));
             fs::create_dir_all(&path).unwrap();
             Self(path)

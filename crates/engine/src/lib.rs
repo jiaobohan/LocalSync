@@ -20,16 +20,20 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod clock;
 mod engine;
 mod error;
+mod hooks;
 mod host;
 mod local;
 mod manifest;
 mod receiver;
 mod transfer;
 
+pub use clock::{Clock, SharedClock, SystemClock, system_clock};
 pub use engine::{Engine, ManifestOutcome, generate_mapping_id, generate_session_id};
 pub use error::{EngineError, ManifestSourceError, Result};
+pub use hooks::{EngineHooks, HookError, HookPoint, NoHooks};
 pub use host::{
     ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
     KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewCounts,

@@ -28,6 +28,6 @@ pub use transfer::{
     cleanup_stale_temps, ensure_directory,
 };
 pub use trash::{
-    CONFLICT_DIR, MovedEntry, TRASH_DIR, archive_conflict, move_to_trash, remove_trash,
-    restore_available, restore_from_trash, trash_exists,
+    CONFLICT_DIR, MovedEntry, TRASH_DIR, TRASH_META_FILE, TrashItem, archive_conflict, list_trash,
+    move_to_trash, remove_trash, restore_available, restore_from_trash, trash_exists,
 };

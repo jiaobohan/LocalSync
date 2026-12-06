@@ -216,4 +216,4 @@ Idle
 | G3 确认交互 | `engine` → CLI / UI 事件通道（事件 + 命令往返） | M6 / M7 |
 | G1 / G4 执行与回收站 | `engine` + `fs` | M6 |
 | 判定用例矩阵 | `crates/diff/tests/matrix.rs`（14 行） | M4 |
-| 模型对照 / 幂等 / 收敛 | `crates/engine/tests/m4_model.rs` | M4 |
+| 模型对照 / 幂等 / 收敛 | `crates/testkit/src/model.rs` + `crates/engine/tests/m4_model.rs` | M4 / T2 |
