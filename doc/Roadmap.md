@@ -266,7 +266,7 @@
 | M7b | `crates/ui` Slint 骨架，Windows + Debian 构建跑通 | M7a | 已完成（2026-12-05；Windows 真实 150% DPI、深色标题栏转入 M7f） |
 | M7c | 设备列表、发现、配对与信任展示 | M7b | 进行中（自动化门禁通过；待视觉验收，双机 GUI 验收并入 M7e） |
 | M7d | 映射管理 / 授权、差异预演视图、同步进度 | M7c | 进行中（自动化门禁通过；待系统内视觉与双机验收，并入 M7e） |
-| M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 进行中（自动化门禁通过；真实双机 GUI 验收待执行） |
+| M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 进行中（本机 A+B 验收与 S9 缺陷修复通过；Debian 双机完整重跑待执行） |
 | M7f | 视觉与交互打磨：主题、状态设计、中文排版、高 DPI、深色模式 | M7e | 未开始 |
 
 **M7a 边界**：命令 / 事件通道的契约写在 `doc/Design.md` 第五节；会话状态机新增 `Prepared`（`doc/StateMachine.md` 第六节）。宿主负责独占引擎、发现、端点、连接与会话状态，CLI 与 UI 都只发命令收事件，不再各自持有会话。M7a 不引入 Slint 依赖，用无界面集成测试驱动完整会话。
@@ -372,13 +372,13 @@
 - 证据：
   - `crates/fs` 新增 `restorable_tracks_the_restore_target`（副本存在 / 目标占用 / 目标移走 / 副本丢失四态）；
   - `crates/engine/tests/m7_host.rs::strict_sync_trash_can_be_listed_and_restored_over_the_channel` 增加「重建同名文件 → `restorable == false` → 移走 → `restorable == true`」断言；
-  - 真机复验：回收站两行由「恢复」变为「目标已存在」；640×420 下详情面板出现滚动条且滚轮可达「预演」；1200×820 布局无回归（本地验收目录 `fix-*.png`）；
+  - 真机复验：回收站两行由「恢复」变为「目标已存在」；640×420 下详情面板出现滚动条且滚轮可达「预演」；1200×820 布局无回归；
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（310 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿。
 - 遗留（未在本轮修）：640×420 下「本次模式」下拉项文案在弹层内被省略（「严格（与源端一…）」）；自定义对话框 Esc 不关闭（M7f 项）；A 侧复验与双机完整重跑待执行，M7e 仍不能标为完成。
 
 **进度（2026-12-05，M7e 真机验收第三轮：A 侧 S0–S10 复验与布局收尾）**：
 
-- A（Windows）侧按手册跑完 S0–S10：S0–S8 功能全部通过（发现 / 配对 / 映射 / 只读源端 / 宽松首次同步 / 覆盖 / 严格删除由 B 执行 / 反向拉取 7 文件 110 B / 冲突三选项在 B 落地且未回写 A），S9 发现下述缺陷，S10 干净退出。证据：`D:\LocalSyncTest\evidence`（`A-summary.md`、`s0`–`s10` 回执与截图）。
+- A（Windows）侧按手册跑完 S0–S10：S0–S8 功能全部通过（发现 / 配对 / 映射 / 只读源端 / 宽松首次同步 / 覆盖 / 严格删除由 B 执行 / 反向拉取 7 文件 110 B / 冲突三选项在 B 落地且未回写 A），S9 发现下述缺陷，S10 干净退出。
 - 本轮修复（A 侧 S9 现场 + 拉取 `9cbda5a` 后复验）：
   - 页签内容未参与根 `VerticalBox` 的纵向伸展：整页按内容高度撑出窗口，`ScrollView` 拿到的是无界视口，矮窗口下底部按钮被窗口边缘裁掉、滚动条也盖不到底部。修法：三个页签内容包一层 `vertical-stretch: 1` 容器，`ScrollView` 视图有界。
   - 640 宽下「本次模式」行把「预演」挤出面板右缘：宽度 < 720 px 时模式行纵排、`ComboBox` 伸展占满，宽窗口保持原横向行。
@@ -389,7 +389,7 @@
   - `crates/ui` 新增 `trash_tab_keeps_connection_status_and_uses_page_notice`、`disconnected_status_names_the_local_initiator`，UI 用例 27 个；
   - `crates/engine/tests/m7_host.rs::hosts_pair_and_sync_over_the_channel` 增加「主动方 `detail = 本机主动断开` / 对端 `detail = 对端结束会话`」断言；
   - 无头截图：`m7d-mappings-min-640x420`（卡片三行完整、模式行纵排）、`m7d-preview-min-640x420`（面板有界、内容可滚）；
-  - 真机复验（Windows 11，100%，客户区 640×420）：卡片三行完整、模式行纵排、面板滚轮可达「撤销授权 / 删除映射」（本地 `fix2-*.png`）；
+  - 真机复验（Windows 11，100%，客户区 640×420）：卡片三行完整、模式行纵排、面板滚轮可达「撤销授权 / 删除映射」；
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（315 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿。
 - 遗留：预演差异列表可视行数仍受头部信息密度限制（900×600 客户区下头部约占 214 px，列表仅余约 104 px ≈ 2 行），需 M7f 重排统计 / 操作行；640×420 下下拉项文案省略；自定义对话框 Esc 不关闭。
 
@@ -406,6 +406,21 @@
   - 无头快照复验：`m7d-preview-900x600.png` 差异行说明文字回到卡片内、`m7d-mappings-min-640x420.png` 映射卡三行完整；
   - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（315 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿。
 - 遗留：640×420 下「本次模式」下拉项文案在弹层内仍被省略（M7f 项）；自定义对话框 Esc 不关闭（M7f 项）；双机完整重跑待执行，M7e 仍不能标为完成。
+
+**进度（2026-12-06，M7e 本机 A+B 验收与 S9 缺陷修复）**：
+
+- 验收方式：本机两个 Windows 实例（A / B 各自独立数据目录与映射根），真实 Slint UI 与真实 QUIC；S1–S8 功能全部通过，S9 发现 D1–D3。B 不是 Debian，Secret Service / X11 / Wayland / ufw / 跨机发现未覆盖。
+- 修复：
+  - D1 空映射页标题行被拉伸：空态提示 `Text` 增加 `vertical-stretch: 1` + `vertical-alignment: top`；新增 `create-button-height` 布局回归属性与 UI 用例（900×600 / 640×420 按钮高度 ≤ 40 逻辑像素）。
+  - D2 回收站事件覆盖全局状态行：`HostEvent::Trash` 不再写「回收站 N 条」，刷新 / 恢复后回落 `default_status`；新增 `trash_list_keeps_connection_status`。
+  - D3 / D4 冲突选择后警告、状态行、逐项文案不刷新，执行后操作行残留：新增 `preview_warning` / `preview_status` / `refresh_preview_state` / `save_conflict_choices`，保存后重算并显示「已选：保留对方 / 两边都留 / 保留本地」；`Finished` / `Error` 清空警告与删除确认，Slint 在 `summary-open` 时隐藏预演操作行；新增 `saving_conflict_choices_refreshes_warning_and_rows`。
+  - D5 入站服务期间显示「去连接」提示：新增 `selected-hint`，由 Rust 按连接方向计算；新增 `connect_hint_is_hidden_during_inbound_service`。
+  - 测试健壮性：`accept_path_input_focuses_on_click` 改为纵向扫描命中输入框，避免固定坐标随布局漂移误报。
+- 证据：
+  - `crates/ui` 新增 4 个用例（33 passed / 1 ignored）；真实 GUI 复验覆盖空映射页、回收站状态行、冲突保存 / 执行与入站提示；
+  - D1 修复前按钮高度 144.5，修复后 900×600 与 640×420 均 ≤ 40；
+  - 门禁：fmt / clippy `-D warnings` / `cargo test --workspace`（322 passed / 0 failed / 2 ignored）/ `build --all-targets` 全绿；release UI 重建后复验，日志 0 字节。
+- 遗留：完整 Debian 双机验收（Secret Service / X11 / Wayland / ufw / 跨机 mDNS）仍待执行；640×420 预演按钮首次点击偶发无响应未复现为稳定产品缺陷，保留观察；M7e 仍不能标为完成。
 
 **M7f 视觉与交互打磨（S–M，未开始）**：
 

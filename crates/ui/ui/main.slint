@@ -83,6 +83,8 @@ export component MainWindow inherits Window {
 
     // 页签：0 = 设备，1 = 映射。
     in property <int> tab: 0;
+    // 空映射页布局回归测试：标题行不能把「创建映射」按钮撑高。
+    out property <length> create-button-height: 0px;
     // 回收站页内提示（入站服务期间刷新不可用）：不占用全局状态行。
     in property <string> trash-notice: "";
 
@@ -99,6 +101,7 @@ export component MainWindow inherits Window {
     in property <bool> selected-created: false;
     in property <bool> selected-revoked: false;
     in property <bool> selected-can-preview: false;
+    in property <string> selected-hint: "";
     in-out property <int> sync-mode-index: 0;
     in property <bool> previewing: false;
 
@@ -639,8 +642,9 @@ export component MainWindow inherits Window {
                         Rectangle {
                             horizontal-stretch: 1;
                         }
-                        Button {
+                        create-button := Button {
                             text: "创建映射";
+                            changed height => { root.create-button-height = self.height; }
                             enabled: root.trusted-names.length > 0 && root.mapping-actions-enabled;
                             clicked => {
                                 root.dialog = "create";
@@ -668,6 +672,10 @@ export component MainWindow inherits Window {
                         opacity: 0.6;
                         font-size: 12px;
                         wrap: word-wrap;
+                        // 消费左侧栏的剩余高度，否则标题行参与拉伸，
+                        // 「创建映射」按钮会被撑成竖长条。
+                        vertical-stretch: 1;
+                        vertical-alignment: top;
                     }
 
                     if root.mappings.length > 0 : ListView {
@@ -824,7 +832,8 @@ export component MainWindow inherits Window {
                             }
 
                             // 紧凑（矮窗口）下按钮列排，避免三枚按钮在窄面板里被横向裁掉。
-                            if !root.compact : HorizontalBox {
+                            // 执行结束 / 失败后只保留终局汇总，不再显示会误导的预演操作。
+                            if !root.summary-open && !root.compact : HorizontalBox {
                                 spacing: 8px;
                                 if root.conflict-total > 0 : Button {
                                     text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
@@ -854,7 +863,7 @@ export component MainWindow inherits Window {
                                     overflow: elide;
                                 }
                             }
-                            if root.compact : VerticalBox {
+                            if !root.summary-open && root.compact : VerticalBox {
                                 spacing: 6px;
                                 if root.conflict-total > 0 : Button {
                                     text: "处理冲突（\{root.conflict-chosen}/\{root.conflict-total}）";
@@ -1072,8 +1081,8 @@ export component MainWindow inherits Window {
                                     opacity: 0.6;
                                     wrap: word-wrap;
                                 }
-                                if !root.selected-can-preview && !root.previewing : Text {
-                                    text: "预演与同步需要先在「设备」页连接该映射的对端设备。";
+                                if root.selected-hint != "" && !root.previewing : Text {
+                                    text: root.selected-hint;
                                     font-size: 12px;
                                     color: Palette.foreground;
                                     opacity: 0.6;

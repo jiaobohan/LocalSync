@@ -535,23 +535,13 @@ fn wire_callbacks(
 
     let weak = window.as_weak();
     let shared = Rc::clone(state);
+    let saved_models = models.clone();
     window.on_conflict_dialog_save(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.conflict_draft.len() != st.conflicts.len()
-            || st.conflict_draft.iter().any(Option::is_none)
-        {
-            return;
-        }
-        let choices = st.conflict_draft.clone();
-        for (conflict, choice) in st.conflicts.iter_mut().zip(choices.iter().copied()) {
-            conflict.choice = choice;
-        }
-        window.set_conflict_chosen(chosen_count(&st.conflict_draft));
-        window.set_conflict_dialog_open(false);
-        refresh_can_execute(&window, &st);
+        let _ = save_conflict_choices(&window, &mut st, &saved_models);
     });
 
     let weak = window.as_weak();
@@ -899,9 +889,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         HostEvent::Preview(preview) => {
             state.previewing = false;
             window.set_previewing(false);
-            let (line1, line2, warning, note) = preview_texts(&preview);
+            let (line1, line2, note) = preview_texts(&preview);
             let title = preview_title(&preview, &state.mappings, &state.trusted);
-            models.preview.set_vec(preview_rows(&preview.items));
+            let confirmation = preview.confirmation.is_some();
             window.set_preview_title(title.into());
             window.set_preview_mode(mode_label(preview.mode).into());
             window.set_preview_counts_line1(line1.into());
@@ -918,7 +908,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 )
                 .into(),
             );
-            window.set_preview_warning(warning.into());
             window.set_preview_note(note.into());
             window.set_preview_open(true);
             window.set_summary_open(false);
@@ -947,23 +936,14 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_conflict_chosen(0);
             window.set_conflict_draft_chosen(0);
             window.set_conflict_dialog_open(false);
-            window.set_needs_delete_confirm(preview.confirmation.is_some());
+            window.set_needs_delete_confirm(confirmation);
             window.set_delete_dialog_open(false);
             models.delete_paths.set_vec(Vec::new());
-            let status = if preview.counts.conflicts > 0 {
-                format!(
-                    "预演完成：{} 项待拉取，{} 项冲突待处理",
-                    preview.counts.pulls, preview.counts.conflicts
-                )
-            } else {
-                format!("预演完成：{} 项待拉取", preview.counts.pulls)
-            };
-            window.set_status(status.into());
             state.preview = Some(PreviewState {
                 view: preview,
                 executed: false,
             });
-            refresh_can_execute(window, state);
+            refresh_preview_state(window, state, models);
         }
         HostEvent::Progress(progress) => {
             state.syncing = true;
@@ -1002,6 +982,12 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_progress(1.0);
             window.set_progress_label("".into());
             window.set_can_execute(false);
+            // 执行已结束：清掉预演阶段的删除确认与冲突提示，操作行由 summary-open 隐藏。
+            window.set_preview_warning("".into());
+            window.set_needs_delete_confirm(false);
+            window.set_conflict_dialog_open(false);
+            window.set_delete_dialog_open(false);
+            window.set_status_error(false);
             window.set_status(format!("同步结束：{}", terminal_label(summary.terminal)).into());
             models.mappings.set_vec(mapping_rows(
                 &state.mappings,
@@ -1030,8 +1016,10 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 &state.trusted,
                 now_ms(),
             ));
-            if window.get_tab() == 2 {
-                window.set_status(format!("回收站 {} 条", state.trash.len()).into());
+            // 回收站列表是页内数据：条数由页头显示，不能占用全局状态行。
+            // 刷新 / 恢复完成后回到当前会话状态；已有错误提示时保持不动。
+            if !window.get_status_error() {
+                window.set_status(default_status(state).into());
             }
         }
         HostEvent::Error { detail } => {
@@ -1055,6 +1043,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_summary_text(format!("同步失败：{detail}").into());
                 window.set_can_execute(false);
             }
+            window.set_preview_warning("".into());
+            window.set_needs_delete_confirm(false);
             window.set_status(format!("错误：{detail}").into());
             update_selected(window, state);
             refresh_can_execute(window, state);
@@ -1102,6 +1092,7 @@ fn clear_preview(window: &MainWindow, state: &mut UiState, models: &Models) {
     models.preview.set_vec(Vec::new());
     window.set_preview_open(false);
     window.set_previewing(false);
+    window.set_preview_warning("".into());
     window.set_can_execute(false);
     window.set_summary_open(false);
     window.set_progress(0.0);
@@ -1211,6 +1202,7 @@ fn create_preview_placeholder(window: &MainWindow, state: &mut UiState, models: 
     state.preview = None;
     models.preview.set_vec(Vec::new());
     window.set_preview_open(false);
+    window.set_preview_warning("".into());
     window.set_can_execute(false);
     window.set_summary_open(false);
     window.set_progress(0.0);
@@ -1220,6 +1212,7 @@ fn create_preview_placeholder(window: &MainWindow, state: &mut UiState, models: 
 
 fn clear_selected(window: &MainWindow) {
     window.set_selected_mapping("".into());
+    window.set_selected_hint("".into());
     window.set_selected_title("".into());
     window.set_selected_root("".into());
     window.set_selected_meta("".into());
@@ -1263,7 +1256,16 @@ fn update_selected(window: &MainWindow, state: &UiState) {
     window.set_selected_ready(mapping.accepted && !mapping.grant_revoked);
     window.set_selected_created(mapping.created_locally);
     window.set_selected_revoked(mapping.grant_revoked);
-    window.set_selected_can_preview(can_preview(state, mapping));
+    let can_preview_now = can_preview(state, mapping);
+    window.set_selected_can_preview(can_preview_now);
+    // 入站服务期间宿主不处理本地命令：此时提示「去连接」是误导。
+    let inbound = state.connected_peer.is_some() && !state.outbound;
+    let hint = if mapping.accepted && !mapping.grant_revoked && !can_preview_now && !inbound {
+        "预演与同步需要先在「设备」页连接该映射的对端设备。"
+    } else {
+        ""
+    };
+    window.set_selected_hint(hint.into());
 }
 
 fn refresh_can_execute(window: &MainWindow, state: &UiState) {
@@ -1492,13 +1494,13 @@ fn mapping_rows(
         .collect()
 }
 
-fn preview_rows(items: &[PreviewItemView]) -> Vec<PreviewRow> {
+fn preview_rows(items: &[PreviewItemView], conflicts: &[ConflictState]) -> Vec<PreviewRow> {
     items
         .iter()
         .filter(|item| item.class != PreviewClass::Same)
         .map(|item| PreviewRow {
             path: item.path.display().to_string().into(),
-            detail: item_detail(item).into(),
+            detail: item_detail(item, conflicts).into(),
             size: size_label(item.local_size, item.remote_size).into(),
             warning: matches!(
                 item.action,
@@ -1512,12 +1514,20 @@ fn preview_rows(items: &[PreviewItemView]) -> Vec<PreviewRow> {
         .collect()
 }
 
-fn item_detail(item: &PreviewItemView) -> String {
-    let mut detail = format!(
-        "{} · {}",
-        class_label(item.class),
-        action_label(item.action)
-    );
+fn item_detail(item: &PreviewItemView, conflicts: &[ConflictState]) -> String {
+    let action = if item.action == PreviewAction::Conflict {
+        conflicts
+            .iter()
+            .find(|conflict| conflict.key == item.path_key)
+            .and_then(|conflict| conflict.choice)
+            .map_or_else(
+                || action_label(item.action).to_owned(),
+                |choice| format!("已选：{}", conflict_choice_label(choice)),
+            )
+    } else {
+        action_label(item.action).to_owned()
+    };
+    let mut detail = format!("{} · {action}", class_label(item.class));
     if let Some(kind) = kind_label(item.kind) {
         detail.push_str(" · ");
         detail.push_str(kind);
@@ -1525,7 +1535,105 @@ fn item_detail(item: &PreviewItemView) -> String {
     detail
 }
 
-fn preview_texts(view: &SyncPreviewView) -> (String, String, String, String) {
+fn conflict_choice_label(choice: ConflictChoice) -> &'static str {
+    match choice {
+        ConflictChoice::KeepRemote => "保留对方",
+        ConflictChoice::KeepBoth => "两边都留",
+        ConflictChoice::KeepLocal => "保留本地",
+    }
+}
+
+fn unresolved_conflicts(state: &UiState) -> usize {
+    state
+        .conflicts
+        .iter()
+        .filter(|conflict| conflict.choice.is_none())
+        .count()
+}
+
+/// 预演面板提示：严格删除确认 + 尚未选择的冲突数。
+///
+/// 冲突选择保存后必须重算，否则会一直显示「待决策」。
+fn preview_warning(state: &UiState) -> String {
+    let Some(preview) = &state.preview else {
+        return String::new();
+    };
+    if preview.executed {
+        return String::new();
+    }
+    let mut warning = String::new();
+    if let Some(confirmation) = &preview.view.confirmation {
+        warning.push_str(&format!(
+            "严格模式待删 {} 项；执行前会要求确认删除清单。",
+            confirmation.deletions.len()
+        ));
+    }
+    let unresolved = unresolved_conflicts(state);
+    if unresolved > 0 {
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
+        warning.push_str(&format!(
+            "存在 {unresolved} 项冲突待决策；请先在「处理冲突」中逐项选择。"
+        ));
+    }
+    warning
+}
+
+/// 预演状态行：冲突全部选择后不再显示「待处理」；执行 / 失败后由会话事件接管。
+fn preview_status(state: &UiState) -> Option<String> {
+    let preview = state.preview.as_ref()?;
+    if preview.executed {
+        return None;
+    }
+    let pulls = preview.view.counts.pulls;
+    let total = state.conflicts.len();
+    let unresolved = unresolved_conflicts(state);
+    if total > 0 && unresolved == 0 {
+        Some(format!("预演完成：{pulls} 项待拉取，冲突已全部选择"))
+    } else if unresolved > 0 {
+        Some(format!(
+            "预演完成：{pulls} 项待拉取，{unresolved} 项冲突待处理"
+        ))
+    } else {
+        Some(format!("预演完成：{pulls} 项待拉取"))
+    }
+}
+
+/// 预演结果到达或冲突选择保存后：统一刷新逐项文案、警告、状态行与执行门禁。
+fn refresh_preview_state(window: &MainWindow, state: &UiState, models: &Models) {
+    let Some(preview) = &state.preview else {
+        return;
+    };
+    models
+        .preview
+        .set_vec(preview_rows(&preview.view.items, &state.conflicts));
+    window.set_preview_warning(preview_warning(state).into());
+    if let Some(status) = preview_status(state) {
+        window.set_status_error(false);
+        window.set_status(status.into());
+    }
+    refresh_can_execute(window, state);
+}
+
+/// 冲突对话框保存：全部选择后才写回，并立即刷新预演面板。
+fn save_conflict_choices(window: &MainWindow, state: &mut UiState, models: &Models) -> bool {
+    if state.conflict_draft.len() != state.conflicts.len()
+        || state.conflict_draft.iter().any(Option::is_none)
+    {
+        return false;
+    }
+    let choices = state.conflict_draft.clone();
+    for (conflict, choice) in state.conflicts.iter_mut().zip(choices.iter().copied()) {
+        conflict.choice = choice;
+    }
+    window.set_conflict_chosen(chosen_count(&state.conflict_draft));
+    window.set_conflict_dialog_open(false);
+    refresh_preview_state(window, state, models);
+    true
+}
+
+fn preview_texts(view: &SyncPreviewView) -> (String, String, String) {
     let counts = &view.counts;
     let line1 = format!(
         "共 {} 项 · 仅源端 {} · 仅本机 {} · 双方不同 {} · 碰撞 {}",
@@ -1540,24 +1648,8 @@ fn preview_texts(view: &SyncPreviewView) -> (String, String, String, String) {
         counts.conflicts,
         counts.pending
     );
-    let mut warning = String::new();
-    if let Some(confirmation) = &view.confirmation {
-        warning.push_str(&format!(
-            "严格模式待删 {} 项；执行前会要求确认删除清单。",
-            confirmation.deletions.len()
-        ));
-    }
-    if counts.conflicts > 0 {
-        if !warning.is_empty() {
-            warning.push(' ');
-        }
-        warning.push_str(&format!(
-            "存在 {} 项冲突待决策；请先在「处理冲突」中逐项选择。",
-            counts.conflicts
-        ));
-    }
     let note = format!("一致 {} 项未列出 · 共 {} 项", counts.same, counts.total);
-    (line1, line2, warning, note)
+    (line1, line2, note)
 }
 
 fn preview_title(
@@ -2106,15 +2198,20 @@ mod tests {
         h.window.set_mapping_root("".into());
         show_sized(&h.window, 900.0, 600.0);
 
-        click_at(&h.window, 600.0, 443.0);
-        h.window
-            .window()
-            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "abc".into() });
-        assert_eq!(
-            h.window.get_mapping_root(),
-            "abc",
-            "点击路径输入框后应能直接输入"
-        );
+        // 输入框纵向位置随字体 / 卡片高度略有变化：在中心线附近扫描，命中即输入。
+        let mut focused = false;
+        for y in (400..=450).step_by(3) {
+            h.window.set_mapping_root("".into());
+            click_at(&h.window, 600.0, f64::from(y) as f32);
+            h.window
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "abc".into() });
+            if h.window.get_mapping_root() == "abc" {
+                focused = true;
+                break;
+            }
+        }
+        assert!(focused, "点击路径输入框后应能直接输入");
     }
 
     #[test]
@@ -2588,6 +2685,187 @@ mod tests {
         assert_eq!(harness.models.trash.row_data(0).unwrap().id, "4");
     }
 
+    /// 空映射页不能把标题行撑高：`创建映射` 按钮必须保持普通按钮高度。
+    #[test]
+    fn empty_mappings_page_keeps_create_button_compact() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        harness.window.set_tab(1);
+        show_sized(&harness.window, 900.0, 600.0);
+        let _ = harness.window.window().take_snapshot();
+
+        let height = harness.window.get_create_button_height();
+        assert!(height > 0.0, "按钮高度未随布局更新，无法作为回归断言");
+        assert!(height <= 40.0, "空映射页标题行被拉伸，按钮高度 {height}");
+
+        // 最小窗口同样不能把标题行撑高。
+        show_sized(&harness.window, 640.0, 420.0);
+        let _ = harness.window.window().take_snapshot();
+        let height = harness.window.get_create_button_height();
+        assert!(
+            height > 0.0 && height <= 40.0,
+            "640×420 空映射页按钮高度异常：{height}"
+        );
+    }
+
+    /// 回收站列表事件只更新页内数据，不能覆盖全局连接状态行。
+    #[test]
+    fn trash_list_keeps_connection_status() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        harness.apply(connected_event(0xab, "laptop"));
+        assert_eq!(
+            harness.window.get_status(),
+            "已连接：laptop（192.168.1.20:47001）"
+        );
+
+        harness.window.set_tab(2);
+        harness.apply(HostEvent::Trash {
+            mapping_id: accepted.mapping_id,
+            entries: vec![trash_entry(
+                1,
+                accepted.mapping_id,
+                "docs/old.txt",
+                10,
+                1_000,
+                true,
+            )],
+        });
+        assert_eq!(harness.models.trash.row_count(), 1);
+        assert_eq!(
+            harness.window.get_status(),
+            "已连接：laptop（192.168.1.20:47001）"
+        );
+    }
+
+    /// 冲突选择保存后：警告、状态行与逐项文案立即更新；执行结束清空预演操作。
+    #[test]
+    fn saving_conflict_choices_refreshes_warning_and_rows() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.apply(connected_event(0xab, "laptop"));
+        harness.select(ready.mapping_id);
+
+        let confirmation = DeletePreviewView {
+            deletions: vec![PathBuf::from("docs/old.txt")],
+            total_entries: 3,
+            first_strict_sync: true,
+        };
+        let counts = PreviewCounts {
+            total: 3,
+            different: 2,
+            trashes: 1,
+            conflicts: 2,
+            ..PreviewCounts::default()
+        };
+        harness.apply(preview_event(
+            ready.mapping_id,
+            counts,
+            vec![
+                item(
+                    "docs/a.txt",
+                    PreviewClass::DifferentBoth,
+                    PreviewAction::Conflict,
+                    Some(10),
+                    Some(20),
+                ),
+                item(
+                    "docs/b.txt",
+                    PreviewClass::DifferentBoth,
+                    PreviewAction::Conflict,
+                    Some(30),
+                    Some(40),
+                ),
+            ],
+            Some(confirmation),
+        ));
+        assert!(harness.window.get_preview_warning().contains("待决策"));
+        assert!(
+            harness
+                .window
+                .get_preview_warning()
+                .contains("确认删除清单")
+        );
+        assert!(harness.window.get_status().contains("冲突待处理"));
+        assert!(harness.window.get_needs_delete_confirm());
+
+        harness.state.conflict_draft = vec![
+            Some(ConflictChoice::KeepRemote),
+            Some(ConflictChoice::KeepLocal),
+        ];
+        assert!(save_conflict_choices(
+            &harness.window,
+            &mut harness.state,
+            &harness.models
+        ));
+        assert!(!harness.window.get_preview_warning().contains("待决策"));
+        assert!(
+            harness
+                .window
+                .get_preview_warning()
+                .contains("确认删除清单")
+        );
+        assert!(harness.window.get_status().contains("冲突已全部选择"));
+        assert!(harness.window.get_can_execute());
+        assert_eq!(harness.window.get_conflict_chosen(), 2);
+        let rows = &harness.models.preview;
+        assert_eq!(rows.row_count(), 2);
+        assert!(rows.row_data(0).unwrap().detail.contains("已选：保留对方"));
+        assert!(rows.row_data(1).unwrap().detail.contains("已选：保留本地"));
+
+        harness.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
+            mapping_id: ready.mapping_id,
+            terminal: SyncTerminalView::Pending,
+            pulled_files: 2,
+            pulled_bytes: 60,
+            resumed_files: 0,
+            created_dirs: 0,
+            retained_local: 0,
+            deleted_files: 1,
+            deleted_dirs: 0,
+            deleted_bytes: 10,
+            archived_conflicts: 1,
+            conflicts_resolved: 2,
+            pending: 1,
+            collisions: 0,
+            verify_diff: 0,
+        }));
+        assert_eq!(harness.window.get_preview_warning(), "");
+        assert!(!harness.window.get_needs_delete_confirm());
+        assert!(harness.window.get_summary_open());
+        assert!(!harness.window.get_can_execute());
+        assert!(harness.window.get_status().starts_with("同步结束："));
+    }
+
+    /// 入站服务期间不能提示「去连接」：此时本地命令本来就被禁用。
+    #[test]
+    fn connect_hint_is_hidden_during_inbound_service() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.select(ready.mapping_id);
+        assert!(harness.window.get_selected_hint().contains("连接该映射"));
+
+        harness.apply(connection_event(0xab, "laptop", false));
+        assert_eq!(harness.window.get_selected_hint(), "");
+
+        harness.apply(connection_event(0xab, "laptop", true));
+        assert_eq!(harness.window.get_selected_hint(), "");
+    }
+
     #[test]
     fn progress_and_finish_update_sync_state() {
         init_headless_backend();
@@ -2792,7 +3070,7 @@ mod tests {
                 Some(4),
             ),
         ];
-        let rows = preview_rows(&items);
+        let rows = preview_rows(&items, &[]);
         assert_eq!(rows.len(), 3);
         assert!(!rows[0].warning);
         assert_eq!(rows[0].detail, "仅源端 · 拉取 · 文件");
