@@ -212,7 +212,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 2. 先写失败测试再实现，测试用临时目录、不依赖网络与真实用户目录；
 3. `unwrap` / `expect` 只允许出现在测试与夹具，生产路径用类型化错误；
 4. 四条门禁全绿；
-5. 更新 `doc/Roadmap.md` 的状态与**证据**（没有证据不得标记完成）；
+5. 更新 `doc/Roadmap.md` 的状态与**证据**（没有证据不得标记完成，证据定义见 `AGENTS.md` 第 8 节）；
 6. 用户可见行为变化同步 `doc/Design.md`；
 7. 不提交 `target/`、数据库、密钥、Android 本地产物（`.gitignore` 已覆盖）。
 
