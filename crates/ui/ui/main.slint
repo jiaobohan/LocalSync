@@ -870,99 +870,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // 首次使用：把“下一步”做成一张可执行卡片，而不是空白状态。
-                    if root.trusted.length == 0 : Rectangle {
-                        vertical-stretch: 0;
-                        clip: true;
-                        border-radius: Theme.radius-xl;
-                        background: Theme.accent-soft;
-                        border-width: 1px;
-                        border-color: Theme.accent;
-
-                        Rectangle {
-                            x: parent.width - 150px;
-                            y: -100px;
-                            width: 300px;
-                            height: 300px;
-                            border-radius: 150px;
-                            background: Theme.accent;
-                            opacity: 0.08;
-                        }
-                        Icon {
-                            x: parent.width - 138px;
-                            y: 30px;
-                            name: "sync";
-                            size: 124px;
-                            color: Theme.accent;
-                            opacity: 0.10;
-                        }
-
-                        VerticalBox {
-                            padding: root.single-pane ? Theme.space-4 : Theme.space-5;
-                            spacing: Theme.space-3;
-
-                            HorizontalBox {
-                                spacing: Theme.space-3;
-                                Rectangle {
-                                    width: 56px;
-                                    height: 56px;
-                                    border-radius: 18px;
-                                    background: Theme.surface;
-                                    Icon {
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        name: "device";
-                                        size: 26px;
-                                        color: Theme.accent;
-                                    }
-                                }
-                                VerticalBox {
-                                    horizontal-stretch: 1;
-                                    spacing: 4px;
-                                    Text {
-                                        text: "把两台设备连起来";
-                                        font-size: root.mobile ? Theme.font-heading : Theme.font-display-sm;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                    }
-                                    Text {
-                                        text: "同一 WiFi 下自动发现；配对一次，之后打开应用即可直接连接并同步共享目录。";
-                                        font-size: Theme.font-small;
-                                        color: Theme.text-secondary;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-
-                            if !root.compact : HorizontalBox {
-                                spacing: Theme.space-2;
-                                Badge { text: "同一 WiFi"; tone: 0; }
-                                Badge { text: "配对一次"; tone: 1; }
-                                Badge { text: "只读共享"; tone: 0; }
-                            }
-
-                            VerticalBox {
-                                spacing: Theme.space-2;
-                                AppButton {
-                                    text: "添加设备";
-                                    primary: true;
-                                    clicked => { root.discovery-open = true; }
-                                }
-                                if !root.compact : HorizontalBox {
-                                    spacing: Theme.space-1;
-                                    Icon { name: "shield"; size: 14px; color: Theme.text-muted; }
-                                    Text {
-                                        text: "不需要账号，也不经过云端；删除先进入回收站。";
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text-muted;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-                        }
+                    // 首次使用：沿用其他页的空列表提示，主入口只保留页头的「添加设备」。
+                    if root.trusted.length == 0 : EmptyState {
+                        vertical-stretch: 1;
+                        icon-name: "device";
+                        title: "还没有配对设备";
+                        body: "同一 WiFi 下点「添加设备」即可发现对方；配对一次后免配对直接连接并同步共享目录。";
                     }
-
-                    if root.trusted.length == 0 : Rectangle { vertical-stretch: 1; }
 
                     // 持久设备列表：离线也保留，已连接卡片直接承担“当前会话”的角色。
                     // 列表虚拟化滚动，设备多时不再把页面撑出窗口。
