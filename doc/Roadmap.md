@@ -489,6 +489,91 @@
   - 解除配对 / 自动重连 / 历史记录不在本轮，需要 host / store / transport 变更；
   - Debian 视觉清单、Windows 150% DPI、真实系统深色模式、Android 真机目录选择仍未验收；M7 / v0.2 不视为通过。
 
+**进度（2026-12-06，M7h 设备主页视觉重设计）**：
+
+- 背景：设备页原先只列当前会话，重启或断开后为空；信任库与映射已由宿主在启动时下发，但主页没有使用。
+- 交付：
+  - 主页改为持久设备中心：信任库设备常驻（在线 / 离线 / 已连接），已连接置顶；卡片显示首字母头像、状态徽章、共享目录 / 待接受摘要与最近连接；悬停显示短 ID、配对时间、最近连接与最近地址；
+  - 顶部改为大标题 + 状态徽章 + 动态摘要 + 添加设备；桌面增加概览侧栏（已配对 / 共享目录 / 待接受）与“管理我的共享 / 打开回收站”入口，窄屏隐藏侧栏；
+  - 首次使用改为引导卡（同一 WiFi、配对一次、只读共享与凭据提示），不再使用空白状态；短窗口隐藏副标题、分组标题与卡片第三行，卡片降为 88px；
+  - 设备详情区分已连接 / 在线 / 离线；已发现或离线设备可从详情 Notice 直接连接，复用现有 `connect-trusted` 与最近地址兜底；
+  - 视觉 token 增加 `font-display` / `font-display-sm` / `radius-xl`；修复 `AppButton` 的 `danger + ghost` 仍为实心红的问题；按钮 / 页签 / 卡片补指针光标；根布局显式填满窗口，修复移动端底部导航随内容收缩；
+  - 移除仅服务旧主页的 `ConnectedRow` / `devices` 模型与未使用属性。
+- 证据：
+  - UI 45 passed / 2 ignored；新增 `home_keeps_offline_trusted_devices_without_a_session`、`home_device_rows_track_connection_online_and_pending`；原设备列表用例改为断言持久设备；
+  - `cargo test --workspace --offline` 358 passed / 0 failed / 3 ignored；fmt / clippy `-D warnings` / build / Android NDK arm64 check 全绿；
+  - 无头截图 `target/m7-screenshots/m7d-devices-900x600.png`、`m7d-devices-min-640x420.png`、`m7c-empty-900x600.png` 与 `target/m8-screenshots/m8-mobile-devices-360x760.png`、`m8-mobile-empty-360x760.png` 生成通过（产物不入库）。
+- 已知限制：
+  - 主页设备列表仍是纵向布局，未接虚拟化 / 滚动；设备数量多或 640×420 最小窗口下，第二张以后的卡片会超出窗口，需要后续换成可滚动的虚拟化列表；
+  - 未做 Debian / Windows 系统内视觉验收；M7f 与 M7 仍保持进行中。
+
+**进度（2026-12-06，M7i 本机页 UI 对齐）**：
+
+- 目标：把“本机”页从技术信息堆叠改成可读、对齐的身份与共享目录管理页，不改协议、宿主命令与同步语义。
+- 交付：
+  - 页头改为大标题 + 退出按钮；不再放大段说明，把空间留给身份卡与共享目录。
+  - 身份卡改为固定 76px 标签列的三行明细（设备 ID / 监听地址 / 私钥保护），桌面与移动端共用同一列起点，消除两列布局导致的标签与数值偏移；卡片高度随内容自适应，上下内边距保持一致；短窗口收起身份卡，避免把共享列表挤出窗口。
+  - 共享目录区把标题、数量、说明与主操作分组；无已配对设备时主按钮自动变为“去配对”，不再把“去配对”放在全宽 Notice 的远端；卡片统一为文件夹图标 + 名称 / 路径 + 状态徽章 + 底部左元数据 / 右操作，操作行右对齐。
+  - 空态缩小内边距；共享列表放在 Notice / EmptyState 之前，避免条件元素把列表推离页头。
+- 证据：
+  - UI 45 passed / 2 ignored；workspace 358 passed / 0 failed / 3 ignored；fmt / clippy `-D warnings` / build / Android NDK arm64 check 全绿；
+  - 截图 `target/m7-screenshots/m7d-self-900x600.png`、`m7d-self-min-640x420.png`、`m7d-self-empty-900x600.png`、`m7d-self-no-peer-900x600.png` 与 `target/m8-screenshots/m8-mobile-self-360x760.png`、`m8-mobile-self-no-peer-360x760.png` 生成通过（产物不入库）。
+- 已知限制：
+  - 共享目录列表仍是纵向堆叠，未接滚动 / 虚拟化；目录较多时页面会溢出，需要后续统一处理；
+  - 640×420 下共享卡片底边仍可能被窗口裁切，但操作按钮可见；
+  - 未做 Windows / Debian 系统内人工视觉验收，M7f / M7 仍不视为通过。
+
+**进度（2026-12-06，M7j 最大化后切换页签的窗口尺寸稳定）**：
+
+- 现象：窗口最大化 / 全屏后，点击顶部页签切换界面，窗口会跳回接近最小宽度的尺寸。
+- 原因：`MainWindow` 只声明了 `min-width/min-height`，没有显式上限；winit 后端从当前页布局推导 max 约束，初始被 `min-width` 钳住，切换页签重新应用布局约束时触发窗口尺寸跳变。
+- 修复：`MainWindow` 显式声明足够大的 `max-width: 10000px; max-height: 10000px`，让窗口按 `preferred-width/height` 打开并保持可缩放 / 最大化；布局约束不再把窗口锁在最小尺寸。
+- 证据：
+  - Windows 实测（DPI 96）：初始窗口 976×679（client 960×640）；`SetWindowPos` 到 1200×800 生效；最大化后 1928×1040（client 1920×1009）；点击“本机”页签后窗口 rect 不变；
+  - 新增 UI 用例 `switching_tabs_keeps_window_size`：1600×1000 下依次切换 1 / 2 / 3 / 0 页签，窗口尺寸不变；
+  - UI 46 passed / 2 ignored；`cargo test --workspace --offline` 359 passed / 0 failed / 3 ignored；fmt / clippy / build / Android NDK arm64 check 全绿。
+- 已知限制：Debian / Windows 真实 150% DPI 的系统内复验仍待执行；`max-*` 取 10000px，覆盖常见 4K / 8K 逻辑尺寸。
+
+**进度（2026-12-06，M7k 全屏 / 宽屏 UI 布局）**：
+
+- 目标：窗口放大到全屏后内容不再横向拉满，保持可读列宽和居中的视觉轴线。
+- 交付：
+  - 新增 `Theme.content-max-width: 1200px`；页头内容、连接条、页签内容统一限制在该宽度并居中，背景仍铺满窗口；
+  - 宽屏下页签内容不再被强拉到两侧，设备 / 本机 / 发现 / 回收站共用同一条内容轴线；
+  - 发现页设备卡片改为交叉轴居中，避免全屏下“连接 / 配对”按钮被拉成整卡高度；同时移除与状态徽章重复的“已连接”操作徽标；
+  - 新增全屏截图回归 `render_wide_screenshots`（1920×1080）。
+- 证据：
+  - `target/m7k-screenshots/m7k-fullscreen-{devices,self,discover,trash}-1920x1080.png`；
+  - UI 46 passed / 3 ignored；workspace 359 passed / 0 failed / 4 ignored；
+  - fmt / clippy `-D warnings` / build / Android NDK arm64 check 全绿。
+- 已知限制：全屏截图为无头软件渲染，Windows / Debian 真实系统下的 150% / 200% 缩放与多显示器仍需人工复验。
+
+**进度（2026-12-06，M7l 发现改为设备页子窗口）**：
+
+- 导航：移除顶部页签与移动端底部导航中的“发现”；设备页“添加设备”、本机页“去配对”改为打开发现子窗口。
+- 子窗口：居中面板（最大 720×640，按设备数量收缩高度）；标题 + 开始配对 + 关闭；Esc 关闭；遮罩拦截底层操作；配对浮层仍显示在其上方。
+- 状态：连接成功、宿主重启、关闭宿主时自动收起；断开连接不强制关闭，便于继续添加设备。
+- 证据：
+  - UI 47 passed / 3 ignored（新增 `discovery_modal_closes_on_connect_and_ready`）；workspace 360 passed / 0 failed / 4 ignored；
+  - 截图 `m7c-discovered-900x600.png`、`m7c-discovered-min-640x420.png`、`m8-mobile-discover-360x760.png` 与 `m7k-fullscreen-discover-1920x1080.png` 已更新为子窗口形态；
+  - fmt / clippy / build / Android NDK arm64 check 全绿。
+- 已知限制：子窗口内列表仍使用现有 `ListView`；未做独立原生窗口；Android 系统返回键仍沿用全局行为，未专门关闭该子窗口。
+
+**进度（2026-12-07，M7m 侧边导航与界面交互整理）**：
+
+- 背景：顶部页签 + 连接条占用纵向空间，页头与各页排版不统一；设备列表与本机共享目录列表不可滚动（设备 / 目录多时页面溢出）。
+- 交付：
+  - 导航：桌面改为左侧导航（品牌、三个入口带计数徽标、会话卡片、本机短 ID 与退出），窄窗口收成图标栏，移动端底部导航补图标；导航项支持方向键；同步 / 预演中点击导航改为提示而非静默禁用；再次点击「设备」回到设备列表；
+  - 界面：三页共用 `PageHeader`；设备页概览改为页头下的统计块；设备列表与共享目录列表改为虚拟化 `ListView`；设备详情左栏收窄、预演行不再裁切文字；
+  - 交互：会话信息常驻侧边导航；布局断点集中到 `apply_layout_flags`；布局度量改为绑定，修复 change tracker 漏报；修掉 std-widgets 默认内边距造成的错位与按钮被拉高的问题。
+- 证据：
+  - UI 50 passed / 3 ignored（新增 `sidebar_navigation_switches_pages_by_pointer_and_keys`、`sidebar_width_follows_layout_breakpoints`、`device_nav_pops_detail_back_to_list`）；`cargo test --workspace --offline` 363 passed / 0 failed / 4 ignored；fmt / clippy `-D warnings` / build / Android NDK arm64 check 全绿；
+  - `render_m7_screenshots` / `render_m8_screenshots` / `render_wide_screenshots` 全部重新生成（产物不入库），已逐张核对桌面 900×600、640×420、1920×1080 与移动端 360×760 的布局。
+- 已知限制：
+  - 图标栏下导航文字只靠悬停 Tooltip，触屏不可见（触屏走底部导航）；
+  - 导航形态在 860px 宽度附近直接跳变，没有过渡；
+  - 未做 Windows / Debian / Android 真机视觉验收，M7f / M7 仍保持进行中。
+
 ### M8 Android（L，进行中：2026-12-06）
 
 **目标**：真机与桌面互通。

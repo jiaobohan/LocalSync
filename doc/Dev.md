@@ -26,10 +26,11 @@ crates/
 │                       文件拉取执行器与只读文件源（M3–M5）、
 │                       预演 / 执行拆分与命令 / 事件宿主（M7）
 ├── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
-└── ui/                 Slint 设备中心界面：已连接设备 / 设备详情 / 目录同步详情 /
+└── ui/                 Slint 设备中心界面：设备列表 / 设备详情 / 目录同步详情 /
                         本机公开目录 / 发现与配对 / 回收站；lib 同时产出桌面 bin 与
-                        Android cdylib，视觉 token 在 `ui/theme.slint`；窄屏走单栏
-                        （M7b–M8b，2026-12-06 设备中心重构）
+                        Android cdylib，视觉 token 在 `ui/theme.slint`；桌面走侧边
+                        导航（窄窗口收成图标栏），移动端走底部导航 + 单栏
+                        （M7b–M8b，2026-12-06 设备中心重构；M7m 侧边导航）
 
 tools/t1-spike/          T1 真机验证据（一次性，独立 workspace，不参与主门禁）
 ```
@@ -1074,6 +1075,8 @@ M7b 证据：
 
 ## 十九、M7c 门禁记录（2026-12-05）
 
+> M7l（2026-12-06）起，“发现”不再占用顶部页签，改为设备页“添加设备”打开的应用内子窗口；本节 `m7c-*` 截图已更新为子窗口形态，历史功能范围不变。
+
 **范围**：设备发现、配对短码与信任展示。只扩展引擎用户面事件与 `crates/ui`，不新增协议消息、不改同步语义；映射、差异、冲突与回收站界面仍属 M7d–M7e。
 
 **契约变更**：
@@ -1274,6 +1277,7 @@ cargo fmt --all -- --check                                     通过
 cargo clippy --workspace --all-targets --offline -- -D warnings  通过
 cargo test --workspace --offline                                 通过（309 passed / 0 failed / 2 ignored）
 cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
 ```
 
 Windows 交叉检查未在本机执行：Debian 未安装 `x86_64-pc-windows-msvc` 目标，修复不涉及平台专属代码，由 Windows 侧构建验证。
@@ -1411,3 +1415,182 @@ ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p
 - engine 夹具用例 `changing_local_root_switches_the_target_directory`：换目录后旧目录保留、新目录重新同步；
 - 截图回归由 `render_m7_screenshots` / `render_m8_screenshots` 用例生成（产物不入库）；
 - 未做真实双机 GUI 复验；M7e 的 Debian 双机与视觉清单仍待执行。
+
+## 二十五、M7h 设备主页视觉重设计（2026-12-06）
+
+**范围**：只改 `crates/ui` 的主页信息架构、视觉 token 与布局；不改协议、宿主命令、同步语义或数据库。
+
+**实现**：
+
+- 主页数据：`trusted` 模型改为持久设备行，带 `online` / `connected` / `state` / `summary` / `direction` / `hint`；`trusted_rows` 改为从 `UiState` 读取信任库、发现列表、映射与会话，已连接优先、在线其次。
+- 主页布局：大标题 + 状态徽章 + 动态摘要；首次使用引导卡；设备卡片统一为 88–100px（短窗口 88px），已连接行置顶并以选中卡片强调；桌面 248px 概览侧栏，移动端单栏 + 底部导航。
+- 设备详情：`peer-online` 表示已连接或已发现，`peer-connected` 单独表示会话已建立；离线 / 已发现设备在 Notice 上提供“连接 / 尝试连接”，使用 `peer-prefix` 与原始 `peer-last-addr`，不经过格式化文案。
+- 视觉：新增 `font-display` / `font-display-sm` / `radius-xl`；`AppButton` 的 ghost + danger 改为透明底 + 红色前景，实心红只用于最终危险确认；按钮 / 页签 / 卡片补 `mouse-cursor: pointer`；根布局 `width: root.width; height: root.height`，修复移动端底部导航被内容收缩挤到中间的问题。
+- 清理：删除旧主页专用 `ConnectedRow` / `devices` 模型、`other-device-count` 与对应测试 setter。
+
+**测试与门禁（2026-12-06）**：
+
+```bash
+cargo fmt --all -- --check                                      通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（358 passed / 0 failed / 3 ignored）
+cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
+```
+
+- UI 45 passed / 2 ignored；新增 `home_keeps_offline_trusted_devices_without_a_session`、`home_device_rows_track_connection_online_and_pending`；`connected_device_list_opens_device_detail_and_scopes_mappings` 改为断言持久设备行与详情 `peer-connected`。
+- 截图：`render_m7_screenshots` / `render_m8_screenshots` 重新生成；新增 `m7d-devices-min-640x420.png` 与 `m8-mobile-empty-360x760.png`。
+
+**已知限制**：
+
+- 主页设备列表还没有虚拟化 / 滚动；设备数量多或 640×420 最小窗口时，第二张以后的卡片可能超出窗口，需要后续替换为可滚动的虚拟化列表；
+- 未做 Windows / Debian 系统内人工视觉验收；M7e Debian 双机验收与 M7f 完整视觉清单仍待执行，因此 M7f / M7 不能标记完成。
+
+## 二十六、M7i 本机页 UI 对齐（2026-12-06）
+
+**范围**：只改 `crates/ui/ui/main.slint` 的本机页与一个 `SelfDetails` 明细组件；不改协议、宿主命令、同步语义与数据库。
+
+**实现**：
+
+- 页头：`本机` 标题 + 退出入口；不再使用大段说明，减少纵向占用。
+- 身份卡：统一使用 `SelfDetails` 三行明细，固定 76px 标签列；“设备 ID / 监听地址 / 私钥保护”在桌面与移动端共用同一列起点，修复双列布局造成的标签和数值偏移；卡片高度随内容自适应，使“设备 ID”上边距与“私钥保护”下边距一致。短窗口不渲染身份卡，避免把共享目录挤出窗口。
+- 共享目录：标题、数量、说明与主操作归入同一区块；无已配对设备时主按钮变为“去配对”，避免全宽 Notice 的动作按钮漂到最右侧；卡片改为文件夹图标 + 名称 / 路径 + 状态徽章，底部元数据左对齐、操作按钮右对齐；空态压缩 padding。
+- 顺序：共享列表移到 Notice / EmptyState 之前，减少隐藏条件元素对列表位置的干扰。
+
+**测试与门禁（2026-12-06）**：
+
+```bash
+cargo fmt --all -- --check                                      通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（358 passed / 0 failed / 3 ignored）
+cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
+```
+
+- UI 45 passed / 2 ignored；截图新增 `m7d-self-min-640x420.png`、`m7d-self-empty-900x600.png`、`m7d-self-no-peer-900x600.png`、`m8-mobile-self-no-peer-360x760.png`，并重新生成 `m7d-self-900x600.png` / `m8-mobile-self-360x760.png`。
+
+**已知限制**：
+
+- 共享目录列表仍是非滚动的纵向布局，目录较多时页面会溢出；
+- 640×420 下共享卡片底边可能被裁切，操作按钮仍可见；
+- 未做 Windows / Debian 系统内人工视觉验收，M7f / M7 仍保持进行中。
+
+## 二十七、M7j 最大化后切换页签的窗口尺寸稳定（2026-12-06）
+
+**现象**：窗口最大化 / 全屏后切换页签，窗口宽度回跳到接近最小尺寸。
+
+**原因**：`MainWindow` 只有 `min-width/min-height`，没有显式 `max-width/max-height`。winit 后端会从当前页布局推导窗口约束；布局约束把窗口钳在最小尺寸，页签切换重新应用约束时触发 winit 调整窗口大小。
+
+**修复**：
+
+- `crates/ui/ui/main.slint` 的 `MainWindow` 显式增加 `max-width: 10000px; max-height: 10000px;`，避免窗口上限随当前页内容变化；
+- 窗口仍按 `preferred-width/height` 打开，最小尺寸保持 640×420，缩放与最大化不受影响。
+
+**测试与证据（2026-12-06）**：
+
+- 新增 UI 用例 `switching_tabs_keeps_window_size`：1600×1000 下依次切换 1 / 2 / 3 / 0 页签，断言窗口尺寸不变；
+- Windows 实际窗口（DPI 96）：初始 976×679（client 960×640）；`SetWindowPos` 1200×800 生效；最大化 1928×1040（client 1920×1009）；点击“本机”后 rect 不变；
+- UI 46 passed / 2 ignored；workspace 359 passed / 0 failed / 3 ignored；fmt / clippy `-D warnings` / build / Android NDK arm64 check 全绿。
+
+**已知限制**：Debian 与 Windows 真实 150% DPI 仍需系统内复验；`max-*` 取 10000px，覆盖常见 4K / 8K 逻辑尺寸。
+
+## 二十八、M7k 全屏 / 宽屏 UI 布局（2026-12-06）
+
+**范围**：只改 `crates/ui` 的宽屏布局与发现页卡片对齐；不改协议、宿主命令与同步语义。
+
+**实现**：
+
+- `Theme` 新增 `content-max-width: 1200px`；
+- 页头内层、连接条内层使用 `min(parent.width, content-max-width)` 并水平居中；
+- 页签内容用居中容器承载，内容列最大 1200px，背景仍由窗口铺满；
+- 发现页设备卡片的操作行增加 `cross-axis-alignment: center`，修复全屏下“连接 / 配对”按钮被拉成卡片高度；同时移除与状态徽章重复的“已连接”操作徽标；
+- 新增 `render_wide_screenshots` 用例，覆盖 1920×1080 的设备 / 本机 / 发现 / 回收站。
+
+**测试与门禁（2026-12-06）**：
+
+```bash
+cargo fmt --all -- --check                                      通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（359 passed / 0 failed / 4 ignored）
+cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
+```
+
+- UI 46 passed / 3 ignored；截图输出 `target/m7k-screenshots/m7k-fullscreen-*.png`（产物不入库）。
+
+**已知限制**：
+
+- 宽屏截图为无头软件渲染，不代表 Windows / Debian 真实系统外观；
+- 真实 150% / 200% 缩放、多显示器与超宽屏仍未系统内验收；
+- M7f / M7 仍保持进行中。
+
+## 二十九、M7l 发现改为设备页子窗口（2026-12-06）
+
+**范围**：只改 `crates/ui` 的导航与发现入口；协议、宿主命令、同步语义不变。
+
+**实现**：
+
+- 顶部页签与移动端底部导航移除“发现”，保留设备 / 本机 / 回收站；
+- 新增 `discovery-open` 状态与居中子窗口：最大 720×640，按 peer 数量收缩；标题行包含“开始配对 / 关闭”，Esc 关闭；
+- 设备页“添加设备”、本机页“去配对”改为打开子窗口；配对浮层、Toast、对话框仍在其上层；
+- `Connected`、`Ready`、`Shutdown` 自动收起子窗口；断开连接不强制收起；
+- 子窗口内继续使用现有 peer 列表、连接 / 配对按钮与空态。
+
+**测试与门禁（2026-12-06）**：
+
+```bash
+cargo fmt --all -- --check                                      通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（360 passed / 0 failed / 4 ignored）
+cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
+```
+
+- UI 47 passed / 3 ignored；新增 `discovery_modal_closes_on_connect_and_ready`；
+- 截图更新：`m7c-discovered-900x600.png`、`m7c-discovered-min-640x420.png`、`m8-mobile-discover-360x760.png`、`m7k-fullscreen-discover-1920x1080.png`。
+
+**已知限制**：
+
+- 子窗口不是独立原生窗口，仍为应用内浮层；
+- Android 系统返回键尚未接入关闭该子窗口；
+- 真实 Windows / Debian / Android 真机视觉验收仍待执行，M7f / M7 保持进行中。
+
+## 三十、M7m 侧边导航与界面交互整理（2026-12-07）
+
+**范围**：只改 `crates/ui` 的导航结构、页面排版与交互；协议、宿主命令 / 事件、同步语义与数据库不变。
+
+**导航**：
+
+- 顶部页签与连接条移除，桌面改用左侧 `Sidebar`：品牌、三个导航项（图标 + 文字 + 计数徽标）、当前会话卡片、本机短 ID 与退出；窄窗口（宽度 < 860）收成 64px 图标栏，文字改由 Tooltip 提供；移动端保持底部导航并补上图标；
+- 导航项始终可点：同步 / 预演进行中由 `on_switch_tab` 提示「请先完成当前同步或退出检查」，不再静默禁用；
+- 导航项支持上下方向键（设备 → 本机 → 回收站 首尾相接）与 Enter / 空格激活；
+- 再次点击「设备」回到设备列表（`nav_pops_to_root` + `leave_device_detail`），与详情页返回按钮共用同一份实现，需要时向宿主发 `SyncCancel` 释放预演租约；
+- 会话信息从顶部连接条移到侧边导航的会话卡片（已连接 / 正在连接 / 未连接 + 地址 + 方向徽标 + 断开）；移动端仍用顶栏下的连接条。
+
+**界面**：
+
+- 新增 `PageHeader`（大标题 + 徽标位 + 副标题 + 右侧操作）与 `SideNavItem` / `BrandMark` 组件，三页共用同一套页头排版；本机页的退出入口移到侧边导航；
+- 设备页去掉右侧概览侧栏，改为页头下的三块统计（已配对 / 共享目录 / 待接受，移动端与短窗口收起）；设备列表与本机共享目录列表改为虚拟化 `ListView`，解决「设备 / 目录多时页面溢出」的已知限制；
+- 设备详情左栏收窄到 264px，把宽度让给预演面板；预演行高 42px，两行文字不再被裁切；
+- 布局断点集中到 `apply_layout_flags`（`NARROW_WIDTH` / `COMPACT_*` / `SHORT_HEIGHT`），运行期轮询与测试夹具共用；
+- 布局度量改为绑定（`content-height` / `preview-pane-height`）：Slint 的 change tracker 只在值变化后触发，初始值恰好等于最终尺寸时会漏报；
+- 修掉 std-widgets `HorizontalBox` / `VerticalBox` 默认 8px 内边距造成的错位（页签视口、列表行、详情两栏、对话框固定行），并给 `AppButton` 加 `max-height`：布局里唯一可伸展的单元会把多余高度全给按钮。
+
+**测试与门禁（2026-12-07）**：
+
+```bash
+cargo fmt --all -- --check                                      通过
+cargo clippy --workspace --all-targets --offline -- -D warnings  通过
+cargo test --workspace --offline                                 通过（363 passed / 0 failed / 4 ignored）
+cargo build --workspace --all-targets --offline                  通过
+ANDROID_JAR=... ANDROID_D8_JAR=... cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline  通过
+```
+
+- UI 50 passed / 3 ignored；新增 `sidebar_navigation_switches_pages_by_pointer_and_keys`、`sidebar_width_follows_layout_breakpoints`、`device_nav_pops_detail_back_to_list`；`preview_actions_respond_to_pointer` / `accept_path_input_focuses_on_click` 的扫描区域随新布局更新；
+- 截图：`render_m7_screenshots` / `render_m8_screenshots` / `render_wide_screenshots` 全部重新生成（产物不入库）。
+
+**已知限制**：
+
+- 窄窗口图标栏下的导航项只保留图标，文字依赖悬停 Tooltip，触屏设备上不可见（触屏走移动端底部导航）；
+- 侧边导航没有分组与折叠动画；窗口宽度在 860px 附近切换时导航形态会跳变；
+- 未做 Windows / Debian / Android 真机视觉验收，M7f / M7 保持进行中。

@@ -37,11 +37,25 @@ mod generated {
 }
 
 use generated::{
-    ConflictRow, ConnectedRow, DirRow, MainWindow, MappingRow, PeerRow, PreviewRow, SummaryStat,
-    TrashRow, TrustedRow,
+    ConflictRow, DirRow, MainWindow, MappingRow, PeerRow, PreviewRow, SummaryStat, TrashRow,
+    TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
+/// 桌面窗口宽度低于该值：侧边导航收成图标栏，设备详情改单栏。
+const NARROW_WIDTH: f32 = 860.0;
+/// 桌面窗口宽度 / 高度低于该值：卡片与说明文字进入紧凑排版。
+const COMPACT_WIDTH: f32 = 720.0;
+const COMPACT_HEIGHT: f32 = 560.0;
+/// 窗口高度低于该值：页面收起副标题与概览，把纵向空间留给列表。
+const SHORT_HEIGHT: f32 = 560.0;
+
+/// 按窗口逻辑尺寸刷新布局断点；运行期轮询与测试夹具共用同一份判定。
+fn apply_layout_flags(window: &MainWindow, width: f32, height: f32) {
+    window.set_compact(window.get_mobile() || width < COMPACT_WIDTH || height < COMPACT_HEIGHT);
+    window.set_narrow(!window.get_mobile() && width < NARROW_WIDTH);
+    window.set_short(height < SHORT_HEIGHT);
+}
 
 /// 桌面入口：数据目录取平台默认值。
 pub fn run_desktop() -> Result<(), Box<dyn std::error::Error>> {
@@ -91,7 +105,6 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_mobile(cfg!(target_os = "android"));
     let state = Rc::new(RefCell::new(UiState::default()));
     let models = Models::new();
-    window.set_devices(ModelRc::from(Rc::clone(&models.devices)));
     window.set_peers(ModelRc::from(Rc::clone(&models.peers)));
     window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
     window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
@@ -137,11 +150,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 window.window().size().width as f32 / scale,
                 window.window().size().height as f32 / scale,
             );
-            window.set_compact(
-                window.get_mobile() || logical_width < 720.0 || logical_height < 560.0,
-            );
-            window.set_narrow(!window.get_mobile() && logical_width < 760.0);
-            window.set_short(logical_height < 560.0);
+            apply_layout_flags(&window, logical_width, logical_height);
             // Windows 任务栏最小化 / 恢复后，软件渲染器偶尔不会主动重绘；
             // 在可见性或最小化状态切回时显式请求一次，避免恢复后窗口空白。
             let visible = window.window().is_visible();
@@ -339,7 +348,6 @@ struct PreviewState {
 /// Slint 模型句柄；事件回调与定时器共享。
 #[derive(Clone)]
 struct Models {
-    devices: Rc<VecModel<ConnectedRow>>,
     peers: Rc<VecModel<PeerRow>>,
     trusted: Rc<VecModel<TrustedRow>>,
     mappings: Rc<VecModel<MappingRow>>,
@@ -357,7 +365,6 @@ struct Models {
 impl Models {
     fn new() -> Self {
         Self {
-            devices: Rc::new(VecModel::default()),
             peers: Rc::new(VecModel::default()),
             trusted: Rc::new(VecModel::default()),
             mappings: Rc::new(VecModel::default()),
@@ -528,6 +535,11 @@ fn wire_callbacks(
             window.set_status("请先完成当前同步或退出检查，再切换页面。".into());
             return;
         }
+        // 再次点击当前页：回到该页根视图（设备页即设备列表），不重建会话状态。
+        if nav_pops_to_root(&window, &shared.borrow(), index) {
+            leave_device_detail_with_host(&window, &handle, &shared, &tab_models);
+            return;
+        }
         window.set_tab(index);
         // 预演属于设备详情（页签 0）；离开该页签即释放预演 / 严格方向租约。
         if index != 0 {
@@ -577,17 +589,10 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if shared.borrow().syncing || shared.borrow().previewing {
             return;
         }
-        if st.preview.is_some() {
-            let _ = handle.borrow().send(HostCommand::SyncCancel);
-        }
-        clear_preview(&window, &mut st, &back_models);
-        st.selected = None;
-        st.selected_device = None;
-        refresh_views(&window, &st, &back_models);
+        leave_device_detail_with_host(&window, &handle, &shared, &back_models);
     });
 
     let weak = window.as_weak();
@@ -1369,6 +1374,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connected(false);
             window.set_connecting(false);
             window.set_pairing(false);
+            window.set_discovery_open(false);
             window.set_pair_wait_mode(false);
             window.set_pair_cancelling(false);
             window.set_tab(0);
@@ -1393,7 +1399,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             models.trash.set_vec(Vec::new());
             models.mappings.set_vec(Vec::new());
             models.published.set_vec(Vec::new());
-            models.devices.set_vec(Vec::new());
             window.set_mapping_count(0);
             window.set_syncing(false);
             window.set_previewing(false);
@@ -1447,6 +1452,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_outbound(connection.outbound);
             window.set_connecting(false);
             window.set_pairing(false);
+            window.set_discovery_open(false);
             window.set_connected(true);
             window.set_connected_name(connection.name.clone().into());
             window.set_connected_addr(connection.address.to_string().into());
@@ -1472,6 +1478,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connected(false);
             window.set_connected_addr("".into());
             window.set_session_direction("".into());
+            window.set_discovery_open(false);
             window.set_connecting(false);
             window.set_pairing(false);
             window.set_syncing(false);
@@ -2087,6 +2094,39 @@ fn close_preview(
     clear_preview(window, state, models);
 }
 
+/// 退出设备详情回到设备列表：清空选中设备与预演视图。
+///
+/// 返回是否需要向宿主发送 `SyncCancel`（详情页仍持有预演 / 严格方向租约时）。
+/// 详情页的返回按钮与「再次点击设备导航项」共用这一份实现；调用方负责先拦下
+/// 同步 / 预演进行中的操作。
+fn leave_device_detail(window: &MainWindow, state: &mut UiState, models: &Models) -> bool {
+    let needs_cancel = state.preview.is_some();
+    clear_preview(window, state, models);
+    state.selected = None;
+    state.selected_device = None;
+    window.set_tech_open(false);
+    refresh_views(window, state, models);
+    needs_cancel
+}
+
+/// `leave_device_detail` 的回调包装：需要时向宿主释放预演租约。
+fn leave_device_detail_with_host(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &Rc<RefCell<UiState>>,
+    models: &Models,
+) {
+    let mut st = state.borrow_mut();
+    if leave_device_detail(window, &mut st, models) {
+        let _ = host.borrow().send(HostCommand::SyncCancel);
+    }
+}
+
+/// 导航项被点击时是否应当回到当前页根视图：再次点击设备页且正处于设备详情。
+fn nav_pops_to_root(window: &MainWindow, state: &UiState, index: i32) -> bool {
+    index == 0 && window.get_tab() == 0 && state.selected_device.is_some()
+}
+
 /// 预演请求已发出、结果尚未到达：清空旧结果，避免误执行上一轮。
 fn create_preview_placeholder(window: &MainWindow, state: &mut UiState, models: &Models) {
     state.preview = None;
@@ -2116,10 +2156,7 @@ fn create_preview_placeholder(window: &MainWindow, state: &mut UiState, models: 
 
 /// 刷新所有由宿主事件派生的视图：设备列表、设备详情、公开目录、映射与回收站。
 fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
-    models.devices.set_vec(connected_rows(state));
-    models
-        .trusted
-        .set_vec(trusted_rows(&state.trusted, now_ms()));
+    models.trusted.set_vec(trusted_rows(state, now_ms()));
     models.trusted_names.set_vec(
         state
             .trusted
@@ -2142,48 +2179,37 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
         now_ms(),
     ));
     window.set_mapping_count(i32::try_from(state.mappings.len()).unwrap_or(i32::MAX));
+    window.set_pending_count(
+        i32::try_from(
+            state
+                .mappings
+                .iter()
+                .filter(|mapping| !mapping.accepted)
+                .count(),
+        )
+        .unwrap_or(i32::MAX),
+    );
+    window.set_home_summary(home_summary(state).into());
     update_selected(window, state);
     refresh_can_execute(window, state);
     refresh_trash_notice(window);
 }
 
-/// 已连接设备列表：当前宿主同一时刻只维持一条会话，模型仍按列表建模。
-fn connected_rows(state: &UiState) -> Vec<ConnectedRow> {
-    let Some(peer) = state.connected_peer else {
-        return Vec::new();
-    };
-    let title = state
-        .connected_name
-        .clone()
-        .unwrap_or_else(|| peer_label(peer, &state.trusted));
-    let addr = state.connected_addr.clone().unwrap_or_default();
-    let mapping_count = state
-        .mappings
-        .iter()
-        .filter(|mapping| mapping.peer == peer)
-        .count();
-    vec![ConnectedRow {
-        peer: peer.to_hex().into(),
-        initial: peer_initial(&title).into(),
-        title: title.into(),
-        id: short_hex(&peer.to_hex()).into(),
-        addr: addr.into(),
-        direction: if state.outbound {
-            "本机发起".into()
-        } else {
-            "对方发起".into()
-        },
-        outbound: state.outbound,
-        mappings: format!("{mapping_count} 个共享目录").into(),
-        hint: if state.outbound {
-            "".into()
-        } else {
-            "本次由对方发起；请在对方设备上开始同步".into()
-        },
-    }]
+/// 主页副标题：只由连接与信任数据驱动，不在 Slint 里拼业务状态。
+fn home_summary(state: &UiState) -> String {
+    if let Some(name) = state.connected_name.as_deref() {
+        format!("已连接到 {name}。选择共享目录，检查后同步。")
+    } else if state.trusted.is_empty() {
+        "同一 WiFi 下自动发现；配对只需一次，之后打开应用即可连接。".to_owned()
+    } else {
+        format!(
+            "{} 台设备已配对。选择一台连接后即可同步。",
+            state.trusted.len()
+        )
+    }
 }
 
-/// 设备详情的头部信息：在线状态优先取当前会话，离线时回落到信任库。
+/// 设备详情的头部信息：已连接、已发现、离线是三个不同状态。
 fn refresh_device_header(window: &MainWindow, state: &UiState) {
     let Some(peer) = state.selected_device else {
         clear_device_header(window);
@@ -2191,6 +2217,12 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
     };
     let connected = state.connected_peer == Some(peer);
     let record = state.trusted.iter().find(|device| device.device_id == peer);
+    let prefix = hex_bytes(&peer.as_bytes()[..8]);
+    let discovered = state
+        .peers
+        .iter()
+        .find(|view| hex_bytes(&view.device_id_prefix) == prefix);
+    let online = connected || discovered.is_some();
     let title = if connected {
         state
             .connected_name
@@ -2199,31 +2231,50 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
     } else {
         peer_label(peer, &state.trusted)
     };
+    let last_addr = record
+        .and_then(|device| device.last_addr.clone())
+        .or_else(|| discovered.and_then(|view| view.addresses.first().map(ToString::to_string)));
     let addr = if connected {
         state.connected_addr.clone().unwrap_or_default()
+    } else if let Some(view) = discovered {
+        view.addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("  ")
     } else {
-        record
-            .and_then(|device| device.last_addr.clone())
-            .map_or_else(String::new, |addr| format!("最近地址：{addr}"))
+        last_addr.clone().map_or_else(
+            || "尚无可用地址".to_owned(),
+            |addr| format!("上次地址：{addr}"),
+        )
     };
     let mapping_count = state
         .mappings
         .iter()
         .filter(|mapping| mapping.peer == peer)
         .count();
-    let hint = if !connected {
-        "设备离线：到「发现」页连接后可检查或同步。"
-    } else if !state.outbound {
-        "对端发起会话中：本机正在提供只读服务；同步操作在会话结束后可用。"
+    let hint = if connected {
+        if state.outbound {
+            ""
+        } else {
+            "对端发起会话中：本机正在提供只读服务；同步操作在会话结束后可用。"
+        }
+    } else if state.connected_peer.is_some() {
+        "已有会话。断开当前连接后可以连接该设备。"
+    } else if online {
+        "设备在线：连接后可以检查并同步共享目录。"
     } else {
-        ""
+        "设备离线：让对方打开 LocalSync 后重试。"
     };
     window.set_selected_device(peer.to_hex().into());
     window.set_peer_title(title.into());
     window.set_peer_id(short_hex(&peer.to_hex()).into());
     window.set_peer_id_full(peer.to_hex().into());
     window.set_peer_addr(addr.into());
-    window.set_peer_online(connected);
+    window.set_peer_online(online);
+    window.set_peer_connected(connected);
+    window.set_peer_prefix(prefix.into());
+    window.set_peer_last_addr(last_addr.unwrap_or_default().into());
     window.set_peer_outbound(state.outbound && connected);
     window.set_peer_hint(hint.into());
     window.set_peer_mapping_count(i32::try_from(mapping_count).unwrap_or(i32::MAX));
@@ -2236,6 +2287,9 @@ fn clear_device_header(window: &MainWindow) {
     window.set_peer_id_full("".into());
     window.set_peer_addr("".into());
     window.set_peer_online(false);
+    window.set_peer_connected(false);
+    window.set_peer_prefix("".into());
+    window.set_peer_last_addr("".into());
     window.set_peer_outbound(false);
     window.set_peer_hint("".into());
     window.set_peer_mapping_count(0);
@@ -2624,16 +2678,49 @@ fn peer_rows(
     rows
 }
 
-fn trusted_rows(devices: &[TrustedDeviceView], now: i64) -> Vec<TrustedRow> {
-    devices
+/// 信任库设备行：离线也保留；在线状态同时参考发现列表与当前会话。
+fn trusted_rows(state: &UiState, now: i64) -> Vec<TrustedRow> {
+    let discovered: HashSet<String> = state
+        .peers
+        .iter()
+        .map(|peer| hex_bytes(&peer.device_id_prefix))
+        .collect();
+    let mut rows: Vec<TrustedRow> = state
+        .trusted
         .iter()
         .map(|device| {
             let full = device.device_id.to_hex();
+            let prefix = hex_bytes(&device.device_id.as_bytes()[..8]);
+            let connected = state.connected_peer == Some(device.device_id);
+            let online = connected || discovered.contains(&prefix);
+            let related: Vec<&MappingView> = state
+                .mappings
+                .iter()
+                .filter(|mapping| mapping.peer == device.device_id)
+                .collect();
+            let mapping_count = related.len();
+            let pending = related.iter().filter(|mapping| !mapping.accepted).count();
+            let summary = if mapping_count == 0 {
+                "还没有共享目录".to_owned()
+            } else if pending == 0 {
+                format!("{mapping_count} 个共享目录")
+            } else {
+                format!("{mapping_count} 个共享目录 · {pending} 个待接受")
+            };
+            let title = if connected {
+                state
+                    .connected_name
+                    .clone()
+                    .unwrap_or_else(|| device.name.clone())
+            } else {
+                device.name.clone()
+            };
             TrustedRow {
-                prefix: hex_bytes(&device.device_id.as_bytes()[..8]).into(),
-                title: device.name.clone().into(),
+                prefix: prefix.into(),
+                title: title.clone().into(),
                 id: short_hex(&full).into(),
                 id_full: full.into(),
+                initial: peer_initial(&title).into(),
                 paired: device
                     .paired_at
                     .map_or_else(
@@ -2649,9 +2736,44 @@ fn trusted_rows(devices: &[TrustedDeviceView], now: i64) -> Vec<TrustedRow> {
                     )
                     .into(),
                 addr: device.last_addr.clone().unwrap_or_default().into(),
+                online,
+                connected,
+                state: if connected {
+                    "已连接"
+                } else if online {
+                    "在线"
+                } else {
+                    "离线"
+                }
+                .into(),
+                summary: summary.into(),
+                direction: if connected {
+                    if state.outbound {
+                        "本机发起"
+                    } else {
+                        "对方发起"
+                    }
+                } else {
+                    ""
+                }
+                .into(),
+                hint: if connected && !state.outbound {
+                    "本次由对方发起；请在对方设备上开始同步"
+                } else {
+                    ""
+                }
+                .into(),
             }
         })
-        .collect()
+        .collect();
+    // 已连接优先，其次是在线设备；同组保持信任库顺序。
+    rows.sort_by(|left, right| {
+        right
+            .connected
+            .cmp(&left.connected)
+            .then_with(|| right.online.cmp(&left.online))
+    });
+    rows
 }
 
 /// 设备详情里的目录映射：角色 + 映射标识 + 本机目录 + 双方代数 / 摘要。
@@ -3248,7 +3370,6 @@ mod tests {
         fn new() -> Self {
             let window = MainWindow::new().unwrap();
             let models = Models::new();
-            window.set_devices(ModelRc::from(Rc::clone(&models.devices)));
             window.set_peers(ModelRc::from(Rc::clone(&models.peers)));
             window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
             window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
@@ -3294,11 +3415,7 @@ mod tests {
         }
 
         fn snapshot(&self, path: &Path, width: f32, height: f32) {
-            self.window
-                .set_compact(self.window.get_mobile() || width < 720.0 || height < 560.0);
-            self.window
-                .set_narrow(!self.window.get_mobile() && width < 760.0);
-            self.window.set_short(height < 560.0);
+            apply_layout_flags(&self.window, width, height);
             self.window.show().unwrap();
             self.window
                 .window()
@@ -3442,9 +3559,7 @@ mod tests {
     }
 
     fn show_sized(window: &MainWindow, width: f32, height: f32) {
-        window.set_compact(window.get_mobile() || width < 720.0 || height < 560.0);
-        window.set_narrow(!window.get_mobile() && width < 760.0);
-        window.set_short(height < 560.0);
+        apply_layout_flags(window, width, height);
         window.show().unwrap();
         window
             .window()
@@ -3466,12 +3581,14 @@ mod tests {
         }
     }
 
-    fn press_escape(window: &MainWindow) {
+    fn press_key(window: &MainWindow, key: slint::platform::Key) {
         window
             .window()
-            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
-                text: slint::platform::Key::Escape.into(),
-            });
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
+    }
+
+    fn press_escape(window: &MainWindow) {
+        press_key(window, slint::platform::Key::Escape);
     }
 
     /// 无原生窗口（测试后端 / 窗口尚未创建）时标题栏同步必须是空操作。
@@ -3721,9 +3838,9 @@ mod tests {
         let flag = Rc::clone(&fired);
         h.window.on_leave_preview(move || flag.set(true));
 
-        // 面板布局可能随字体微调：在标题行右侧「取消预演」附近扫描。
-        'probe: for y in (185..=235).step_by(4) {
-            for x in (380..=480).step_by(8) {
+        // 面板布局可能随字体微调：在预演页脚「取消」按钮附近扫描。
+        'probe: for y in (515..=565).step_by(4) {
+            for x in (600..=880).step_by(8) {
                 let (x, y) = (f64::from(x) as f32, f64::from(y) as f32);
                 click_at(&h.window, x, y);
                 if fired.get() {
@@ -3752,7 +3869,7 @@ mod tests {
 
         // 输入框纵向位置随字体 / 卡片高度 / 页头密度变化：在详情面板中部扫描，命中即输入。
         let mut focused = false;
-        for y in (390..=530).step_by(3) {
+        for y in (200..=340).step_by(3) {
             h.window.set_mapping_root("".into());
             click_at(&h.window, 600.0, f64::from(y) as f32);
             h.window
@@ -3854,7 +3971,7 @@ mod tests {
         );
 
         // 离开「回收站」页签：页内提示清空，状态行仍然不变。
-        harness.window.set_tab(2);
+        harness.window.set_tab(0);
         harness.apply(HostEvent::Peers(vec![displayed_peer(
             0xab,
             "peer",
@@ -4003,18 +4120,25 @@ mod tests {
         h.apply(HostEvent::Mappings(vec![local.clone(), peer]));
         h.apply(connected_event(0xab, "laptop"));
 
-        // 主界面是已连接设备列表；卡片信息足以识别设备与方向。
-        assert_eq!(h.models.devices.row_count(), 1);
-        let row = h.models.devices.row_data(0).unwrap();
+        // 主界面是持久设备列表：已连接设备置顶并带方向，离线设备仍在。
+        assert_eq!(h.models.trusted.row_count(), 2);
+        let row = h.models.trusted.row_data(0).unwrap();
         assert_eq!(row.title, "laptop");
-        assert_eq!(row.addr, "192.168.1.20:47001");
+        assert!(row.connected);
+        assert!(row.online);
         assert_eq!(row.direction, "本机发起");
-        assert!(row.outbound);
+        assert_eq!(row.summary, "1 个共享目录");
+        assert!(h.window.get_home_summary().contains("laptop"));
+        let offline = h.models.trusted.row_data(1).unwrap();
+        assert_eq!(offline.title, "phone");
+        assert!(!offline.connected);
+        assert!(!offline.online);
 
         // 进入详情后只显示该设备的映射；本机页只列本端公开目录。
         h.open_device(DeviceId::from_bytes([0xab; 32]));
         assert_eq!(h.window.get_peer_title(), "laptop");
         assert!(h.window.get_peer_online());
+        assert!(h.window.get_peer_connected());
         assert_eq!(h.models.mappings.row_count(), 1);
         assert_eq!(
             h.models.mappings.row_data(0).unwrap().id,
@@ -4023,15 +4147,195 @@ mod tests {
         assert_eq!(h.models.published.row_count(), 1);
         assert!(!h.window.get_selected_hint().contains("设备离线"));
 
-        // 断开后设备列表清空，但详情仍可查看离线状态与目录。
+        // 断开后设备仍在列表中，详情保留离线状态与目录。
         h.apply(HostEvent::Disconnected {
             peer: DeviceId::from_bytes([0xab; 32]),
             detail: "连接断开".to_owned(),
         });
-        assert_eq!(h.models.devices.row_count(), 0);
+        assert_eq!(h.models.trusted.row_count(), 2);
+        let laptop = h.models.trusted.row_data(0).unwrap();
+        assert_eq!(laptop.title, "laptop");
+        assert!(!laptop.connected);
         assert!(!h.window.get_peer_online());
+        assert!(!h.window.get_peer_connected());
         assert!(h.window.get_peer_hint().contains("设备离线"));
         assert_eq!(h.models.mappings.row_count(), 1);
+        assert!(h.window.get_home_summary().contains("2 台设备已配对"));
+    }
+
+    #[test]
+    fn discovery_modal_closes_on_connect_and_ready() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_discovery_open(true);
+        h.apply(connected_event(0xab, "laptop"));
+        assert!(!h.window.get_discovery_open());
+
+        h.window.set_discovery_open(true);
+        h.apply(ready_event());
+        assert!(!h.window.get_discovery_open());
+    }
+
+    #[test]
+    fn switching_tabs_keeps_window_size() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.show().unwrap();
+        h.window
+            .window()
+            .set_size(slint::LogicalSize::new(1600.0, 1000.0));
+        let before = h.window.window().size();
+        for tab in [1, 2, 3, 0] {
+            h.window.set_tab(tab);
+            let _ = h.window.window().take_snapshot();
+            assert_eq!(
+                h.window.window().size(),
+                before,
+                "tab {tab} changed window size"
+            );
+        }
+    }
+
+    /// 侧边导航：点击三个入口分别发出 0 / 1 / 3；上下方向键按 设备 → 本机 → 回收站 循环。
+    #[test]
+    fn sidebar_navigation_switches_pages_by_pointer_and_keys() {
+        init_headless_backend();
+        let h = Harness::new();
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+
+        let hits = Rc::new(RefCell::new(Vec::new()));
+        {
+            let sink = Rc::clone(&hits);
+            h.window
+                .on_switch_tab(move |index| sink.borrow_mut().push(index));
+        }
+
+        // 导航项的纵向位置随字体微调：自上而下扫描，命中顺序即导航顺序。
+        let mut order: Vec<i32> = Vec::new();
+        for y in (60..=260).step_by(6) {
+            hits.borrow_mut().clear();
+            click_at(&h.window, 60.0, f64::from(y) as f32);
+            for index in hits.borrow().iter().copied() {
+                if order.last() != Some(&index) {
+                    order.push(index);
+                }
+            }
+        }
+        assert_eq!(
+            order,
+            vec![0, 1, 3],
+            "侧边导航点击顺序应为 设备 / 本机 / 回收站"
+        );
+
+        // 方向键：点击后焦点落在被点的导航项上，上下键按当前页签移动并首尾相接。
+        for (tab, down, up) in [(0, 1, 3), (1, 3, 0), (3, 0, 1)] {
+            h.window.set_tab(tab);
+            click_at(&h.window, 60.0, 120.0);
+            hits.borrow_mut().clear();
+            press_key(&h.window, slint::platform::Key::DownArrow);
+            press_key(&h.window, slint::platform::Key::UpArrow);
+            assert_eq!(
+                *hits.borrow(),
+                vec![down, up],
+                "页签 {tab} 的方向键顺序不对"
+            );
+        }
+    }
+
+    /// 侧边导航宽度跟随布局断点：桌面展开、窄窗口收成图标栏、移动端不渲染。
+    #[test]
+    fn sidebar_width_follows_layout_breakpoints() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+
+        show_sized(&h.window, 900.0, 600.0);
+        assert!(!h.window.get_narrow());
+        assert_eq!(h.window.get_sidebar_width(), 192.0, "桌面默认展开侧边导航");
+
+        show_sized(&h.window, 640.0, 420.0);
+        assert!(h.window.get_narrow());
+        assert_eq!(h.window.get_sidebar_width(), 64.0, "窄窗口收成图标栏");
+
+        h.window.set_mobile(true);
+        show_sized(&h.window, 360.0, 760.0);
+        assert_eq!(h.window.get_sidebar_width(), 0.0, "移动端不渲染侧边导航");
+    }
+
+    /// 再次点击「设备」导航项回到设备列表；离开详情会清空选中设备与预演视图。
+    #[test]
+    fn device_nav_pops_detail_back_to_list() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        h.apply(connected_event(0xab, "laptop"));
+        h.window.set_tab(0);
+        h.open_device(DeviceId::from_bytes([0xab; 32]));
+        h.select(accepted.mapping_id);
+        h.apply(preview_event(
+            accepted.mapping_id,
+            loose_counts(),
+            vec![item(
+                "docs/reports/2026-12-plan.md",
+                PreviewClass::RemoteOnly,
+                PreviewAction::Pull,
+                None,
+                Some(4096),
+            )],
+            None,
+        ));
+
+        assert!(
+            nav_pops_to_root(&h.window, &h.state, 0),
+            "详情页点击设备应回退"
+        );
+        assert!(
+            !nav_pops_to_root(&h.window, &h.state, 1),
+            "其它页签不触发回退"
+        );
+        assert!(h.state.preview.is_some());
+
+        // 详情页仍持有预演租约：需要通知宿主取消。
+        assert!(leave_device_detail(&h.window, &mut h.state, &h.models));
+        assert!(h.state.selected_device.is_none());
+        assert!(h.state.selected.is_none());
+        assert!(h.state.preview.is_none());
+        assert_eq!(h.window.get_selected_device(), "");
+        assert_eq!(h.window.get_selected_mapping(), "");
+        assert!(!h.window.get_preview_open());
+        assert!(!nav_pops_to_root(&h.window, &h.state, 0));
+
+        // 列表页再次点击不再触发回退，也没有需要释放的租约。
+        assert!(!leave_device_detail(&h.window, &mut h.state, &h.models));
+    }
+
+    #[test]
+    fn home_keeps_offline_trusted_devices_without_a_session() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![accepted]));
+
+        // 没有会话时设备页仍列出信任库设备，并给出共享目录概况。
+        assert_eq!(h.models.trusted.row_count(), 1);
+        let row = h.models.trusted.row_data(0).unwrap();
+        assert_eq!(row.title, "laptop");
+        assert!(!row.connected);
+        assert!(!row.online);
+        assert_eq!(row.state, "离线");
+        assert_eq!(row.summary, "1 个共享目录");
+        assert_eq!(h.window.get_mapping_count(), 1);
+        assert_eq!(h.window.get_pending_count(), 0);
+        assert!(h.window.get_home_summary().contains("1 台设备已配对"));
+        assert!(!h.window.get_connected());
     }
 
     #[test]
@@ -4921,30 +5225,68 @@ mod tests {
     #[test]
     fn trusted_rows_use_relative_time_and_short_id() {
         let now = 10 * 86_400_000;
-        let devices = vec![
-            TrustedDeviceView {
-                device_id: DeviceId::from_bytes([0xab; 32]),
-                name: "laptop".to_owned(),
-                paired_at: Some(now - 3 * 86_400_000),
-                last_seen_at: Some(now - 120_000),
-                last_addr: Some("192.168.1.20:47001".to_owned()),
-            },
-            TrustedDeviceView {
-                device_id: DeviceId::from_bytes([0x01; 32]),
-                name: "phone".to_owned(),
-                paired_at: None,
-                last_seen_at: None,
-                last_addr: None,
-            },
-        ];
-        let rows = trusted_rows(&devices, now);
+        let state = UiState {
+            trusted: vec![
+                TrustedDeviceView {
+                    device_id: DeviceId::from_bytes([0xab; 32]),
+                    name: "laptop".to_owned(),
+                    paired_at: Some(now - 3 * 86_400_000),
+                    last_seen_at: Some(now - 120_000),
+                    last_addr: Some("192.168.1.20:47001".to_owned()),
+                },
+                TrustedDeviceView {
+                    device_id: DeviceId::from_bytes([0x01; 32]),
+                    name: "phone".to_owned(),
+                    paired_at: None,
+                    last_seen_at: None,
+                    last_addr: None,
+                },
+            ],
+            ..UiState::default()
+        };
+        let rows = trusted_rows(&state, now);
         assert_eq!(rows[0].title, "laptop");
         assert_eq!(rows[0].id, "abababababababab…");
         assert_eq!(rows[0].paired, "配对：3 天前");
         assert_eq!(rows[0].seen, "最近连接：2 分钟前");
         assert_eq!(rows[0].addr, "192.168.1.20:47001");
+        assert!(!rows[0].online);
+        assert!(!rows[0].connected);
+        assert_eq!(rows[0].state, "离线");
+        assert_eq!(rows[0].summary, "还没有共享目录");
         assert_eq!(rows[1].paired, "配对时间未知");
         assert_eq!(rows[1].seen, "从未连接");
+    }
+
+    #[test]
+    fn home_device_rows_track_connection_online_and_pending() {
+        let now = 10 * 86_400_000;
+        let state = UiState {
+            trusted: vec![trusted(0xab, "laptop"), trusted(0x01, "phone")],
+            peers: vec![displayed_peer(0x01, "phone", "192.168.1.21:47001")],
+            mappings: vec![
+                mapping(0x02, 0xab, false, false, false, SyncMode::Loose),
+                mapping(0x03, 0xab, false, true, false, SyncMode::Loose),
+            ],
+            connected_peer: Some(DeviceId::from_bytes([0xab; 32])),
+            connected_name: Some("laptop".to_owned()),
+            connected_addr: Some("192.168.1.20:47001".to_owned()),
+            outbound: true,
+            ..UiState::default()
+        };
+
+        let rows = trusted_rows(&state, now);
+        // 已连接设备排第一；另一台设备即使没连接，只要被发现就显示在线。
+        assert_eq!(rows[0].title, "laptop");
+        assert!(rows[0].online);
+        assert!(rows[0].connected);
+        assert_eq!(rows[0].state, "已连接");
+        assert_eq!(rows[0].summary, "2 个共享目录 · 1 个待接受");
+        assert_eq!(rows[1].title, "phone");
+        assert!(rows[1].online);
+        assert!(!rows[1].connected);
+        assert_eq!(rows[1].state, "在线");
+        assert!(home_summary(&state).contains("已连接到 laptop"));
     }
 
     #[test]
@@ -5027,6 +5369,47 @@ mod tests {
         assert!(name.len() <= 64);
     }
 
+    /// 生成全屏 / 宽窗口布局截图：
+    /// `cargo test -p localsync-ui --offline render_wide_screenshots -- --ignored`。
+    #[test]
+    #[ignore = "生成全屏布局截图；需要时手动运行"]
+    fn render_wide_screenshots() {
+        init_headless_backend();
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/m7k-screenshots");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Peers(vec![
+            displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
+            displayed_peer(0x01, "phone", "192.168.1.21:47001"),
+        ]));
+        h.apply(HostEvent::Trusted(vec![
+            trusted(0xab, "laptop"),
+            trusted(0x01, "phone"),
+        ]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        let pending = mapping(0x03, 0x01, false, false, false, SyncMode::Strict);
+        h.apply(HostEvent::Mappings(vec![accepted, pending]));
+        h.apply(connected_event(0xab, "laptop"));
+
+        for (tab, name) in [(0, "devices"), (1, "self"), (3, "trash")] {
+            h.window.set_tab(tab);
+            h.snapshot(
+                &out.join(format!("m7k-fullscreen-{name}-1920x1080.png")),
+                1920.0,
+                1080.0,
+            );
+        }
+        h.window.set_discovery_open(true);
+        h.snapshot(
+            &out.join("m7k-fullscreen-discover-1920x1080.png"),
+            1920.0,
+            1080.0,
+        );
+        h.window.set_discovery_open(false);
+    }
+
     /// 生成 M8 手机端单栏布局截图：
     /// `cargo test -p localsync-ui --offline render_m8_screenshots -- --ignored`。
     #[test]
@@ -5035,6 +5418,11 @@ mod tests {
         init_headless_backend();
         let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/m8-screenshots");
         std::fs::create_dir_all(&out).unwrap();
+
+        let mut empty = Harness::new();
+        empty.window.set_mobile(true);
+        empty.apply(ready_event());
+        empty.snapshot(&out.join("m8-mobile-empty-360x760.png"), 360.0, 760.0);
 
         let mut h = Harness::new();
         h.window.set_mobile(true);
@@ -5062,9 +5450,20 @@ mod tests {
         // 页签高亮在下一帧才刷新；先渲染一次再截图。
         let _ = h.window.window().take_snapshot();
         h.snapshot(&out.join("m8-mobile-self-360x760.png"), 360.0, 760.0);
-        h.window.set_tab(2);
+
+        let mut self_no_peer = Harness::new();
+        self_no_peer.window.set_mobile(true);
+        self_no_peer.apply(ready_event());
+        self_no_peer.window.set_tab(1);
+        self_no_peer.snapshot(
+            &out.join("m8-mobile-self-no-peer-360x760.png"),
+            360.0,
+            760.0,
+        );
+        h.window.set_discovery_open(true);
         let _ = h.window.window().take_snapshot();
         h.snapshot(&out.join("m8-mobile-discover-360x760.png"), 360.0, 760.0);
+        h.window.set_discovery_open(false);
         h.window.set_tab(0);
         h.open_device(DeviceId::from_bytes([0xab; 32]));
         h.select(accepted.mapping_id);
@@ -5155,7 +5554,7 @@ mod tests {
             trusted(0x01, "phone"),
             trusted(0xab, "laptop"),
         ]));
-        discovered.window.set_tab(2);
+        discovered.window.set_discovery_open(true);
         discovered.snapshot(&out.join("m7c-discovered-900x600.png"), 900.0, 600.0);
         discovered.snapshot(&out.join("m7c-discovered-min-640x420.png"), 640.0, 420.0);
         discovered.apply(HostEvent::PairCode {
@@ -5181,6 +5580,7 @@ mod tests {
         // 主界面：已连接设备列表。
         mappings.window.set_tab(0);
         mappings.snapshot(&out.join("m7d-devices-900x600.png"), 900.0, 600.0);
+        mappings.snapshot(&out.join("m7d-devices-min-640x420.png"), 640.0, 420.0);
 
         // 待接受映射：目录输入与接受对话框（pending 属于 phone）。
         mappings.open_device(DeviceId::from_bytes([0x01; 32]));
@@ -5288,6 +5688,18 @@ mod tests {
         // M7d：本机页与公开目录对话框。
         mappings.window.set_tab(1);
         mappings.snapshot(&out.join("m7d-self-900x600.png"), 900.0, 600.0);
+        mappings.snapshot(&out.join("m7d-self-min-640x420.png"), 640.0, 420.0);
+
+        let mut self_empty = Harness::new();
+        self_empty.apply(ready_event());
+        self_empty.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        self_empty.window.set_tab(1);
+        self_empty.snapshot(&out.join("m7d-self-empty-900x600.png"), 900.0, 600.0);
+
+        let mut self_no_peer = Harness::new();
+        self_no_peer.apply(ready_event());
+        self_no_peer.window.set_tab(1);
+        self_no_peer.snapshot(&out.join("m7d-self-no-peer-900x600.png"), 900.0, 600.0);
         mappings.window.set_dialog("create".into());
         mappings.window.set_dialog_title("共享目录".into());
         mappings.window.set_dialog_hint(

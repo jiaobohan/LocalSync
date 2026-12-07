@@ -46,21 +46,32 @@ export global Theme {
     out property <length> radius-sm: 6px;
     out property <length> radius-md: 10px;
     out property <length> radius-lg: 14px;
+    out property <length> radius-xl: 20px;
     out property <length> radius-pill: 999px;
 
-    // ---- 字号：12 / 13 / 14 / 16 / 20 / 28 / 44 --------------------
+    // ---- 字号：12 / 13 / 14 / 16 / 20 / 24 / 28 / 44 ----------------
     out property <length> font-caption: 12px;
     out property <length> font-small: 13px;
     out property <length> font-body: 14px;
     out property <length> font-title: 16px;
     out property <length> font-heading: 20px;
+    out property <length> font-display-sm: 24px;
+    out property <length> font-display: 28px;
     out property <length> font-pair-code: 44px;
+
+    // ---- 导航 -------------------------------------------------------
+    /// 桌面侧边导航宽度；窄窗口收成图标栏，移动端改用底部导航。
+    out property <length> sidebar-width: 192px;
+    out property <length> sidebar-rail-width: 64px;
+    out property <length> nav-item-height: 38px;
 
     // ---- 控件与行高 -------------------------------------------------
     out property <length> control-height: 34px;
     out property <length> control-height-sm: 28px;
-    out property <length> preview-row-height: 38px;
+    out property <length> preview-row-height: 42px;
     out property <length> page-padding: 24px;
     out property <length> page-padding-mobile: 16px;
+    /// 宽屏 / 全屏时内容列的最大宽度；窗口更宽时居中，避免卡片和路径被拉得过长。
+    out property <length> content-max-width: 1200px;
     out property <length> dialog-padding: 24px;
 }
