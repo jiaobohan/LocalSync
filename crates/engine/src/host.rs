@@ -39,8 +39,8 @@ use localsync_transport::{PeerEndpoint, Session, SessionInfo, TransportError};
 use tokio::sync::mpsc;
 
 use crate::{
-    Engine, EngineError, PreparedSync, PullProgress, Result, SyncTerminal, generate_session_id,
-    restore_trash,
+    Engine, EngineError, PreparedSync, PullProgress, Result, SyncTerminal, engine::ServeControl,
+    generate_session_id, restore_trash,
 };
 
 /// 宿主的连接目标。
@@ -120,8 +120,27 @@ pub enum HostCommand {
         peer: DeviceId,
         /// 本机目录。
         root: PathBuf,
-        /// 默认模式。
-        mode: SyncMode,
+    },
+    /// 创建本地共享目录；当前对全部已配对设备可见。
+    CreateShare {
+        /// 本机目录。
+        root: PathBuf,
+        /// 展示名；空字符串表示使用本机路径。
+        name: String,
+    },
+    /// 修改共享目录的本机路径与展示名。
+    UpdateShare {
+        /// 共享项目。
+        share_id: i64,
+        /// 新的本机目录。
+        root: PathBuf,
+        /// 展示名；空字符串表示使用本机路径。
+        name: String,
+    },
+    /// 停止共享并删除其全部物化映射。
+    DeleteShare {
+        /// 共享项目。
+        share_id: i64,
     },
     /// 接受镜像映射并选择本机目录。
     AcceptMapping {
@@ -129,6 +148,8 @@ pub enum HostCommand {
         mapping_id: MappingId,
         /// 本机目录。
         root: PathBuf,
+        /// 接收端选择的同步模式。
+        mode: SyncMode,
     },
     /// 修改已接受映射的本机目录；旧目录的缓存与基线随之作废。
     ChangeMappingRoot {
@@ -197,6 +218,8 @@ pub struct PeerView {
 pub struct MappingView {
     /// 映射。
     pub mapping_id: MappingId,
+    /// 展示名；接收端只看到共享目录名称。
+    pub name: String,
     /// 对端。
     pub peer: DeviceId,
     /// 本机目录；待接受时为 `None`。
@@ -219,6 +242,23 @@ pub struct MappingView {
     pub peer_generation: u64,
     /// 对端上次报告的摘要。
     pub peer_digest: Option<String>,
+}
+
+/// 本地共享目录视图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareView {
+    /// 共享项目 ID。
+    pub share_id: i64,
+    /// 共享目录展示名；接收端只看到这个名称。
+    pub name: String,
+    /// 本机目录。
+    pub root: PathBuf,
+    /// 是否暂停共享。
+    pub paused: bool,
+    /// 已配对设备数（当前策略下全部可见）。
+    pub peer_count: usize,
+    /// 已物化的映射数。
+    pub mapping_count: usize,
 }
 
 /// 差异分类（用户面 DTO，来源是 `diff::DiffClass`）。
@@ -453,8 +493,8 @@ pub struct ConnectionView {
     pub address: SocketAddr,
     /// 是否已配对。
     pub trusted: bool,
-    /// 本端是否主动拨号。`false` 表示对端发起，本端正在提供入站服务，
-    /// 期间宿主不处理其他 UI 命令。
+    /// 本端是否主动拨号。`false` 表示对端发起，本端提供只读服务；
+    /// 本地映射管理命令在两种方向下都会处理。
     pub outbound: bool,
 }
 
@@ -519,6 +559,8 @@ pub enum HostEvent {
     },
     /// 映射列表变化。
     Mappings(Vec<MappingView>),
+    /// 本地共享目录变化；不依赖任何设备或连接。
+    Shares(Vec<ShareView>),
     /// 预演完成。
     Preview(SyncPreviewView),
     /// 同步进度（允许合并丢弃）。
@@ -761,6 +803,8 @@ impl Host {
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
         let _ = host.engine.recover_trash_index();
+        // 已配对设备可能在应用退出期间新增；启动时补齐共享映射。
+        let ensure_error = host.engine.ensure_share_mappings().err();
         host.emit(HostEvent::Ready {
             device_id,
             listen,
@@ -769,6 +813,10 @@ impl Host {
         });
         host.emit_mappings();
         host.emit_trusted();
+        host.emit_shares();
+        if let Some(error) = ensure_error {
+            host.error(&error);
+        }
         Ok(host)
     }
 
@@ -830,19 +878,51 @@ impl Host {
 
     fn handle_local(&mut self, command: HostCommand) {
         match command {
-            HostCommand::CreateMapping { peer, root, mode } => match encode_root(&root) {
-                Ok(encoded) => match self.engine.create_mapping(peer, encoded, mode) {
+            HostCommand::CreateMapping { peer, root } => match encode_root(&root) {
+                Ok(encoded) => match self.engine.create_mapping(peer, encoded) {
                     Ok(record) => {
-                        self.emit(HostEvent::Mappings(mapping_views(&self.engine)));
+                        self.emit_local_changes();
                         let _ = record;
                     }
                     Err(error) => self.error(&error),
                 },
                 Err(error) => self.error(&error),
             },
-            HostCommand::AcceptMapping { mapping_id, root } => match encode_root(&root) {
-                Ok(encoded) => match self.engine.accept_mapping(mapping_id, encoded) {
-                    Ok(_) => self.emit(HostEvent::Mappings(mapping_views(&self.engine))),
+            HostCommand::CreateShare { root, name } => match encode_root(&root) {
+                Ok(encoded) => match self.engine.create_share(encoded, name) {
+                    Ok(_) => self.emit_local_changes(),
+                    Err(error) => self.error(&error),
+                },
+                Err(error) => self.error(&error),
+            },
+            HostCommand::UpdateShare {
+                share_id,
+                root,
+                name,
+            } => match encode_root(&root) {
+                Ok(encoded) => {
+                    self.cancel_prepared_for_share(share_id);
+                    match self.engine.update_share(share_id, encoded, name) {
+                        Ok(_) => self.emit_local_changes(),
+                        Err(error) => self.error(&error),
+                    }
+                }
+                Err(error) => self.error(&error),
+            },
+            HostCommand::DeleteShare { share_id } => {
+                self.cancel_prepared_for_share(share_id);
+                match self.engine.delete_share(share_id) {
+                    Ok(()) => self.emit_local_changes(),
+                    Err(error) => self.error(&error),
+                }
+            }
+            HostCommand::AcceptMapping {
+                mapping_id,
+                root,
+                mode,
+            } => match encode_root(&root) {
+                Ok(encoded) => match self.engine.accept_mapping(mapping_id, encoded, mode) {
+                    Ok(_) => self.emit_local_changes(),
                     Err(error) => self.error(&error),
                 },
                 Err(error) => self.error(&error),
@@ -855,7 +935,7 @@ impl Host {
                         self.engine.cancel_sync(&prepared);
                     }
                     match self.engine.change_mapping_root(mapping_id, encoded) {
-                        Ok(_) => self.emit(HostEvent::Mappings(mapping_views(&self.engine))),
+                        Ok(_) => self.emit_local_changes(),
                         Err(error) => self.error(&error),
                     }
                 }
@@ -868,12 +948,12 @@ impl Host {
                     self.engine.cancel_sync(&prepared);
                 }
                 match self.engine.delete_mapping(mapping_id) {
-                    Ok(()) => self.emit(HostEvent::Mappings(mapping_views(&self.engine))),
+                    Ok(()) => self.emit_local_changes(),
                     Err(error) => self.error(&error),
                 }
             }
             HostCommand::RevokeGrant { mapping_id } => match self.engine.revoke_grant(mapping_id) {
-                Ok(()) => self.emit(HostEvent::Mappings(mapping_views(&self.engine))),
+                Ok(()) => self.emit_local_changes(),
                 Err(error) => self.error(&error),
             },
             HostCommand::TrashList { mapping_id } => self.emit_trash(mapping_id),
@@ -894,6 +974,24 @@ impl Host {
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {}
         }
+    }
+
+    fn cancel_prepared_for_share(&mut self, share_id: i64) {
+        let belongs = self
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| self.mapping_belongs_to_share(prepared.mapping_id, share_id));
+        if belongs && let Some(prepared) = self.prepared.take() {
+            self.engine.cancel_sync(&prepared);
+        }
+    }
+
+    fn mapping_belongs_to_share(&self, mapping_id: MappingId, share_id: i64) -> bool {
+        self.engine
+            .mapping(mapping_id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.share_id == Some(share_id))
     }
 
     // ------------------------------------------------------------------
@@ -1121,16 +1219,76 @@ impl Host {
         }
         self.emit_mappings();
 
-        let detail = match self.engine.serve(&session).await {
-            Ok(()) => "对端结束会话".to_owned(),
-            Err(error) if is_connection_closed(&error) => "连接断开".to_owned(),
-            Err(error) => {
-                self.error(&error);
-                error.to_string()
-            }
-        };
-        self.emit(HostEvent::Disconnected { peer, detail });
+        if let Some(detail) = self.serve_inbound(&session).await {
+            self.emit(HostEvent::Disconnected { peer, detail });
+        }
         session.close();
+    }
+
+    /// 入站服务循环：对端请求与本机命令串行处理。
+    ///
+    /// 入站方向只限制“本机发起同步”，不限制本机配置共享目录与回收站；
+    /// 本地命令只访问 `store`，不读写当前会话，因此可与对端请求安全交错。
+    /// 返回 `None` 表示宿主已关闭，不再发 `Disconnected`。
+    async fn serve_inbound(&mut self, session: &Session) -> Option<String> {
+        enum Wake {
+            Command(Option<HostCommand>),
+            Message(std::result::Result<Msg, TransportError>),
+        }
+
+        // 接收 future 跨 select 保存：命令分支获胜时不能丢弃半条帧。
+        let mut incoming = Box::pin(session.recv_message());
+        loop {
+            match tokio::select! {
+                command = self.commands.recv() => Wake::Command(command),
+                message = &mut incoming => Wake::Message(message),
+            } {
+                Wake::Command(None) => return Some("宿主已停止".to_owned()),
+                Wake::Command(Some(HostCommand::Shutdown)) => {
+                    drop(incoming);
+                    finish_session(session).await;
+                    self.emit(HostEvent::Shutdown);
+                    self.stop = true;
+                    return None;
+                }
+                Wake::Command(Some(HostCommand::Disconnect)) => {
+                    drop(incoming);
+                    finish_session(session).await;
+                    return Some("本机主动断开".to_owned());
+                }
+                Wake::Command(Some(
+                    HostCommand::SyncPreview { .. }
+                    | HostCommand::SyncExecute { .. }
+                    | HostCommand::SyncCancel,
+                )) => {
+                    self.error_detail("本次会话由对端发起；请在本机主动连接后再同步");
+                }
+                Wake::Command(Some(HostCommand::Connect { .. } | HostCommand::Pair { .. })) => {
+                    self.error_detail("当前已有会话；请先断开");
+                }
+                Wake::Command(Some(HostCommand::PairRespond { .. } | HostCommand::CancelPair)) => {}
+                Wake::Command(Some(command)) => self.handle_local(command),
+                Wake::Message(result) => {
+                    drop(incoming);
+                    let control = match result {
+                        Ok(message) => self.engine.serve_message(session, message).await,
+                        Err(error) => Err(error.into()),
+                    };
+                    match control {
+                        Ok(ServeControl::Continue) => {}
+                        Ok(ServeControl::Closed) => return Some("对端结束会话".to_owned()),
+                        Err(error) if is_connection_closed(&error) => {
+                            return Some("连接断开".to_owned());
+                        }
+                        Err(error) => {
+                            self.error(&error);
+                            return Some(error.to_string());
+                        }
+                    }
+                    incoming = Box::pin(session.recv_message());
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1322,10 +1480,14 @@ impl Host {
                     return false;
                 }
                 self.gate.record_success(peer);
+                if let Err(error) = self.engine.ensure_share_mappings() {
+                    self.error(&error);
+                }
                 self.emit(HostEvent::Paired { peer, name });
                 self.emit_trusted();
                 finish_session(session).await;
                 self.emit_mappings();
+                self.emit_shares();
                 true
             }
             Msg::PairConfirm(_) => {
@@ -1449,6 +1611,16 @@ impl Host {
         self.emit(HostEvent::Mappings(mapping_views(&self.engine)));
     }
 
+    fn emit_shares(&self) {
+        self.emit(HostEvent::Shares(share_views(&self.engine)));
+    }
+
+    /// 本地共享 / 映射变化后同时刷新两个列表。
+    fn emit_local_changes(&self) {
+        self.emit_mappings();
+        self.emit_shares();
+    }
+
     fn emit_trusted(&self) {
         let records = match self.engine.store().devices() {
             Ok(records) => records,
@@ -1563,12 +1735,19 @@ fn encode_root(root: &Path) -> Result<Vec<u8>> {
 }
 
 fn mapping_views(engine: &Engine) -> Vec<MappingView> {
+    let shares: HashMap<i64, String> = engine
+        .shares()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|share| (share.share_id, share.name))
+        .collect();
     engine
         .mappings()
         .unwrap_or_default()
         .into_iter()
         .map(|record| MappingView {
             mapping_id: record.mapping_id,
+            name: mapping_name(&record, &shares),
             peer: record.peer_device_id,
             root: if record.local_root.is_empty() {
                 None
@@ -1588,6 +1767,56 @@ fn mapping_views(engine: &Engine) -> Vec<MappingView> {
             peer_digest: record
                 .peer_digest
                 .map(|digest| short_hex(digest.as_bytes())),
+        })
+        .collect()
+}
+
+fn mapping_name(record: &localsync_store::MappingRecord, shares: &HashMap<i64, String>) -> String {
+    if !record.name.is_empty() {
+        return record.name.clone();
+    }
+    if let Some(name) = record
+        .share_id
+        .and_then(|share_id| shares.get(&share_id))
+        .filter(|name| !name.is_empty())
+    {
+        return name.clone();
+    }
+    if record.local_root.is_empty() {
+        return "共享目录".to_owned();
+    }
+    platform::root_from_bytes(&record.local_root)
+        .map(|root| root.display().to_string())
+        .unwrap_or_else(|_| "共享目录".to_owned())
+}
+
+fn share_views(engine: &Engine) -> Vec<ShareView> {
+    let peer_count = engine
+        .store()
+        .devices()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .filter(|device| device.trust_state == TrustState::Trusted)
+                .count()
+        })
+        .unwrap_or(0);
+    let mappings = engine.mappings().unwrap_or_default();
+    engine
+        .shares()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|share| ShareView {
+            share_id: share.share_id,
+            name: share.name,
+            root: platform::root_from_bytes(&share.root_path)
+                .unwrap_or_else(|_| PathBuf::from("<路径损坏>")),
+            paused: share.paused,
+            peer_count,
+            mapping_count: mappings
+                .iter()
+                .filter(|mapping| mapping.share_id == Some(share.share_id))
+                .count(),
         })
         .collect()
 }

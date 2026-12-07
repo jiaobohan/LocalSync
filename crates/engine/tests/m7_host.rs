@@ -151,7 +151,6 @@ async fn hosts_pair_and_sync_over_the_channel() {
     a.send(HostCommand::CreateMapping {
         peer: b_id,
         root: a_root.clone(),
-        mode: SyncMode::Loose,
     });
     let event = wait_for(&mut a, "A 的映射", |event| {
         mappings(event).is_some_and(|list| !list.is_empty())
@@ -175,6 +174,7 @@ async fn hosts_pair_and_sync_over_the_channel() {
     b.send(HostCommand::AcceptMapping {
         mapping_id,
         root: b_root.clone(),
+        mode: SyncMode::Loose,
     });
     wait_for(&mut b, "B 接受映射", |event| {
         mappings(event).is_some_and(|list| {
@@ -252,6 +252,209 @@ async fn hosts_pair_and_sync_over_the_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn local_mapping_commands_work_during_inbound_service() {
+    let a_data = temp_dir("local-inbound-a");
+    let b_data = temp_dir("local-inbound-b");
+    let b_root = temp_dir("local-inbound-root-b");
+    let b_root_new = temp_dir("local-inbound-root-b-new");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    // A 主动拨号，B 处于入站服务状态。
+    connect(&mut a, b.listen_addr()).await;
+    wait_for(
+        &mut b,
+        "B 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
+
+    // 入站服务期间仍可创建映射：命令不应等到会话结束才处理。
+    let a_id = a.device_id();
+    b.send(HostCommand::CreateMapping {
+        peer: a_id,
+        root: b_root.clone(),
+    });
+    let event = wait_for(&mut b, "入站期间创建映射", |event| {
+        mappings(event).is_some_and(|list| list.len() == 1)
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    // 修改本机目录、撤销授权、删除也都走同一命令通道。
+    b.send(HostCommand::ChangeMappingRoot {
+        mapping_id,
+        root: b_root_new.clone(),
+    });
+    wait_for(&mut b, "入站期间修改本机目录", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter().any(|mapping| {
+                mapping.mapping_id == mapping_id
+                    && mapping.root.as_deref() == Some(b_root_new.as_path())
+            })
+        })
+    })
+    .await;
+
+    b.send(HostCommand::RevokeGrant { mapping_id });
+    wait_for(&mut b, "入站期间撤销授权", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.grant_revoked)
+        })
+    })
+    .await;
+
+    b.send(HostCommand::DeleteMapping { mapping_id });
+    wait_for(&mut b, "入站期间删除映射", |event| {
+        mappings(event).is_some_and(|list| list.is_empty())
+    })
+    .await;
+
+    // 入站侧主动断开也要立即生效，而不是排队到对端结束会话。
+    b.send(HostCommand::Disconnect);
+    wait_for(
+        &mut b,
+        "B 断开入站会话",
+        |event| matches!(event, HostEvent::Disconnected { detail, .. } if detail == "本机主动断开"),
+    )
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&b_root);
+    let _ = fs::remove_dir_all(&b_root_new);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn local_shares_exist_without_peers_and_follow_new_pairings() {
+    let a_data = temp_dir("share-a");
+    let b_data = temp_dir("share-b");
+    let a_root = temp_dir("share-root-a");
+    let a_root_new = temp_dir("share-root-a-new");
+    let b_root = temp_dir("share-root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    // 没有任何配对设备时，共享目录也只保存在本机。
+    a.send(HostCommand::CreateShare {
+        root: a_root.clone(),
+        name: "共享文档".to_owned(),
+    });
+    let event = wait_for(&mut a, "A 的本地共享", |event| {
+        matches!(event, HostEvent::Shares(list) if list.len() == 1 && list[0].peer_count == 0)
+    })
+    .await;
+    let HostEvent::Shares(list) = event else {
+        unreachable!();
+    };
+    let share_id = list[0].share_id;
+
+    // 配对后自动为这台设备物化映射。
+    pair(&mut a, &mut b).await;
+    wait_for(&mut a, "配对后共享可见", |event| {
+        matches!(event, HostEvent::Shares(list) if list.iter().any(|share| share.share_id == share_id && share.peer_count == 1 && share.mapping_count == 1))
+    })
+    .await;
+
+    // B 连接 A 后发现待接受映射：接收端只看到共享目录名称。
+    connect(&mut b, a.listen_addr()).await;
+    let event = wait_for(&mut b, "B 的待接受映射", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.peer == a.device_id() && !mapping.accepted))
+    })
+    .await;
+    let HostEvent::Mappings(list) = event else {
+        unreachable!();
+    };
+    let pending = list
+        .iter()
+        .find(|mapping| mapping.peer == a.device_id() && !mapping.accepted)
+        .expect("B 应看到待接受映射");
+    assert_eq!(pending.name, "共享文档");
+    assert!(
+        !pending
+            .root
+            .as_ref()
+            .is_some_and(|root| root.to_string_lossy().contains("share-root-a"))
+    );
+
+    // 同步模式由接收端在此时选择，创建端不再下发模式。
+    b.send(HostCommand::AcceptMapping {
+        mapping_id: pending.mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Strict,
+    });
+    wait_for(&mut b, "B 按自己的模式接受", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.mapping_id == pending.mapping_id && mapping.accepted && mapping.mode == SyncMode::Strict))
+    })
+    .await;
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    // 会话结束后仍可直接改共享目录，更新所有物化映射。
+    a.send(HostCommand::UpdateShare {
+        share_id,
+        root: a_root_new.clone(),
+        name: "共享文档新".to_owned(),
+    });
+    wait_for(&mut a, "修改后的映射根", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().all(|mapping| mapping.root.as_deref() == Some(a_root_new.as_path())))
+    })
+    .await;
+    wait_for(&mut a, "修改共享目录", |event| {
+        matches!(event, HostEvent::Shares(list) if list.iter().any(|share| share.share_id == share_id && share.root == a_root_new))
+    })
+    .await;
+
+    a.send(HostCommand::DeleteShare { share_id });
+    wait_for(
+        &mut a,
+        "删除后的映射",
+        |event| matches!(event, HostEvent::Mappings(list) if list.is_empty()),
+    )
+    .await;
+    wait_for(
+        &mut a,
+        "删除共享",
+        |event| matches!(event, HostEvent::Shares(list) if list.is_empty()),
+    )
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&a_root_new);
+    let _ = fs::remove_dir_all(&b_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn untrusted_peer_is_rejected() {
     let a_data = temp_dir("reject-a");
     let b_data = temp_dir("reject-b");
@@ -305,7 +508,6 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     a.send(HostCommand::CreateMapping {
         peer: b_id,
         root: a_root.clone(),
-        mode: SyncMode::Strict,
     });
     let event = wait_for(&mut a, "A 的映射", |event| {
         mappings(event).is_some_and(|list| !list.is_empty())
@@ -324,6 +526,7 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     b.send(HostCommand::AcceptMapping {
         mapping_id,
         root: b_root.clone(),
+        mode: SyncMode::Loose,
     });
     wait_for(&mut b, "B 接受映射", |event| {
         mappings(event).is_some_and(|list| {
@@ -492,7 +695,7 @@ async fn trusted_devices_are_reported_at_startup_and_after_pairing() {
 
     // 建立一次会话后，信任列表应刷新最近连接时间与地址。
     connect(&mut b, a.listen_addr()).await;
-    // 服务端收到的是入站会话，本地命令在会话期间不会被处理。
+    // 服务端收到的是入站会话；这里只验证信任列表的最近连接信息刷新。
     wait_for(
         &mut a,
         "A 的入站会话",
@@ -538,7 +741,6 @@ async fn conflict_choices_round_trip_through_the_channel() {
     a.send(HostCommand::CreateMapping {
         peer: b_id,
         root: a_root.clone(),
-        mode: SyncMode::Loose,
     });
     let event = wait_for(&mut a, "A 的映射", |event| {
         mappings(event).is_some_and(|list| !list.is_empty())
@@ -557,6 +759,7 @@ async fn conflict_choices_round_trip_through_the_channel() {
     b.send(HostCommand::AcceptMapping {
         mapping_id,
         root: b_root.clone(),
+        mode: SyncMode::Loose,
     });
     wait_for(&mut b, "B 接受映射", |event| {
         mappings(event).is_some_and(|list| {

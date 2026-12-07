@@ -143,7 +143,7 @@ impl DualEngine {
         let record = self
             .a
             .engine
-            .create_mapping(self.b.device_id, self.a.root.encoded(), mode)
+            .create_mapping(self.b.device_id, self.a.root.encoded())
             .expect("A 创建映射");
         let listing = self
             .a
@@ -156,7 +156,7 @@ impl DualEngine {
             .expect("B 对账");
         self.b
             .engine
-            .accept_mapping(record.mapping_id, self.b.root.encoded())
+            .accept_mapping(record.mapping_id, self.b.root.encoded(), mode)
             .expect("B 接受映射");
         self.mapping = Some(record.mapping_id);
         record.mapping_id

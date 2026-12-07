@@ -112,9 +112,7 @@ fn generation_advances_only_when_content_changes() {
 
     let peer = DeviceId::from_bytes([2; 32]);
     let mut engine = engine_for(peer);
-    let mapping = engine
-        .create_mapping(peer, dir.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
 
     let first = engine.refresh_local(mapping.mapping_id).unwrap();
     assert_eq!(first.generation, 1);
@@ -139,9 +137,7 @@ fn newly_created_file_advances_generation() {
     let dir = TempDir::new("new-file");
     let peer = DeviceId::from_bytes([2; 32]);
     let mut engine = engine_for(peer);
-    let mapping = engine
-        .create_mapping(peer, dir.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
 
     let empty = engine.refresh_local(mapping.mapping_id).unwrap();
     assert_eq!(empty.entries.len(), 0);
@@ -153,48 +149,53 @@ fn newly_created_file_advances_generation() {
 }
 
 #[test]
-fn nested_and_duplicate_roots_are_rejected() {
+fn nested_roots_are_rejected_and_same_root_is_shared() {
     let parent = TempDir::new("root-parent");
     let sibling = TempDir::new("root-sibling");
     let peer = DeviceId::from_bytes([2; 32]);
     let mut engine = engine_for(peer);
 
-    let mapping = engine
-        .create_mapping(peer, parent.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine.create_mapping(peer, parent.encoded()).unwrap();
 
-    // 子目录重叠。
+    // 子目录与已有共享项目重叠：拒绝。
     let nested = parent.path.join("nested");
     fs::create_dir_all(&nested).unwrap();
-    let error = engine
-        .create_mapping(peer, encoded(&nested), SyncMode::Loose)
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        EngineError::MappingRootConflict { existing } if existing == mapping.mapping_id
-    ));
+    let error = engine.create_mapping(peer, encoded(&nested)).unwrap_err();
+    assert!(matches!(error, EngineError::ShareRootConflict { .. }));
 
-    // 同一目录重复映射。
-    let error = engine
-        .create_mapping(peer, parent.encoded(), SyncMode::Loose)
-        .unwrap_err();
+    // 同一对端重复映射同一目录仍拒绝（授权行唯一）。
+    let error = engine.create_mapping(peer, parent.encoded()).unwrap_err();
     assert!(matches!(error, EngineError::MappingRootConflict { .. }));
 
-    // 另一台设备映射到重叠目录同样拒绝（同一数据库内的全局检查）。
+    // 另一台设备已配对时，创建共享会一次物化到两台设备。
     let other = DeviceId::from_bytes([3; 32]);
     let mut multi = engine_with_peers(&[peer, other]);
-    multi
-        .create_mapping(peer, parent.encoded(), SyncMode::Loose)
-        .unwrap();
-    let error = multi
-        .create_mapping(other, parent.encoded(), SyncMode::Loose)
-        .unwrap_err();
+    let first = multi.create_mapping(peer, parent.encoded()).unwrap();
+    let shares = multi.shares().unwrap();
+    assert_eq!(shares.len(), 1);
+    let mappings = multi.mappings().unwrap();
+    assert_eq!(mappings.len(), 2, "已配对设备都应获得映射");
+    assert!(
+        mappings
+            .iter()
+            .all(|mapping| mapping.share_id == first.share_id)
+    );
+    let error = multi.create_mapping(other, parent.encoded()).unwrap_err();
     assert!(matches!(error, EngineError::MappingRootConflict { .. }));
 
+    let nested_other = multi.create_mapping(other, encoded(&nested)).unwrap_err();
+    assert!(matches!(
+        nested_other,
+        EngineError::ShareRootConflict { .. }
+    ));
+
     // 兄弟目录不冲突。
-    engine
-        .create_mapping(peer, sibling.encoded(), SyncMode::Loose)
-        .unwrap();
+    engine.create_mapping(peer, sibling.encoded()).unwrap();
+    assert_ne!(
+        engine.shares().unwrap()[0].share_id,
+        engine.shares().unwrap()[1].share_id
+    );
+    let _ = mapping;
 }
 
 #[test]
@@ -204,9 +205,7 @@ fn watcher_reports_dirty_paths_and_full_scan_is_the_floor() {
 
     let peer = DeviceId::from_bytes([2; 32]);
     let mut engine = engine_for(peer);
-    let mapping = engine
-        .create_mapping(peer, dir.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
     let initial = engine.refresh_local(mapping.mapping_id).unwrap();
 
     let started = engine.start_watching().unwrap();
@@ -265,9 +264,7 @@ fn local_plan_uses_scan_snapshot_and_baselines() {
 
     let peer = DeviceId::from_bytes([2; 32]);
     let mut engine = engine_for(peer);
-    let mapping = engine
-        .create_mapping(peer, dir.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
     engine.refresh_local(mapping.mapping_id).unwrap();
 
     let remote = vec![localsync_proto::ManifestEntry::file(
@@ -374,9 +371,7 @@ async fn manifest_over_quic_comes_from_real_scan() {
         platform::path_style(),
     );
 
-    let mapping = engine_a
-        .create_mapping(b_id, a_root.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine_a.create_mapping(b_id, a_root.encoded()).unwrap();
     let (a_result, b_result) = tokio::join!(
         engine_a.reconcile(&a_session),
         engine_b.reconcile(&b_session)
@@ -384,7 +379,7 @@ async fn manifest_over_quic_comes_from_real_scan() {
     a_result.unwrap();
     b_result.unwrap();
     engine_b
-        .accept_mapping(mapping.mapping_id, b_root.encoded())
+        .accept_mapping(mapping.mapping_id, b_root.encoded(), SyncMode::Loose)
         .unwrap();
 
     // 先在本端扫一次，拿到期望的摘要 / 代数（服务端会在 `serve_manifest` 里再扫）。
@@ -433,9 +428,7 @@ async fn incomplete_scan_refuses_to_serve_manifest() {
         capabilities(),
         platform::path_style(),
     );
-    let mapping = engine_a
-        .create_mapping(b_id, a_root.encoded(), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine_a.create_mapping(b_id, a_root.encoded()).unwrap();
     let (a_result, b_result) = tokio::join!(
         engine_a.reconcile(&a_session),
         engine_b.reconcile(&b_session)
@@ -443,7 +436,7 @@ async fn incomplete_scan_refuses_to_serve_manifest() {
     a_result.unwrap();
     b_result.unwrap();
     engine_b
-        .accept_mapping(mapping.mapping_id, b_root.encoded())
+        .accept_mapping(mapping.mapping_id, b_root.encoded(), SyncMode::Loose)
         .unwrap();
 
     // 服务端根目录消失：扫描失败，必须回 Fault 而不是发空清单。

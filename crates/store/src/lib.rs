@@ -18,7 +18,7 @@ mod trash;
 pub use cache::HashCacheEntry;
 pub use devices::{DeviceRecord, NewDevice, TrustState};
 pub use log::{SyncLogId, SyncLogRecord, SyncStatus};
-pub use mappings::{ListingChange, MappingOrigin, MappingRecord};
+pub use mappings::{ListingChange, MappingOrigin, MappingRecord, ShareRecord};
 pub use schema::SCHEMA_VERSION;
 pub use stage::{ManifestStage, StageError};
 pub use state::{BaselineRecord, BaselineStatus};
@@ -48,6 +48,12 @@ pub enum StoreError {
 
     #[error("映射状态非法（{mapping_id}）：{detail}")]
     InvalidMappingState { mapping_id: String, detail: String },
+
+    #[error("共享目录不存在：{share_id}")]
+    ShareNotFound { share_id: i64 },
+
+    #[error("共享目录字段 `{field}` 非法：{detail}")]
+    InvalidShareField { field: &'static str, detail: String },
 
     #[error("对端 {peer_device_id} 的映射数超过上限 {max}")]
     TooManyMappings { peer_device_id: String, max: usize },

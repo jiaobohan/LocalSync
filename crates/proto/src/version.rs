@@ -7,7 +7,7 @@ use std::fmt;
 use crate::error::{ProtoError, Result};
 
 /// 当前协议版本。
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 
 /// 能力位图（`u64`）。未定义位由发送方置 0，接收方忽略。
 #[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]

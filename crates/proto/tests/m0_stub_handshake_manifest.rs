@@ -12,7 +12,7 @@ use localsync_proto::{
     Bye, ByeReason, Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, FrameBuffer,
     Hello, HelloAck, ManifestBegin, ManifestChunk, ManifestEnd, ManifestEntry, ManifestNotModified,
     ManifestOpen, MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg,
-    PROTO_VERSION, PathBytes, PeerName, SyncMode, decode_frame, encode_frame, negotiate,
+    PROTO_VERSION, PathBytes, PeerName, ShareName, decode_frame, encode_frame, negotiate,
     verify_agreement,
 };
 
@@ -230,7 +230,7 @@ fn stub_caps() -> Capabilities {
 fn mapping_for(peer: &StubPeer, mapping_id: MappingId) -> MappingInfo {
     MappingInfo {
         mapping_id,
-        mode: SyncMode::Loose,
+        name: ShareName::new("docs").unwrap(),
         generation: peer.generation,
         digest: Some(stub_manifest_digest(&peer.manifest)),
         state: MappingState::Active,
@@ -336,7 +336,7 @@ fn m0_stub_handshake_and_manifest_exchange() {
     };
     assert_eq!(mapping.mapping_id, mapping_id);
     assert_eq!(mapping.generation, 7);
-    assert_eq!(mapping.mode, SyncMode::Loose);
+    assert_eq!(mapping.name.as_str(), "docs");
     assert_eq!(mapping.state, MappingState::Active);
     assert_eq!(mapping.digest, Some(stub_manifest_digest(&b.manifest)));
 
@@ -455,7 +455,7 @@ fn m0_stub_rejects_incompatible_version() {
     // 规格要求：不兼容时明确提示升级，而不是静默断开。
     a.send(Msg::Fault(Fault {
         code: FaultCode::UpgradeRequired,
-        detail: "对端协议版本 2，本端 1，请升级".to_owned(),
+        detail: "对端协议版本 3，本端 2，请升级".to_owned(),
     }));
     a.send(Msg::Bye(Bye {
         reason: ByeReason::ProtocolFault,

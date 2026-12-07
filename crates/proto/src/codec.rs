@@ -242,7 +242,7 @@ mod tests {
             Msg::MappingsListing(MappingsListing {
                 mappings: vec![MappingInfo {
                     mapping_id,
-                    mode: SyncMode::Strict,
+                    name: ShareName::new("docs").unwrap(),
                     generation: 3,
                     digest: Some(digest),
                     state: MappingState::GrantRevoked,

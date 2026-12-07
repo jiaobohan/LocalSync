@@ -360,7 +360,7 @@ mod tests {
 
         assert_eq!(
             info.get_property_val_str(TXT_PROTO_VERSION),
-            Some("1"),
+            Some("2"),
             "协议版本必须写入 TXT"
         );
         assert_eq!(
@@ -381,7 +381,7 @@ mod tests {
         let info = info_with(
             47821,
             vec![
-                (TXT_PROTO_VERSION, "1"),
+                (TXT_PROTO_VERSION, "2"),
                 (TXT_DEVICE_ID, "0102030405060708"),
                 (TXT_PORT, "47821"),
             ],
@@ -389,7 +389,7 @@ mod tests {
         );
         let peer = parse(&info).unwrap();
         assert_eq!(peer.device_id_prefix, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(peer.protocol_version, 1);
+        assert_eq!(peer.protocol_version, 2);
         assert_eq!(
             peer.first_addr(),
             Some("192.168.1.7:47821".parse().unwrap())
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_missing_or_bad_txt() {
-        let missing_id = info_with(5000, vec![(TXT_PROTO_VERSION, "1")], "192.168.1.7");
+        let missing_id = info_with(5000, vec![(TXT_PROTO_VERSION, "2")], "192.168.1.7");
         assert!(matches!(
             parse(&missing_id),
             Err(DiscoveryError::MissingTxt(TXT_DEVICE_ID))
@@ -427,7 +427,7 @@ mod tests {
         let bad_prefix = info_with(
             5000,
             vec![
-                (TXT_PROTO_VERSION, "1"),
+                (TXT_PROTO_VERSION, "2"),
                 (TXT_DEVICE_ID, "zz02030405060708"),
             ],
             "192.168.1.7",
@@ -443,7 +443,7 @@ mod tests {
         let mismatch = info_with(
             5000,
             vec![
-                (TXT_PROTO_VERSION, "1"),
+                (TXT_PROTO_VERSION, "2"),
                 (TXT_DEVICE_ID, "0102030405060708"),
                 (TXT_PORT, "6000"),
             ],
@@ -471,7 +471,7 @@ mod tests {
             "fe80::5f8:1fa6:8d8e:e3ad,192.168.1.7",
             47821,
             &[
-                (TXT_PROTO_VERSION, "1"),
+                (TXT_PROTO_VERSION, "2"),
                 (TXT_DEVICE_ID, "0102030405060708"),
             ][..],
         )
@@ -493,7 +493,7 @@ mod tests {
             "fe80::1",
             47821,
             &[
-                (TXT_PROTO_VERSION, "1"),
+                (TXT_PROTO_VERSION, "2"),
                 (TXT_DEVICE_ID, "0102030405060708"),
             ][..],
         )

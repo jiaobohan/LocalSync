@@ -199,7 +199,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 ## 五、契约冻结
 
-`proto_version = 1` 自 M0 冻结：
+`proto_version = 2` 为当前冻结契约（v1 在 v2 变更 `MappingInfo`，见 `doc/Protocol.md`）：
 
 - 枚举变体只追加到末尾，结构体字段只追加到末尾；
 - 语义变更 → 提升 `proto_version` 并单独立项，不就地改；
@@ -231,9 +231,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-07 | workspace | 通过 | 通过 | 363 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-07 | workspace | 通过 | 通过 | 369 passed / 0 failed / 4 ignored | 通过 |
 
-- UI 包单独计数：50 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：51 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
 

@@ -2,7 +2,7 @@
 
 本文件是 `proto` crate 的可执行规格：消息表、编解码、路径编码、版本与能力协商。语义来源是 `doc/Design.md`，此处不重复同步语义，只把"线上字节长什么样"钉死。
 
-**冻结规则**：`proto_version = 1` 的契约自 M0 冻结。此后 **只增不改**：
+**冻结规则**：`proto_version = 2` 为当前契约（v1 的 `MappingInfo` 在 v2 改为携带共享目录名、不再携带同步模式）。此后 **只增不改**：
 
 - 枚举变体只追加到末尾（变体编号即线上 tag）；
 - 结构体字段只追加到末尾（字段顺序即线上顺序）；
@@ -125,7 +125,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `mapping_id` | `MappingId` | 映射标识，16 字节，创建端随机生成，双端镜像 |
-| `mode` | `SyncMode` | 默认模式：`Loose = 0`、`Strict = 1` |
+| `name` | `ShareName` | 共享目录展示名（≤128 字节 UTF-8，不含控制字符）；接收端只看到名称，不传源端路径 |
 | `generation` | `u64` | 源端目录代数 |
 | `digest` | `Option<Digest>` | 源端当前代数清单摘要；尚未扫描出清单时为 `None` |
 | `state` | `MappingState` | `Active = 0`、`GrantRevoked = 1`（降级显示） |
@@ -136,10 +136,10 @@ A: 读 HelloAck     B: 读 HelloAck
 
 方向与权威：
 
-- 每条映射由创建端生成 `mapping_id` 并拥有 `mode`；对端只拥有自己的 `local_root` 与是否接受；
+- 每条映射由创建端生成 `mapping_id` 与共享目录名；**同步模式不是镜像字段**，由接收端在本地选择，创建端不发送也不覆盖；
 - `generation` / `digest` 是发送方本机目录（即源端）的当前值；非创建端的值通过 `ManifestOpen` 的响应获得，不在列表里；
 - `state` 是发送方对本对端的授权状态：授权撤销后映射仍出现在列表里并标为 `GrantRevoked`，**不得**靠“列表缺失”推断撤销；
-- 接收方只对“从对端学来的映射”（本机 `origin = 1`）对账：未知 `mapping_id` → 建待接受行；已知 → 更新 `mode` / `peer_generation` / `peer_digest`；
+- 接收方只对“从对端学来的映射”（本机 `origin = 1`）对账：未知 `mapping_id` → 建待接受行；已知 → 更新 `name` / `peer_generation` / `peer_digest`，**不覆盖本机 `default_mode`**；
 - 完整列表里缺失的 `origin = 1` 行：`missing_listings += 1`，连续两次缺失才删除；再次出现则清零。待接受（`accepted = 0`）的行缺失可立即删除；
 - 列表必须在一次事务内读取；读取失败、连接中断或收到 `Fault` 时整轮作废，不做任何增删；
 - 非创建端不得单方删除映射：本地删掉对端创建的映射，只会在下一次对账时被重建为待接受。
@@ -149,7 +149,8 @@ A: 读 HelloAck     B: 读 HelloAck
 - 同一方向上同时最多一个未完成请求；`MappingsListing`、`Manifest*`、`FileAccept` 等响应必须与当前请求匹配；
 - `Fault` / `Bye` / `ChangesHint` / `PairConfirm` 是事件，可随时到达，不占用请求槽；
 - 收到不属于当前请求的响应视为协议错误，立即断连；
-- 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表。
+- 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表；
+- 本地共享目录（`shares`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射。
 
 **协议里没有"写入对方目录"的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
 

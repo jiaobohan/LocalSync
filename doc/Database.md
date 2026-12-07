@@ -1,6 +1,6 @@
 # 数据库规格
 
-本文件是 `store` crate 的可执行规格：七张表的 schema、列语义、事务边界与迁移规则。语义来源是 `doc/Design.md`。
+本文件是 `store` crate 的可执行规格：八张表的 schema、列语义、事务边界与迁移规则。语义来源是 `doc/Design.md`。
 
 ## 一、通用约定
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 引擎 | SQLite 3（`rusqlite` bundled） |
 | PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
-| schema 版本 | `PRAGMA user_version`（当前 `1`；M3 映射对账引入 `2`，见第四节） |
+| schema 版本 | `PRAGMA user_version`（当前 `4`；映射对账引入 `2`，本地共享目录引入 `3`，名称与接收端模式引入 `4`，见第四节） |
 | 表选项 | `STRICT`（列类型受检）+ 主键单列的普通表；`WITHOUT ROWID` 用于纯键值缓存表 |
 | 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
 | 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
@@ -79,7 +79,32 @@ CREATE TABLE grants (
 - 撤销授权不删除映射，只让对端看到 `GrantRevoked`；
 - 修改已接受映射的本机目录时，同事务撤销旧授权、为新目录创建 / 启用授权，并清空该映射的 `hash_cache` / `sync_state`、把本机 `generation` / `manifest_digest` 归零（`peer_generation` / `peer_digest` 描述对端目录，保留）；待接受、授权已撤销或仍有未恢复回收站条目的映射拒绝修改。
 
-### 3. `mappings` — 映射（半镜像）
+### 3. `shares` — 本地共享目录（不镜像）
+
+```sql
+CREATE TABLE shares (
+    share_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_path    BLOB    NOT NULL,
+    name         TEXT    NOT NULL DEFAULT '' CHECK (length(name) <= 128),
+    default_mode INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
+    paused       INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX shares_root ON shares(root_path);
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `root_path` | 本机共享目录的平台编码绝对路径；只在本机存在，不跨设备传输 |
+| `name` | 展示名（≤128 字节 UTF-8，不含控制字符）；默认为本机路径，接收端只看到此名称 |
+| `default_mode` | v3 历史列，不再读取或写入；共享项不再持有同步模式，保留列仅为迁移兼容 |
+| `paused` | `1 = 已暂停`：撤销全部物化映射的授权，保留映射供对端看到 `GrantRevoked` |
+
+共享目录是**本机设置**：不依赖连接，也不要求先有配对设备。当前策略是全部已配对设备可见；每个已配对设备通过 `mappings.share_id` 物化一条独立映射，新配对设备在配对成功后自动补齐。共享项的增删改与物化映射在同一事务内完成；删除共享项会撤销所有对端授权并级联删除映射、缓存与基线。
+
+### 4. `mappings` — 映射（半镜像）
 
 ```sql
 CREATE TABLE mappings (
@@ -87,6 +112,9 @@ CREATE TABLE mappings (
     peer_device_id   BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
     local_root       BLOB    NOT NULL,
     grant_id         INTEGER REFERENCES grants(grant_id) ON DELETE SET NULL,
+    -- M7（schema v3）新增：共享项物化来源；镜像映射为 NULL
+    share_id         INTEGER REFERENCES shares(share_id) ON DELETE CASCADE,
+    name             TEXT    NOT NULL DEFAULT '' CHECK (length(name) <= 128),
     default_mode     INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
     generation       INTEGER NOT NULL DEFAULT 0,
     manifest_digest  BLOB    CHECK (manifest_digest IS NULL OR length(manifest_digest) = 32),
@@ -101,15 +129,18 @@ CREATE TABLE mappings (
 ) STRICT;
 
 CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
+CREATE INDEX mappings_by_share ON mappings(share_id) WHERE share_id IS NOT NULL;
 ```
 
 | 列 | 镜像 | 语义 |
 | --- | --- | --- |
 | `mapping_id` | 是 | 创建端随机生成，双端同值 |
 | `peer_device_id` | 是 | 对端设备 |
-| `default_mode` | 是 | `0 = 宽松`（默认）、`1 = 严格`；单次同步可临时覆盖，不写回 |
+| `default_mode` | 否 | `0 = 宽松`（接收端默认）、`1 = 严格`；接收端在接受时设置，列表对账不得覆盖；单次同步可临时覆盖 |
 | `local_root` | 否 | 本机目录绝对路径（平台编码字节，由 `platform` 编解码）；`accepted = 0` 时为空字节（尚未选择）；对端看到的是它自己的本地路径 |
 | `grant_id` | 否 | 本机对创建端的授权；待接受行为 `NULL`；撤销写 `grants.revoked_at`，不置 `NULL`（v1 遗留的 `NULL` 视为已撤销） |
+| `share_id` | 否 | 本端共享项；同一共享项在每个已配对设备上各有一条映射，镜像映射与旧命令行映射为 `NULL` |
+| `name` | 是 | 共享目录展示名；创建端列表下发，镜像端只保存名称，不保存源端路径 |
 | `generation` | 否 | **本机目录**的代数，内容变更时递增 |
 | `manifest_digest` | 否 | **本机目录**当前代数的清单摘要 |
 | `peer_generation` | 缓存 | 对端上次报告的代数，仅用于"代数未变则跳过清单交换" |
@@ -127,7 +158,7 @@ CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
 
 不变量（由 `store` 校验，DDL 无法表达跨列约束）：`accepted = 0 ⇒ local_root` 为空字节且 `grant_id` 为 `NULL`；`accepted = 1 ⇒ local_root` 非空。已接受行的 `grant_id` 为 `NULL` 时视为授权已撤销（仅兼容 v1 数据；新代码用 `revoked_at` 表达撤销）。
 
-### 4. `hash_cache` — 哈希缓存
+### 5. `hash_cache` — 哈希缓存
 
 ```sql
 CREATE TABLE hash_cache (
@@ -145,7 +176,7 @@ CREATE TABLE hash_cache (
 
 扫描**完整**时删除本次未出现的键（文件已不存在），避免缓存无限增长；扫描不完整时保留，防止因暂时读不到而丢掉仍有效的缓存。
 
-### 5. `sync_state` — 基线
+### 6. `sync_state` — 基线
 
 ```sql
 CREATE TABLE sync_state (
@@ -173,7 +204,7 @@ CREATE INDEX sync_state_pending ON sync_state(mapping_id) WHERE status = 1;
 
 基线是判定"单方修改 / 双方修改"的 **唯一** 依据（见 `doc/StateMachine.md`）。不允许旁路本表另建状态：缺失基线行即"无基线"，等价于双方均有且不同时按冲突处理。
 
-### 6. `sync_log` — 同步记录
+### 7. `sync_log` — 同步记录
 
 ```sql
 CREATE TABLE sync_log (
@@ -206,7 +237,7 @@ CREATE INDEX sync_log_by_mapping ON sync_log(mapping_id, started_at DESC);
 
 启动时把所有 `status = 0` 的行改写为 `status = 3` 且 `abort_reason = 'interrupted'`，作为崩溃恢复的一部分。
 
-### 7. `trash_index` — 回收站索引
+### 8. `trash_index` — 回收站索引
 
 ```sql
 CREATE TABLE trash_index (
@@ -257,7 +288,11 @@ CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored
 | 删除入回收站 | 文件移动成功 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
 | 会话开始 / 结束 | 开始写 `status = 0` 行；结束写 `finished_at` 与 `status`、`verify_diff` |
 | 映射对账 | `mappings` 的增 / 删 / 镜像字段更新与 `missing_listings` 计数同事务；一轮完整列表一次提交 |
-| 创建映射 | `mappings` 插入与 `grants` 创建 / 启用、`grant_id` 回填，同事务 |
+| 创建映射 | `mappings` 插入与 `grants` 创建 / 启用、`grant_id` 回填，同事务；本端共享映射同时写 `shares` 或复用已有共享项 |
+| 创建共享目录 | `shares` 插入与全部已配对设备的 `mappings` / `grants` 物化，同事务；共享项与映射都写入名称 |
+| 修改共享目录 | `shares.root_path` / `name` 与所有物化映射的 `local_root` / `name` / `grant_id` / 代数 / 摘要更新，并清空各映射 `hash_cache` / `sync_state`，同事务 |
+| 删除共享目录 | 所有物化映射对应 `grants.revoked_at` 置位，删除 `shares` 并级联删除映射，同事务 |
+| 接受镜像映射 | 接收端写 `local_root`、`grant_id`、`default_mode` 与 `accepted = 1`，同事务 |
 | 接受映射 | `mappings.local_root` + `accepted = 1` + `grant_id` 与 `grants` 创建 / 启用，同事务 |
 | 删除映射 | `mappings` 删除与对应 `grants.revoked_at` 置位，同事务 |
 | 修改本机目录 | 旧 `grants.revoked_at` 置位、新授权创建 / 启用、`mappings.local_root` / `grant_id` / 本机代数 / 本机摘要更新，并清空该映射 `hash_cache` / `sync_state`，同事务 |
@@ -276,7 +311,7 @@ WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢�
 - schema 变更递增 `user_version`，并附升级脚本；
 - 只增列 / 加表，不删列、不改列类型；删除数据用标记列为宜（如 `revoked_at`）；
 - 迁移必须在单事务内完成，失败回滚且保留原 `user_version`；
-- `hash_cache` 与 `sync_state` 是可重建数据：结构不兼容时允许直接清空重建（代价是重扫重哈希），但 `devices`、`grants`、`mappings`、`trash_index` 必须保留。
+- `hash_cache` 与 `sync_state` 是可重建数据：结构不兼容时允许直接清空重建（代价是重扫重哈希），但 `devices`、`grants`、`shares`、`mappings`、`trash_index` 必须保留。
 
 ### v1 → v2（M3）
 
@@ -288,6 +323,45 @@ PRAGMA user_version = 2;
 ```
 
 旧行按“本端创建、已接受、无缺失”回填（默认值即此意）；迁移在单事务内完成，失败回滚并保留 `user_version = 1`。
+
+### v3 → v4（共享目录名称与接收端模式）
+
+```sql
+ALTER TABLE shares ADD COLUMN name TEXT NOT NULL DEFAULT '' CHECK (length(name) <= 128);
+ALTER TABLE mappings ADD COLUMN name TEXT NOT NULL DEFAULT '' CHECK (length(name) <= 128);
+PRAGMA user_version = 4;
+```
+
+旧共享项名称为空时，界面与列表按下发的本机路径生成默认名称；接收端模式从此只由本机 `accept` 写入，不再随列表覆盖。
+
+### v2 → v3（本地共享目录）
+
+```sql
+CREATE TABLE shares (
+    share_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_path    BLOB    NOT NULL,
+    default_mode INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
+    paused       INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX shares_root ON shares(root_path);
+ALTER TABLE mappings ADD COLUMN share_id INTEGER REFERENCES shares(share_id) ON DELETE CASCADE;
+
+INSERT INTO shares (root_path, default_mode, created_at, updated_at)
+SELECT local_root, MIN(default_mode), MIN(created_at), MAX(updated_at)
+  FROM mappings WHERE origin = 0 AND length(local_root) > 0
+ GROUP BY local_root;
+
+UPDATE mappings
+   SET share_id = (SELECT share_id FROM shares WHERE shares.root_path = mappings.local_root)
+ WHERE origin = 0;
+
+CREATE INDEX mappings_by_share ON mappings(share_id) WHERE share_id IS NOT NULL;
+PRAGMA user_version = 3;
+```
+
+旧版本端创建的映射按 `local_root` 归并为共享项；同一目录原先对多台设备的映射会共享同一个 `share_id`。
 
 ## 五、归属与边界
 

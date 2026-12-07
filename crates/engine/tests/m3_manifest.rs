@@ -84,13 +84,11 @@ fn setup_mapping(
     a_id: DeviceId,
     b_id: DeviceId,
 ) -> MappingId {
-    let record = engine_a
-        .create_mapping(b_id, root("a"), SyncMode::Loose)
-        .unwrap();
+    let record = engine_a.create_mapping(b_id, root("a")).unwrap();
     let listing = engine_a.build_listing(b_id).unwrap();
     engine_b.apply_listing(a_id, &listing).unwrap();
     let accepted = engine_b
-        .accept_mapping(record.mapping_id, root("b"))
+        .accept_mapping(record.mapping_id, root("b"), SyncMode::Loose)
         .unwrap();
     assert!(accepted.accepted);
     record.mapping_id
@@ -129,9 +127,7 @@ async fn listing_reconciliation_adds_pending_and_accepts() {
         capabilities(),
     );
 
-    let mapping = engine_a
-        .create_mapping(b_id, root("a"), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine_a.create_mapping(b_id, root("a")).unwrap();
 
     let (a_result, b_result) = tokio::join!(
         engine_a.reconcile(&a_session),
@@ -145,7 +141,7 @@ async fn listing_reconciliation_adds_pending_and_accepts() {
     assert_eq!(pending.peer_generation, 0);
 
     engine_b
-        .accept_mapping(mapping.mapping_id, root("b"))
+        .accept_mapping(mapping.mapping_id, root("b"), SyncMode::Loose)
         .unwrap();
     let accepted = engine_b.mapping(mapping.mapping_id).unwrap().unwrap();
     assert!(accepted.accepted);
@@ -262,14 +258,16 @@ async fn unknown_mapping_returns_fault() {
     let listing = MappingsListing {
         mappings: vec![localsync_proto::MappingInfo {
             mapping_id: phantom,
-            mode: SyncMode::Loose,
+            name: localsync_proto::ShareName::new("docs").unwrap(),
             generation: 3,
             digest: Some(localsync_proto::Digest::from_bytes([3; 32])),
             state: localsync_proto::MappingState::Active,
         }],
     };
     engine_b.apply_listing(a_id, &listing).unwrap();
-    engine_b.accept_mapping(phantom, root("b")).unwrap();
+    engine_b
+        .accept_mapping(phantom, root("b"), SyncMode::Loose)
+        .unwrap();
 
     let serve_session = Arc::clone(&a_session);
     let serve = tokio::spawn(async move {
@@ -336,9 +334,7 @@ fn revoking_grant_degrades_listing_without_deleting_mapping() {
         Arc::new(NoManifestSource),
         capabilities(),
     );
-    let mapping = engine
-        .create_mapping(b_id, root("a"), SyncMode::Loose)
-        .unwrap();
+    let mapping = engine.create_mapping(b_id, root("a")).unwrap();
 
     let active = engine.build_listing(b_id).unwrap();
     assert_eq!(

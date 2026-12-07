@@ -137,13 +137,11 @@ fn setup_mapping(
     a_root: &TempDir,
     b_root: &TempDir,
 ) -> MappingId {
-    let record = engine_a
-        .create_mapping(b_id, a_root.encoded(), SyncMode::Loose)
-        .unwrap();
+    let record = engine_a.create_mapping(b_id, a_root.encoded()).unwrap();
     let listing = engine_a.build_listing(b_id).unwrap();
     engine_b.apply_listing(a_id, &listing).unwrap();
     engine_b
-        .accept_mapping(record.mapping_id, b_root.encoded())
+        .accept_mapping(record.mapping_id, b_root.encoded(), SyncMode::Loose)
         .unwrap();
     record.mapping_id
 }

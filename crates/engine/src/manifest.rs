@@ -210,6 +210,8 @@ mod tests {
             peer_device_id: localsync_proto::DeviceId::from_bytes([9; 32]),
             local_root: b"fixture/root".to_vec(),
             grant_id: None,
+            share_id: None,
+            name: "docs".to_owned(),
             default_mode: SyncMode::Loose,
             generation: 0,
             manifest_digest: None,

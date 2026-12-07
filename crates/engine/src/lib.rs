@@ -37,8 +37,8 @@ pub use hooks::{EngineHooks, HookError, HookPoint, NoHooks};
 pub use host::{
     ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
     KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewCounts,
-    PreviewItemView, ProgressView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView,
-    TrustedDeviceView,
+    PreviewItemView, ProgressView, ShareView, SyncPreviewView, SyncSummaryView, SyncTerminalView,
+    TrashView, TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use localsync_diff::ConflictChoice;

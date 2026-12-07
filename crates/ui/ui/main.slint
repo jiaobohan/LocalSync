@@ -446,7 +446,8 @@ export component MainWindow inherits Window {
     in property <string> trash-notice: "";
 
     property <bool> actions-enabled: !root.pairing && !root.connected && !root.connecting;
-    out property <bool> mapping-actions-enabled: (!root.connected || root.outbound) && !root.syncing && !root.previewing;
+    // 本地映射 / 回收站操作只受本机同步状态限制，与会话方向无关。
+    out property <bool> mapping-actions-enabled: !root.syncing && !root.previewing;
     property <length> page-pad: root.mobile || root.narrow ? Theme.page-padding-mobile : Theme.page-padding;
     property <bool> single-pane: root.mobile || root.narrow;
     /// 侧边导航宽度：移动端为 0（走底部导航），窄窗口收成图标栏。
@@ -549,17 +550,15 @@ export component MainWindow inherits Window {
     in-out property <string> dialog-error: "";
     in-out property <bool> dialog-busy: false;
     in-out property <string> mapping-root: "";
-    in-out property <int> create-peer-index: 0;
-    in-out property <int> create-mode-index: 0;
+    in-out property <string> mapping-name: "";
     property <string> dialog-confirm-label: root.dialog == "create" ? "共享"
         : root.dialog == "accept" ? "接受共享"
-        : root.dialog == "change-root" ? "保存"
+        : root.dialog == "change-root" || root.dialog == "change-share" ? "保存"
         : root.dialog == "delete" ? "停止共享"
         : root.dialog == "revoke" ? "撤销授权"
         : "确定";
     property <bool> dialog-confirm-enabled: !root.dialog-busy
-        && (root.dialog != "create" || root.trusted-names.length > 0)
-        && ((root.dialog != "create" && root.dialog != "accept" && root.dialog != "change-root") || root.mapping-root != "");
+        && ((root.dialog != "create" && root.dialog != "accept" && root.dialog != "change-root" && root.dialog != "change-share") || root.mapping-root != "");
 
     // 配对。
     in property <bool> pairing: false;
@@ -600,6 +599,8 @@ export component MainWindow inherits Window {
     callback leave-preview();
     callback edit-mapping-root(id: string);
     callback remove-mapping(id: string);
+    callback edit-share-root(id: string);
+    callback remove-share(id: string);
     callback mapping-dialog-confirm();
     callback mapping-dialog-cancel();
     callback refresh-trash();
@@ -1715,6 +1716,17 @@ export component MainWindow inherits Window {
                                             placeholder-text: "本机目录绝对路径";
                                             min-width: 0px;
                                         }
+                                        Segmented {
+                                            options: ["合并（只增不删）", "镜像（与对方一致）"];
+                                            current-index: root.sync-mode-index;
+                                            changed(index) => { root.sync-mode-index = index; }
+                                        }
+                                        Text {
+                                            text: "同步方式由本机决定，对端不会看到。";
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
                                         HorizontalBox {
                                             alignment: end;
                                             AppButton {
@@ -1893,24 +1905,18 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     create-button := AppButton {
-                        text: root.trusted-names.length == 0 ? "去配对" : "添加共享目录";
+                        text: "添加共享目录";
                         primary: true;
-                        enabled: !root.syncing && !root.previewing
-                            && (root.trusted-names.length == 0 || root.mapping-actions-enabled);
+                        enabled: !root.syncing && !root.previewing;
                         changed height => { root.create-button-height = self.height; }
                         clicked => {
-                            if root.trusted-names.length == 0 {
-                                root.discovery-open = true;
-                            } else {
-                                root.dialog = "create";
-                                root.dialog-title = "共享目录";
-                                root.dialog-hint = "选择一个本机目录共享给已配对设备；对方接受并选择其本地目录后即可同步。";
-                                root.mapping-root = "";
-                                root.create-peer-index = 0;
-                                root.create-mode-index = 0;
-                                root.dialog-error = "";
-                                root.dialog-busy = false;
-                            }
+                            root.dialog = "create";
+                            root.dialog-title = "共享目录";
+                            root.dialog-hint = "选择一个本机目录共享给所有已配对设备；新配对的设备也会自动可见。";
+                            root.mapping-root = "";
+                            root.mapping-name = "";
+                            root.dialog-error = "";
+                            root.dialog-busy = false;
                         }
                     }
                 }
@@ -1923,16 +1929,10 @@ export component MainWindow inherits Window {
                     wrap: word-wrap;
                 }
 
-                if root.trusted-names.length == 0 : Notice {
-                    vertical-stretch: 0;
-                    text: "还没有已配对设备。先完成配对，再共享目录。";
-                    tone: 2;
-                }
-
                 if root.connected && !root.outbound : Notice {
                     vertical-stretch: 0;
-                    text: "本次会话由对方发起；共享目录的修改将在会话结束后可用。";
-                    tone: 2;
+                    text: "本次会话由对方发起：本机仍可管理共享目录；同步由对方发起。";
+                    tone: 0;
                 }
 
                 if root.published.length == 0 : EmptyState {
@@ -1941,18 +1941,7 @@ export component MainWindow inherits Window {
                     spacing: Theme.space-2;
                     icon-name: "folder";
                     title: "还没有共享目录";
-                    body: "添加一个本机目录，让已配对设备可以只读地获取它。";
-                    action-text: root.trusted-names.length > 0 ? "添加共享目录" : "";
-                    action => {
-                        root.dialog = "create";
-                        root.dialog-title = "共享目录";
-                        root.dialog-hint = "选择一个本机目录共享给已配对设备。";
-                        root.mapping-root = "";
-                        root.create-peer-index = 0;
-                        root.create-mode-index = 0;
-                        root.dialog-error = "";
-                        root.dialog-busy = false;
-                    }
+                    body: "添加一个本机目录；当前对所有已配对设备可见，没有设备时设置也会保存在本机。";
                 }
 
                 // 共享目录列表：虚拟化滚动，目录多时不再把页面撑出窗口。
@@ -2030,8 +2019,8 @@ export component MainWindow inherits Window {
                                         AppButton {
                                             text: "修改";
                                             small: true;
-                                            enabled: root.mapping-actions-enabled && (row.state == "已就绪" || row.state == "已共享");
-                                            clicked => { root.edit-mapping-root(row.id); }
+                                            enabled: root.mapping-actions-enabled && row.state != "已暂停";
+                                            clicked => { root.edit-share-root(row.id); }
                                         }
                                         AppButton {
                                             text: "停止共享";
@@ -2039,7 +2028,7 @@ export component MainWindow inherits Window {
                                             danger: true;
                                             ghost: true;
                                             enabled: root.mapping-actions-enabled;
-                                            clicked => { root.remove-mapping(row.id); }
+                                            clicked => { root.remove-share(row.id); }
                                         }
                                     }
                                 }
@@ -2486,8 +2475,8 @@ export component MainWindow inherits Window {
         error: root.dialog-error;
         busy: root.dialog-busy;
         danger: root.dialog == "delete" || root.dialog == "revoke";
-        tall: root.dialog == "create";
-        panel-height: root.dialog == "create" ? 480px
+        tall: root.dialog == "create" || root.dialog == "change-share";
+        panel-height: root.dialog == "create" || root.dialog == "change-share" ? 480px
             : (root.dialog == "delete" || root.dialog == "revoke") ? 360px
             : 460px;
         confirm-text: root.dialog-confirm-label;
@@ -2495,53 +2484,51 @@ export component MainWindow inherits Window {
         cancel => { root.mapping-dialog-cancel(); }
         confirm => { root.mapping-dialog-confirm(); }
 
-        if root.dialog == "create" : VerticalBox {
+        if root.dialog == "create" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: "共享给"; }
-            ComboBox {
-                model: root.trusted-names;
-                current-index <=> root.create-peer-index;
-                enabled: root.trusted-names.length > 0;
-            }
-            if root.trusted-names.length == 0 : Notice {
-                text: "还没有已配对设备，请先到「发现」页完成配对。";
-                tone: 2;
-            }
-            FieldLabel { text: "默认同步方式"; }
-            Segmented {
-                options: ["合并（只增不删）", "镜像（与对方一致）"];
-                current-index: root.create-mode-index;
-                changed(index) => { root.create-mode-index = index; }
-            }
-            Text {
-                text: "创建后默认方式不可修改；单次同步可临时改用另一种方式。";
-                font-size: Theme.font-caption;
-                color: Theme.text-muted;
-                wrap: word-wrap;
+            FieldLabel { text: "名称"; }
+            HorizontalBox {
+                spacing: Theme.space-2;
+                LineEdit {
+                    text <=> root.mapping-name;
+                    accessible-label: "共享目录名称";
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+                // 与下面的「浏览…」按钮等宽，保证名称框与路径框视觉长度一致。
+                Rectangle { width: 80px; }
             }
         }
 
-        if root.dialog == "create" || root.dialog == "accept" || root.dialog == "change-root" : VerticalBox {
+        if root.dialog == "create" || root.dialog == "accept" || root.dialog == "change-root" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;
+            FieldLabel { text: root.dialog == "change-root" ? "新的本机目录" : "本机目录"; }
             HorizontalBox {
                 spacing: Theme.space-2;
-                FieldLabel { text: root.dialog == "change-root" ? "新的本机目录" : "本机目录"; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; }
+                LineEdit {
+                    init => { self.focus(); }
+                    text <=> root.mapping-root;
+                    placeholder-text: "本机目录绝对路径";
+                    accessible-label: "本机目录";
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
                 AppButton {
                     text: "浏览…";
                     small: true;
+                    width: 80px;
+                    min-control-width: 80px;
                     clicked => { root.browse-directory(); }
                 }
             }
-            LineEdit {
-                init => { self.focus(); }
-                text <=> root.mapping-root;
-                placeholder-text: "本机目录绝对路径";
-                accessible-label: "本机目录";
-                min-width: 0px;
-            }
             if root.dialog == "change-root" : Text {
                 text: "修改后旧目录的哈希缓存与同步基线会清空，下次同步重新扫描；不会移动或删除任何文件。";
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            if root.dialog == "change-share" : Text {
+                text: "名称会展示给接收端；修改路径会清空该共享目录下所有设备的缓存与基线。";
                 font-size: Theme.font-caption;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
@@ -2572,7 +2559,7 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     text: root.dialog == "delete"
-                        ? "停止共享后，对方将不能再读取该目录；本机文件不受影响。"
+                        ? "停止共享后，所有已配对设备将不能再读取该目录；本机文件不受影响。"
                         : "撤销授权后，该目录不能再同步；本机文件不受影响。";
                     font-size: Theme.font-caption;
                     color: root.dialog == "delete" ? Theme.danger : Theme.text-secondary;

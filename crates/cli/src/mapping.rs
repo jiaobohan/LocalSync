@@ -36,20 +36,15 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
             let root_text: String = args
                 .opt_value_from_str("--root")?
                 .ok_or_else(|| CliError::Message("mapping create 缺少 --root".to_owned()))?;
-            let mode = parse_mode(args.opt_value_from_str::<_, String>("--mode")?)?;
             let profile = profile(args)?;
             let store = open_store(&profile)?;
             let peer = resolve_device(&store, &peer_text)?;
             let root_path = absolute_path(&root_text)?;
             let root = localsync_platform::encode_path(root_path)?;
             let mut engine = local_engine(&profile)?;
-            let record = engine.create_mapping(peer, root, mode)?;
+            let record = engine.create_mapping(peer, root)?;
             println!("已创建映射：{}", record.mapping_id);
-            println!(
-                "对端：{}  模式：{}",
-                record.peer_device_id,
-                mode_label(record.default_mode)
-            );
+            println!("对端：{}", record.peer_device_id);
             println!("本机目录：{root_text}");
             Ok(())
         }
@@ -61,11 +56,12 @@ pub(crate) async fn run(args: &mut Arguments) -> Result<(), CliError> {
             let root_text: String = args
                 .opt_value_from_str("--root")?
                 .ok_or_else(|| CliError::Message("mapping accept 缺少 --root".to_owned()))?;
+            let mode = parse_mode(args.opt_value_from_str::<_, String>("--mode")?)?;
             let profile = profile(args)?;
             let root_path = absolute_path(&root_text)?;
             let root = localsync_platform::encode_path(root_path)?;
             let mut engine = local_engine(&profile)?;
-            let record = engine.accept_mapping(mapping_id, root)?;
+            let record = engine.accept_mapping(mapping_id, root, mode)?;
             println!("已接受映射：{}", record.mapping_id);
             println!("本机目录：{root_text}");
             Ok(())
@@ -157,8 +153,9 @@ fn print_mappings(store: &Store) -> Result<(), CliError> {
 
     for record in mappings {
         println!(
-            "{}  对端={}  来源={}  状态={}  模式={}",
+            "{}  名称={}  对端={}  来源={}  状态={}  模式={}",
             record.mapping_id,
+            record.name,
             record.peer_device_id.short(),
             origin_label(record.origin),
             if record.accepted {

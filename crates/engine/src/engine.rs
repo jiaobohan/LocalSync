@@ -25,11 +25,11 @@ use localsync_fs::{ScanOptions, ScanReport, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
     Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
-    ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd, ManifestEntry, ManifestNotModified,
-    ManifestOpen, MappingId, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, PathKey,
-    PathStyle, SyncMode,
+    MAX_SHARE_NAME_BYTES, ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd,
+    ManifestEntry, ManifestNotModified, ManifestOpen, MappingId, MappingInfo, MappingState,
+    MappingsGet, MappingsListing, Msg, PathKey, PathStyle, ShareName, SyncMode,
 };
-use localsync_store::{HashCacheEntry, MappingRecord, Store};
+use localsync_store::{HashCacheEntry, MappingRecord, ShareRecord, Store};
 use localsync_transport::Session;
 
 use crate::{
@@ -50,6 +50,14 @@ pub enum ManifestOutcome {
     },
     /// 收到完整清单并通过结构与计数校验。
     Received(ManifestSummary),
+}
+
+/// 一次入站消息处理后的去向。
+pub(crate) enum ServeControl {
+    /// 继续服务下一条请求。
+    Continue,
+    /// 对端已结束会话。
+    Closed,
 }
 
 /// 扫描配置。启用扫描时存在；夹具模式为 `None`。
@@ -263,17 +271,152 @@ impl Engine {
     }
 
     /// 创建映射并生成随机 `mapping_id`。
+    ///
+    /// 同一本机目录对应一个本地共享项；目录已被共享时只补一条该对端的映射。
     pub fn create_mapping(
         &mut self,
         peer: localsync_proto::DeviceId,
         local_root: Vec<u8>,
-        mode: SyncMode,
     ) -> Result<MappingRecord> {
-        self.ensure_root_available(&local_root, None)?;
         let mapping_id = generate_mapping_id()?;
+        if let Some(share) = self.share_for_root(&local_root)? {
+            self.ensure_share_root_available(&local_root, Some(share.share_id))?;
+            if let Some(existing) = self.mapping_for_peer_root(peer, &local_root)? {
+                return Err(EngineError::MappingRootConflict { existing });
+            }
+            let record =
+                self.store
+                    .add_share_mapping(share.share_id, peer, mapping_id, self.now_ms())?;
+            self.ensure_share_mappings()?;
+            return Ok(record);
+        }
+        self.ensure_share_root_available(&local_root, None)?;
+
+        // 本地共享项默认对全部已配对设备可见；目标设备即使尚未配对也保留映射。
+        let mut targets = vec![peer];
+        targets.extend(
+            self.trusted_peers()?
+                .into_iter()
+                .filter(|trusted| *trusted != peer),
+        );
+        let mut mappings = Vec::with_capacity(targets.len());
+        for target in targets {
+            mappings.push((target, generate_mapping_id()?));
+        }
+        let target_id = mappings[0].1;
+        let name = self.default_share_name(&local_root)?;
+        self.store
+            .create_share(&local_root, &name, &mappings, self.now_ms())?;
+        self.store
+            .mapping(target_id)?
+            .ok_or(EngineError::UnknownMapping(target_id))
+    }
+
+    /// 创建本地共享项目；当前策略是对全部已配对设备可见。
+    pub fn create_share(&mut self, local_root: Vec<u8>, name: String) -> Result<ShareRecord> {
+        self.ensure_share_root_available(&local_root, None)?;
+        let name = self.normalize_share_name(&local_root, &name)?;
+        let peers = self.trusted_peers()?;
+        let mut mappings = Vec::with_capacity(peers.len());
+        for peer in peers {
+            mappings.push((peer, generate_mapping_id()?));
+        }
         Ok(self
             .store
-            .create_mapping(mapping_id, peer, &local_root, mode, self.now_ms())?)
+            .create_share(&local_root, &name, &mappings, self.now_ms())?)
+    }
+
+    /// 本地共享项目列表。
+    pub fn shares(&self) -> Result<Vec<ShareRecord>> {
+        Ok(self.store.shares()?)
+    }
+
+    /// 取一个本地共享项目。
+    pub fn share(&self, share_id: i64) -> Result<Option<ShareRecord>> {
+        Ok(self.store.share(share_id)?)
+    }
+
+    /// 为全部已配对设备补齐共享映射；返回新建的映射数。
+    pub fn ensure_share_mappings(&mut self) -> Result<usize> {
+        let peers = self.trusted_peers()?;
+        let shares = self.store.shares()?;
+        let mut existing: HashMap<i64, HashSet<localsync_proto::DeviceId>> = HashMap::new();
+        for mapping in self.store.mappings()? {
+            if let Some(share_id) = mapping.share_id {
+                existing
+                    .entry(share_id)
+                    .or_default()
+                    .insert(mapping.peer_device_id);
+            }
+        }
+
+        let mut created = 0;
+        for share in shares.iter().filter(|share| !share.paused) {
+            let visible = existing.get(&share.share_id);
+            for peer in &peers {
+                if visible.is_some_and(|set| set.contains(peer)) {
+                    continue;
+                }
+                let mapping_id = generate_mapping_id()?;
+                match self
+                    .store
+                    .add_share_mapping(share.share_id, *peer, mapping_id, self.now_ms())
+                {
+                    Ok(_) => created += 1,
+                    // 该对端已把同一目录作为镜像映射：跳过这一对，不影响其它共享项。
+                    Err(localsync_store::StoreError::MappingRootConflict { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// 修改共享项目的本机目录，名称保持不变。
+    pub fn change_share_root(&mut self, share_id: i64, local_root: Vec<u8>) -> Result<ShareRecord> {
+        let name = self
+            .store
+            .share(share_id)?
+            .ok_or(EngineError::UnknownShare { share_id })?
+            .name;
+        self.update_share(share_id, local_root, name)
+    }
+
+    /// 修改共享项目的路径与名称；路径变化时同步所有物化映射并清理旧状态。
+    pub fn update_share(
+        &mut self,
+        share_id: i64,
+        local_root: Vec<u8>,
+        name: String,
+    ) -> Result<ShareRecord> {
+        let current = self
+            .store
+            .share(share_id)?
+            .ok_or(EngineError::UnknownShare { share_id })?;
+        self.ensure_share_root_available(&local_root, Some(share_id))?;
+        let name = self.normalize_share_name(&local_root, &name)?;
+        if current.root_path != local_root {
+            for mapping_id in self.store.mapping_ids_for_share(share_id)? {
+                self.clear_mapping_state(mapping_id);
+            }
+        }
+        Ok(self
+            .store
+            .update_share(share_id, &local_root, &name, self.now_ms())?)
+    }
+
+    /// 删除共享项目及其全部物化映射。
+    pub fn delete_share(&mut self, share_id: i64) -> Result<()> {
+        let mapping_ids = self.store.mapping_ids_for_share(share_id)?;
+        for mapping_id in &mapping_ids {
+            self.clear_mapping_state(*mapping_id);
+        }
+        Ok(self.store.delete_share(share_id, self.now_ms())?)
+    }
+
+    /// 暂停共享：撤销全部对端授权，保留映射供对端看到降级状态。
+    pub fn revoke_share(&mut self, share_id: i64) -> Result<()> {
+        Ok(self.store.revoke_share(share_id, self.now_ms())?)
     }
 
     /// 接受镜像映射。
@@ -281,11 +424,12 @@ impl Engine {
         &mut self,
         mapping_id: MappingId,
         local_root: Vec<u8>,
+        mode: SyncMode,
     ) -> Result<MappingRecord> {
-        self.ensure_root_available(&local_root, Some(mapping_id))?;
+        self.ensure_mapping_root_available(&local_root, Some(mapping_id))?;
         Ok(self
             .store
-            .accept_mapping(mapping_id, &local_root, self.now_ms())?)
+            .accept_mapping_with_mode(mapping_id, &local_root, mode, self.now_ms())?)
     }
 
     /// 修改已接受映射的本机目录。
@@ -293,35 +437,142 @@ impl Engine {
     /// 本机目录是本地字段，不改变 `mapping_id` / 模式 / 对端镜像；旧目录的
     /// 快照、监听与已接收的对端清单全文丢弃，哈希缓存与基线由 `store` 清理，
     /// 对端代数 / 摘要缓存保留（描述对端目录，未变化）。
+    /// 本端共享映射的目录由共享项目统一管理，会同步到该共享项的所有映射。
     pub fn change_mapping_root(
         &mut self,
         mapping_id: MappingId,
         local_root: Vec<u8>,
     ) -> Result<MappingRecord> {
-        self.ensure_root_available(&local_root, Some(mapping_id))?;
-        self.watchers.remove(&mapping_id);
-        if let Some(local) = &self.local {
-            local.remove(mapping_id);
+        let record = self
+            .store
+            .mapping(mapping_id)?
+            .ok_or(EngineError::UnknownMapping(mapping_id))?;
+        if let Some(share_id) = record.share_id {
+            self.change_share_root(share_id, local_root)?;
+            return self
+                .store
+                .mapping(mapping_id)?
+                .ok_or(EngineError::UnknownMapping(mapping_id));
         }
-        self.received_manifests.remove(&mapping_id);
+
+        self.ensure_mapping_root_available(&local_root, Some(mapping_id))?;
+        self.clear_mapping_state(mapping_id);
         Ok(self
             .store
             .change_mapping_root(mapping_id, &local_root, self.now_ms())?)
     }
 
     /// 删除映射（同事务撤销本端授权），并丢弃快照与监听。
+    /// 本端共享映射会删除整个共享项目，即对所有已配对设备停止共享。
     pub fn delete_mapping(&mut self, mapping_id: MappingId) -> Result<()> {
+        let record = self
+            .store
+            .mapping(mapping_id)?
+            .ok_or(EngineError::UnknownMapping(mapping_id))?;
+        if let Some(share_id) = record.share_id {
+            return self.delete_share(share_id);
+        }
+        self.clear_mapping_state(mapping_id);
+        Ok(self.store.delete_mapping(mapping_id, self.now_ms())?)
+    }
+
+    /// 只撤销本端授权，保留映射；对端下次对账会看到 `GrantRevoked`。
+    /// 本端共享映射会暂停整个共享项目。
+    pub fn revoke_grant(&mut self, mapping_id: MappingId) -> Result<()> {
+        let record = self
+            .store
+            .mapping(mapping_id)?
+            .ok_or(EngineError::UnknownMapping(mapping_id))?;
+        if let Some(share_id) = record.share_id {
+            return self.revoke_share(share_id);
+        }
+        Ok(self.store.revoke_mapping_grant(mapping_id, self.now_ms())?)
+    }
+
+    fn clear_mapping_state(&mut self, mapping_id: MappingId) {
         self.watchers.remove(&mapping_id);
         if let Some(local) = &self.local {
             local.remove(mapping_id);
         }
         self.received_manifests.remove(&mapping_id);
-        Ok(self.store.delete_mapping(mapping_id, self.now_ms())?)
     }
 
-    /// 只撤销本端授权，保留映射；对端下次对账会看到 `GrantRevoked`。
-    pub fn revoke_grant(&mut self, mapping_id: MappingId) -> Result<()> {
-        Ok(self.store.revoke_mapping_grant(mapping_id, self.now_ms())?)
+    fn trusted_peers(&self) -> Result<Vec<localsync_proto::DeviceId>> {
+        Ok(self
+            .store
+            .devices()?
+            .into_iter()
+            .filter(|device| device.trust_state == localsync_store::TrustState::Trusted)
+            .map(|device| device.device_id)
+            .collect())
+    }
+
+    fn share_for_root(&self, local_root: &[u8]) -> Result<Option<ShareRecord>> {
+        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for share in self.store.shares()? {
+            let other = platform::root_key(&platform::root_from_bytes(&share.root_path)?)?;
+            if other == key {
+                return Ok(Some(share));
+            }
+        }
+        Ok(None)
+    }
+
+    fn normalize_share_name(&self, local_root: &[u8], name: &str) -> Result<String> {
+        let trimmed = name.trim();
+        let candidate = if trimmed.is_empty() {
+            self.default_share_name(local_root)?
+        } else {
+            trimmed.to_owned()
+        };
+        Ok(ShareName::new(candidate)?.as_str().to_owned())
+    }
+
+    fn default_share_name(&self, local_root: &[u8]) -> Result<String> {
+        let path = platform::root_from_bytes(local_root)?;
+        let mut text: String = path
+            .display()
+            .to_string()
+            .chars()
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect();
+        if text.is_empty() {
+            text = "共享目录".to_owned();
+        }
+        let mut end = 0;
+        for (index, character) in text.char_indices() {
+            let next = index + character.len_utf8();
+            if next > MAX_SHARE_NAME_BYTES {
+                break;
+            }
+            end = next;
+        }
+        text.truncate(end);
+        Ok(text)
+    }
+
+    fn mapping_for_peer_root(
+        &self,
+        peer: localsync_proto::DeviceId,
+        local_root: &[u8],
+    ) -> Result<Option<MappingId>> {
+        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for record in self.store.mappings_for_peer(peer)? {
+            if record.local_root.is_empty() {
+                continue;
+            }
+            let other = platform::root_key(&platform::root_from_bytes(&record.local_root)?)?;
+            if other == key {
+                return Ok(Some(record.mapping_id));
+            }
+        }
+        Ok(None)
     }
 
     /// 全部映射（CLI 展示）。
@@ -478,15 +729,66 @@ impl Engine {
     /// 重叠的映射会重复扫描同一批文件，严格模式下两次同步还会互相删除对方的条目。
     /// 判定用平台归一化键（Windows / Android 折叠大小写与尾随点空格），
     /// `store` 只保留字节精确去重作为二道防线。
-    fn ensure_root_available(&self, local_root: &[u8], except: Option<MappingId>) -> Result<()> {
+    /// 共享项目的根目录只允许出现一次；物化到多个对端的映射共享同一目录。
+    fn ensure_share_root_available(
+        &self,
+        local_root: &[u8],
+        except_share: Option<i64>,
+    ) -> Result<()> {
         let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for share in self.store.shares()? {
+            if Some(share.share_id) == except_share {
+                continue;
+            }
+            let other = platform::root_key(&platform::root_from_bytes(&share.root_path)?)?;
+            if platform::roots_overlap(&key, &other) {
+                return if other == key {
+                    Err(EngineError::ShareExists {
+                        share_id: share.share_id,
+                    })
+                } else {
+                    Err(EngineError::ShareRootConflict {
+                        share_id: share.share_id,
+                    })
+                };
+            }
+        }
+        self.ensure_no_foreign_mapping_root(&key, None)
+    }
+
+    /// 镜像映射的本机目录不能与共享项目或其它镜像重叠。
+    fn ensure_mapping_root_available(
+        &self,
+        local_root: &[u8],
+        except: Option<MappingId>,
+    ) -> Result<()> {
+        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for share in self.store.shares()? {
+            let other = platform::root_key(&platform::root_from_bytes(&share.root_path)?)?;
+            if platform::roots_overlap(&key, &other) {
+                return Err(EngineError::ShareRootConflict {
+                    share_id: share.share_id,
+                });
+            }
+        }
+        self.ensure_no_foreign_mapping_root(&key, except)
+    }
+
+    fn ensure_no_foreign_mapping_root(
+        &self,
+        key: &platform::RootKey,
+        except: Option<MappingId>,
+    ) -> Result<()> {
         for record in self.store.mappings()? {
-            if Some(record.mapping_id) == except || !record.accepted || record.local_root.is_empty()
+            if Some(record.mapping_id) == except
+                || record.share_id.is_some()
+                || !record.accepted
+                || record.local_root.is_empty()
             {
                 continue;
             }
             let other = platform::root_key(&platform::root_from_bytes(&record.local_root)?)?;
-            if platform::roots_overlap(&key, &other) {
+            if platform::roots_overlap(key, &other) {
                 return Err(EngineError::MappingRootConflict {
                     existing: record.mapping_id,
                 });
@@ -657,9 +959,14 @@ impl Engine {
         let mut mappings = Vec::new();
         for record in records.iter().filter(|record| record.is_created()) {
             let header = self.source.header(record);
+            let name = if record.name.is_empty() {
+                self.default_share_name(&record.local_root)?
+            } else {
+                record.name.clone()
+            };
             mappings.push(MappingInfo {
                 mapping_id: record.mapping_id,
-                mode: record.default_mode,
+                name: ShareName::new(name)?,
                 generation: header.map_or(record.generation, |value| value.generation),
                 digest: header.map_or(record.manifest_digest, |value| Some(value.digest)),
                 state: if record.grant_revoked {
@@ -744,31 +1051,45 @@ impl Engine {
     pub async fn serve(&mut self, session: &Session) -> Result<()> {
         loop {
             let message = session.recv_message().await?;
-            match message {
-                Msg::MappingsGet(_) => {
-                    let listing = self.build_listing(session.peer_device_id())?;
-                    session.send_message(&Msg::MappingsListing(listing)).await?;
-                }
-                Msg::ManifestOpen(open) => {
-                    self.serve_manifest(session, open).await?;
-                }
-                Msg::FileOpen(open) => {
-                    self.serve_file(session, open).await?;
-                }
-                Msg::Bye(_) => return Ok(()),
-                Msg::Fault(fault) => {
-                    return Err(EngineError::PeerFault {
-                        code: fault.code,
-                        detail: fault.detail,
-                    });
-                }
-                other => {
-                    return Err(EngineError::Protocol(format!(
-                        "服务阶段收到 {}",
-                        other.kind()
-                    )));
-                }
+            match self.serve_message(session, message).await? {
+                ServeControl::Continue => {}
+                ServeControl::Closed => return Ok(()),
             }
+        }
+    }
+
+    /// 处理一条入站请求；供宿主在等待本地命令时逐条驱动。
+    ///
+    /// 拆出单条处理是为了让宿主在入站服务期间仍能响应本地映射命令；
+    /// 消息处理本身保持串行，映射变更与对端读取不会同时发生。
+    pub(crate) async fn serve_message(
+        &mut self,
+        session: &Session,
+        message: Msg,
+    ) -> Result<ServeControl> {
+        match message {
+            Msg::MappingsGet(_) => {
+                let listing = self.build_listing(session.peer_device_id())?;
+                session.send_message(&Msg::MappingsListing(listing)).await?;
+                Ok(ServeControl::Continue)
+            }
+            Msg::ManifestOpen(open) => {
+                self.serve_manifest(session, open).await?;
+                Ok(ServeControl::Continue)
+            }
+            Msg::FileOpen(open) => {
+                self.serve_file(session, open).await?;
+                Ok(ServeControl::Continue)
+            }
+            Msg::Bye(_) => Ok(ServeControl::Closed),
+            Msg::Fault(fault) => Err(EngineError::PeerFault {
+                code: fault.code,
+                detail: fault.detail,
+            }),
+            other => Err(EngineError::Protocol(format!(
+                "服务阶段收到 {}",
+                other.kind()
+            ))),
         }
     }
 

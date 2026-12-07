@@ -18,6 +18,8 @@ pub const MAX_MAPPINGS: usize = 256;
 pub const MAX_HINT_PATHS: usize = 1024;
 /// 设备名的字节上限。
 pub const MAX_PEER_NAME_BYTES: usize = 64;
+/// 共享目录名的字节上限。
+pub const MAX_SHARE_NAME_BYTES: usize = 128;
 /// `Fault` / `FileAbort` 详情的字节上限。
 pub const MAX_DETAIL_BYTES: usize = 256;
 
@@ -52,8 +54,8 @@ pub enum MappingState {
 pub struct MappingInfo {
     /// 映射标识。
     pub mapping_id: MappingId,
-    /// 默认同步模式。
-    pub mode: SyncMode,
+    /// 共享目录展示名；接收端只看到名称，看不到源端路径。
+    pub name: ShareName,
     /// 源端目录代数。
     pub generation: u64,
     /// 源端当前代数清单摘要；尚未扫描完成时为 `None`。
@@ -106,6 +108,64 @@ impl fmt::Display for PeerName {
 }
 
 impl<'de> serde::Deserialize<'de> for PeerName {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// 共享目录名：≤128 字节 UTF-8，不含控制字符，仅用于展示。
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct ShareName(String);
+
+impl ShareName {
+    /// 校验并构造。
+    pub fn new(name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(ProtoError::InvalidName {
+                reason: "共享目录名不能为空",
+            });
+        }
+        if name.len() > MAX_SHARE_NAME_BYTES {
+            return Err(ProtoError::OutOfLimit {
+                field: "share_name",
+                actual: name.len() as u64,
+                max: MAX_SHARE_NAME_BYTES as u64,
+            });
+        }
+        if name.chars().any(char::is_control) {
+            return Err(ProtoError::InvalidName {
+                reason: "共享目录名含控制字符",
+            });
+        }
+        Ok(Self(name))
+    }
+
+    /// 名称文本。
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ShareName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ShareName").field(&self.0).finish()
+    }
+}
+
+impl fmt::Display for ShareName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ShareName {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -476,6 +536,15 @@ mod tests {
     }
 
     #[test]
+    fn share_name_is_bounded_and_clean() {
+        assert!(ShareName::new("共享文档").is_ok());
+        assert!(ShareName::new("x".repeat(MAX_SHARE_NAME_BYTES)).is_ok());
+        assert!(ShareName::new("x".repeat(MAX_SHARE_NAME_BYTES + 1)).is_err());
+        assert!(ShareName::new("").is_err());
+        assert!(ShareName::new("a\nb").is_err());
+    }
+
+    #[test]
     fn chunk_over_limit_is_rejected() {
         let entry = ManifestEntry::dir(PathBytes::from_utf8("d").unwrap(), 0);
         let msg = Msg::ManifestChunk(ManifestChunk {
@@ -489,7 +558,7 @@ mod tests {
     fn oversized_listing_is_rejected() {
         let mapping = MappingInfo {
             mapping_id: MappingId::from_bytes([1; 16]),
-            mode: SyncMode::Loose,
+            name: ShareName::new("docs").unwrap(),
             generation: 1,
             digest: None,
             state: MappingState::Active,

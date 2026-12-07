@@ -48,6 +48,15 @@ pub enum EngineError {
     #[error("映射 {0} 尚未接受")]
     MappingNotAccepted(MappingId),
 
+    #[error("共享目录 {share_id} 不存在")]
+    UnknownShare { share_id: i64 },
+
+    #[error("该目录已在共享（共享项 {share_id}）")]
+    ShareExists { share_id: i64 },
+
+    #[error("本机目录与已共享目录 {share_id} 重叠")]
+    ShareRootConflict { share_id: i64 },
+
     #[error("清单源不可用：{0}")]
     ManifestUnavailable(String),
 
