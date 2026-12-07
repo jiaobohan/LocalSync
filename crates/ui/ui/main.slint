@@ -554,7 +554,7 @@ export component MainWindow inherits Window {
     property <string> dialog-confirm-label: root.dialog == "create" ? "共享"
         : root.dialog == "accept" ? "接受共享"
         : root.dialog == "change-root" || root.dialog == "change-share" ? "保存"
-        : root.dialog == "delete" ? "停止共享"
+        : root.dialog == "delete" ? "删除"
         : root.dialog == "revoke" ? "撤销授权"
         : "确定";
     property <bool> dialog-confirm-enabled: !root.dialog-busy
@@ -1737,7 +1737,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     if root.selected-created : AppButton {
-                                        text: "停止共享";
+                                        text: "删除";
                                         small: true;
                                         danger: true;
                                         ghost: true;
@@ -1914,9 +1914,9 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        Badge {
+                                        if row.state == "已暂停" : Badge {
                                             text: row.state;
-                                            tone: row.state == "已共享" ? 2 : row.state == "已暂停" ? 3 : 0;
+                                            tone: 3;
                                         }
                                     }
 
@@ -1937,10 +1937,8 @@ export component MainWindow inherits Window {
                                             clicked => { root.edit-share-root(row.id); }
                                         }
                                         AppButton {
-                                            text: "停止共享";
+                                            text: "删除";
                                             small: true;
-                                            danger: true;
-                                            ghost: true;
                                             enabled: root.mapping-actions-enabled;
                                             clicked => { root.remove-share(row.id); }
                                         }
@@ -2473,7 +2471,7 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     text: root.dialog == "delete"
-                        ? "停止共享后，所有已配对设备将不能再读取该目录；本机文件不受影响。"
+                        ? "删除后，所有已配对设备将不能再读取该目录；本机文件不受影响。"
                         : "撤销授权后，该目录不能再同步；本机文件不受影响。";
                     font-size: Theme.font-caption;
                     color: root.dialog == "delete" ? Theme.danger : Theme.text-secondary;

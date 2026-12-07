@@ -737,7 +737,7 @@ fn wire_callbacks(
         refresh_views(&window, &shared.borrow(), &edit_models);
     });
 
-    // 停止公开：删除映射并撤销本端授权，不删除任何文件。
+    // 删除共享：移除映射并撤销本端授权，不删除任何用户文件。
     let weak = window.as_weak();
     let shared = Rc::clone(state);
     let remove_models = models.clone();
@@ -765,12 +765,12 @@ fn wire_callbacks(
         st.selected_share = None;
         window.set_mapping_root("".into());
         window.set_dialog("delete".into());
-        window.set_dialog_title("停止共享目录".into());
+        window.set_dialog_title("删除共享目录".into());
         window.set_dialog_hint(
             if created_locally {
-                "将从所有已配对设备停止共享并撤销授权；不会删除任何文件。"
+                "将从所有已配对设备删除该共享并撤销授权；不会删除任何文件。"
             } else {
-                "停止共享并撤销本机授权；不会删除任何文件。"
+                "删除该共享并撤销本机授权；不会删除任何文件。"
             }
             .into(),
         );
@@ -839,8 +839,8 @@ fn wire_callbacks(
         st.selected_share = Some(share_id);
         window.set_mapping_root("".into());
         window.set_dialog("delete".into());
-        window.set_dialog_title("停止共享目录".into());
-        window.set_dialog_hint("将从所有已配对设备停止共享并撤销授权；不会删除任何文件。".into());
+        window.set_dialog_title("删除共享目录".into());
+        window.set_dialog_hint("将从所有已配对设备删除该共享并撤销授权；不会删除任何文件。".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -2460,26 +2460,26 @@ fn update_selected(window: &MainWindow, state: &UiState) {
     {
         clear_selected(window);
         window.set_selected_title(share.name.clone().into());
-        window.set_selected_role(format!("共享给 {} 台已配对设备", share.peer_count).into());
+        window.set_selected_role(
+            if share.peer_count == 0 {
+                "尚未共享给任何设备".to_owned()
+            } else {
+                format!("共享给 {} 台已配对设备", share.peer_count)
+            }
+            .into(),
+        );
         window.set_selected_root(share.root.display().to_string().into());
         window.set_selected_peer_dir(
             if share.paused {
                 "共享已暂停；不会向任何设备提供清单或文件。"
             } else if share.peer_count == 0 {
-                "尚未配对设备；配对后会自动对所有设备可见。"
+                "尚未共享给任何设备；配对后会自动对所有设备可见。"
             } else {
                 "所有已配对设备都可以只读获取这个目录。"
             }
             .into(),
         );
-        window.set_selected_meta(
-            format!(
-                "{} · {} 条映射",
-                share_state_label(share),
-                share.mapping_count
-            )
-            .into(),
-        );
+        window.set_selected_meta(share_meta(share).into());
         window.set_selected_tech(
             format!(
                 "共享 #{} · {} 条映射 · {} 台已配对设备",
@@ -2966,14 +2966,21 @@ fn device_mapping_rows(
         .collect()
 }
 
-/// 本机页的公开目录：本端创建的映射，一行一个对端。
+/// 共享目录的状态：只反映本机是否暂停，不再借用设备的待配对状态。
 fn share_state_label(share: &ShareView) -> &'static str {
     if share.paused {
         "已暂停"
-    } else if share.peer_count == 0 {
-        "待配对"
     } else {
         "已共享"
+    }
+}
+
+/// 共享目录的附加信息：只显示已物化的映射数，不再重复状态文字。
+fn share_meta(share: &ShareView) -> String {
+    if share.mapping_count == 0 {
+        String::new()
+    } else {
+        format!("{} 条映射", share.mapping_count)
     }
 }
 
@@ -2999,18 +3006,13 @@ fn share_rows(shares: &[ShareView], selected: Option<i64>) -> Vec<MappingRow> {
             role: if share.paused {
                 "已暂停共享".to_owned()
             } else if share.peer_count == 0 {
-                "尚未配对设备；配对后自动可见".to_owned()
+                "尚未共享给任何设备".to_owned()
             } else {
                 format!("共享给所有已配对设备（{} 台）", share.peer_count)
             }
             .into(),
             root: share.root.display().to_string().into(),
-            meta: format!(
-                "{} · {} 条映射",
-                share_state_label(share),
-                share.mapping_count
-            )
-            .into(),
+            meta: share_meta(share).into(),
             state: share_state_label(share).to_owned().into(),
             tech: format!(
                 "共享 #{} · {} 条映射 · {} 台已配对设备",
@@ -4327,12 +4329,13 @@ mod tests {
         assert_eq!(published.len(), 3);
         assert_eq!(published[0].title, "docs");
         assert_eq!(published[0].role, "共享给所有已配对设备（2 台）");
-        assert_eq!(published[0].meta, "已共享 · 2 条映射");
+        assert_eq!(published[0].meta, "2 条映射");
         assert_eq!(published[0].state, "已共享");
         assert!(published[0].selected);
         assert_eq!(published[1].state, "已暂停");
-        assert_eq!(published[2].role, "尚未配对设备；配对后自动可见");
-        assert_eq!(published[2].state, "待配对");
+        assert_eq!(published[2].role, "尚未共享给任何设备");
+        assert_eq!(published[2].state, "已共享");
+        assert_eq!(published[2].meta, "");
 
         let revoked = mapping(0x03, 0xab, true, true, true, SyncMode::Loose);
         let rows = device_mapping_rows(std::slice::from_ref(&revoked), peer, None);
@@ -4604,9 +4607,10 @@ mod tests {
         assert_eq!(h.models.published.row_count(), 1);
         let row = h.models.published.row_data(0).unwrap();
         assert_eq!(row.title, "docs");
-        assert_eq!(row.role, "尚未配对设备；配对后自动可见");
+        assert_eq!(row.role, "尚未共享给任何设备");
         assert_eq!(row.id, "7");
-        assert_eq!(row.state, "待配对");
+        assert_eq!(row.state, "已共享");
+        assert_eq!(row.meta, "");
         assert_eq!(h.window.get_mapping_count(), 1);
     }
 
