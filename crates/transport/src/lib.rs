@@ -439,6 +439,17 @@ impl Session {
         let _ = self.connection.closed().await;
     }
 
+    /// 连接关闭的拥有型通知，可移动到独立任务里等待。
+    ///
+    /// 用拥有型 future 是为了不借用 [`Session`]：引擎把待处理配对请求存进
+    /// 宿主状态后，仍需要一个独立的关闭信号来及时清理它。
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let connection = self.connection.clone();
+        async move {
+            let _ = connection.closed().await;
+        }
+    }
+
     /// 这条连接是否属于"两端同时发起"时应被丢弃的冗余连接。
     ///
     /// 规则见 [`keep_connection`]。

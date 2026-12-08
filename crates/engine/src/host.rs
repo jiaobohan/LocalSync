@@ -10,8 +10,9 @@
 //! - 本地映射 / 授权 / 回收站命令。
 //!
 //! 不负责：界面渲染（`ui`）、平台胶水（M8）。v1 同一时刻只处理一条会话；
-//! 出站连接期间不服务对端的反向请求（与 CLI `pull` 一致），自动重连由调用方
-//! 触发（UI 可重试），宿主不内置无限退避循环。
+//! 出站连接期间不服务对端的反向请求（与 CLI `pull` 一致），第二条入站会话
+//! 只回 `Busy` 后关闭。配对时同时拨号与接受入站，按设备 ID 仲裁选同一条连接；
+//! 自动重连由调用方触发（UI 可重试），宿主不内置无限退避循环。
 
 use std::{
     collections::HashMap,
@@ -27,15 +28,16 @@ use localsync_discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
 use localsync_fs::restore_available;
 use localsync_identity::Identity;
 use localsync_pairing::{
-    AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, derive_short_code,
+    AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, ShortCode,
+    derive_short_code,
 };
 use localsync_platform::{self as platform, IdentityStore};
 use localsync_proto::{
-    Bye, ByeReason, Capabilities, DeviceId, EntryKind, Fault, FaultCode, MappingId, Msg,
+    Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, MappingId, Msg,
     PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
 };
 use localsync_store::{NewDevice, Store, SyncStatus, TrustState};
-use localsync_transport::{PeerEndpoint, Session, SessionInfo, TransportError};
+use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportError};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -90,6 +92,8 @@ pub struct HostConfig {
     pub listen: SocketAddr,
     /// 是否启动 mDNS 广告与浏览。测试可关闭，只用 `ip:port`。
     pub discovery: bool,
+    /// 入站配对请求在界面等待用户接受的时限；到期后回 `Fault(Aborted)` 并释放连接。
+    pub pair_request_ttl: Duration,
 }
 
 /// 宿主命令（边界层 → 引擎）。
@@ -102,17 +106,17 @@ pub enum HostCommand {
     },
     /// 结束当前出站会话。
     Disconnect,
-    /// 配对：`Some` 主动拨号，`None` 等待入站。
+    /// 主动拨号配对；入站配对始终开启，不需要额外的“等待”命令。
     Pair {
-        /// 目标；`None` 表示等待对端发起。
-        target: Option<HostTarget>,
+        /// 目标。
+        target: HostTarget,
     },
-    /// 回应短码确认（配对事件之后）。
+    /// 回应短码确认（出站配对浮层，或界面上的入站配对请求）。
     PairRespond {
         /// 两端短码一致时为 `true`。
         accept: bool,
     },
-    /// 取消配对 / 停止等待。
+    /// 取消出站配对 / 拒绝待处理的入站配对请求。
     CancelPair,
     /// 创建映射：本机目录授权给对端，本端拥有 `mapping_id` 与模式。
     CreateMapping {
@@ -536,7 +540,7 @@ pub enum HostEvent {
         /// 说明。
         detail: String,
     },
-    /// 配对短码：两端必须显示一致后各自确认。
+    /// 配对短码：本机主动发起配对时到达，两端显示一致后各自确认。
     PairCode {
         /// 对端。
         peer: DeviceId,
@@ -545,12 +549,31 @@ pub enum HostEvent {
         /// 6 位短码。
         code: String,
     },
+    /// 未配对设备请求配对：界面只提示，不弹配对浮层；等待 `PairRespond`。
+    PairRequest {
+        /// 对端。
+        peer: DeviceId,
+        /// 对端展示名。
+        name: String,
+        /// 6 位短码；用户核对一致后接受。
+        code: String,
+    },
+    /// 待处理的入站配对请求结束（拒绝 / 超时 / 对端取消）。
+    PairRequestClosed {
+        /// 对端。
+        peer: DeviceId,
+        /// 说明。
+        detail: String,
+    },
     /// 配对成功。
     Paired {
         /// 对端。
         peer: DeviceId,
         /// 对端展示名。
         name: String,
+        /// 本机是否是所选配对连接的 QUIC client（主动拨号方）。
+        /// 双方同时发起时只有 client 一侧自动建立会话，避免双向重复连接。
+        initiator: bool,
     },
     /// 配对失败 / 取消。
     PairFailed {
@@ -734,7 +757,31 @@ enum Wake {
     Command(HostCommand),
     Inbound(Box<std::result::Result<Session, TransportError>>),
     Discovery(Option<localsync_discovery::Result<DiscoveryEvent>>),
+    PairClosed(Option<u64>),
+    PairTimeout,
 }
+
+/// 待用户处理的入站配对请求。连接保持打开，但不阻塞宿主主循环。
+struct PendingPair {
+    /// 请求序号：忽略旧请求已经过期的连接关闭通知。
+    id: u64,
+    session: Session,
+    info: SessionInfo,
+    code: ShortCode,
+    deadline: Instant,
+}
+
+/// 出站配对等待本机确认的时限；对端入站请求的 TTL 通常更短，会先以 `Fault` 结束。
+const PAIR_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
+/// 发送 `PairConfirm` 后等待对端确认的时限。
+const PAIR_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+/// 出站配对建连 / 握手的时限，避免双方同时点配对时长时间互等。
+const PAIR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 只拿到冗余连接时，等待另一条（规范方向）连接的竞争窗口。
+const PAIR_RACE_WINDOW: Duration = Duration::from_millis(500);
+/// 竞争窗口到期、本机出站仍在拨号时的一次短宽限；避免为一条不会被接受的
+/// 出站连接等满 10 秒，同时给即将到达的拨号结果留出调度时间。
+const PAIR_DIAL_GRACE: Duration = Duration::from_millis(300);
 
 struct Host {
     endpoint: Arc<PeerEndpoint>,
@@ -748,6 +795,11 @@ struct Host {
     peers: HashMap<String, DiscoveredPeer>,
     gate: AttemptGate,
     prepared: Option<PreparedSync>,
+    pair_request_ttl: Duration,
+    pending_pair: Option<PendingPair>,
+    next_pending_id: u64,
+    pair_closed_tx: mpsc::UnboundedSender<u64>,
+    pair_closed_rx: mpsc::UnboundedReceiver<u64>,
     stop: bool,
 }
 
@@ -786,6 +838,8 @@ impl Host {
         } else {
             None
         };
+        let pair_request_ttl = config.pair_request_ttl;
+        let (pair_closed_tx, pair_closed_rx) = mpsc::unbounded_channel();
 
         let mut host = Self {
             endpoint,
@@ -799,6 +853,11 @@ impl Host {
             peers: HashMap::new(),
             gate: AttemptGate::default(),
             prepared: None,
+            pair_request_ttl,
+            pending_pair: None,
+            next_pending_id: 1,
+            pair_closed_tx,
+            pair_closed_rx,
             stop: false,
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
@@ -825,6 +884,7 @@ impl Host {
             if self.stop {
                 break;
             }
+            let deadline = self.pending_deadline();
             let wake = tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(command) => Wake::Command(command),
@@ -832,6 +892,8 @@ impl Host {
                 },
                 accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
                 event = next_discovery(&mut self.discovery) => Wake::Discovery(event),
+                closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
+                () = wait_until(deadline) => Wake::PairTimeout,
             };
             match wake {
                 Wake::Command(HostCommand::Shutdown) => {
@@ -851,10 +913,16 @@ impl Host {
                 Wake::Discovery(Some(Ok(event))) => self.handle_discovery(event),
                 Wake::Discovery(Some(Err(error))) => self.error(&error),
                 Wake::Discovery(None) => {}
+                Wake::PairClosed(Some(id)) => self.pending_pair_closed(id),
+                Wake::PairClosed(None) => {}
+                Wake::PairTimeout => self.expire_pending_pair().await,
             }
         }
         if let Some(prepared) = self.prepared.take() {
             self.engine.cancel_sync(&prepared);
+        }
+        if let Some(pending) = self.pending_pair.take() {
+            pending.session.close();
         }
         if let Some(discovery) = self.discovery.as_mut() {
             discovery.stop();
@@ -863,10 +931,26 @@ impl Host {
 
     async fn handle_idle_command(&mut self, command: HostCommand) {
         match command {
-            HostCommand::Connect { target } => self.connect_session(&target).await,
-            HostCommand::Pair { target } => self.run_pair(target).await,
+            HostCommand::Connect { target } => {
+                self.cancel_pending_pair("已开始连接其他设备").await;
+                self.connect_session(&target).await;
+            }
+            HostCommand::Pair { target } => {
+                // 界面在命令之前可能已经把对方的入站连接登记成请求；同一目标的
+                // 请求直接并入本次主动配对，不能取消掉对方正在使用的连接。
+                let seeded = self.take_pending_for_target(&target);
+                if seeded.is_none() {
+                    self.cancel_pending_pair("已开始向其他设备发起配对").await;
+                }
+                self.run_pair(&target, seeded).await;
+            }
+            HostCommand::PairRespond { accept } => self.respond_pending_pair(accept).await,
+            HostCommand::CancelPair => {
+                if self.pending_pair.is_some() {
+                    self.respond_pending_pair(false).await;
+                }
+            }
             HostCommand::Shutdown | HostCommand::Disconnect => {}
-            HostCommand::PairRespond { .. } | HostCommand::CancelPair => {}
             HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {
@@ -874,6 +958,75 @@ impl Host {
             }
             other => self.handle_local(other),
         }
+    }
+
+    fn pending_deadline(&self) -> Option<Instant> {
+        self.pending_pair.as_ref().map(|pending| pending.deadline)
+    }
+
+    /// 清理已经过期的“对端关闭”通知；只有当前请求的序号才生效。
+    fn pending_pair_closed(&mut self, id: u64) {
+        let current = self
+            .pending_pair
+            .as_ref()
+            .is_some_and(|pending| pending.id == id);
+        if !current {
+            return;
+        }
+        if let Some(pending) = self.pending_pair.take() {
+            pending.session.close();
+            self.emit(HostEvent::PairRequestClosed {
+                peer: pending.info.peer_device_id,
+                detail: "对端已取消或断开".to_owned(),
+            });
+        }
+    }
+
+    /// 待处理请求到期：给发起方回明确的 `Fault`，释放连接并计入失败限速。
+    async fn expire_pending_pair(&mut self) {
+        let Some(pending) = self.pending_pair.take() else {
+            return;
+        };
+        let peer = pending.info.peer_device_id;
+        close_with(&pending.session, FaultCode::Aborted, "配对请求已超时").await;
+        pending.session.close();
+        self.gate.record_failure(peer, Instant::now());
+        self.emit(HostEvent::PairRequestClosed {
+            peer,
+            detail: "配对请求已超时".to_owned(),
+        });
+    }
+
+    /// 取出与本次主动配对目标相同的待处理请求，交给 `run_pair` 继续使用。
+    ///
+    /// 如果界面先登记了对方的入站连接、随后才收到本机的 `Pair` 命令，直接
+    /// 取消这条连接会让对方正在进行的配对失败；同一目标应合并为一次配对。
+    fn take_pending_for_target(&mut self, target: &HostTarget) -> Option<(Session, SessionInfo)> {
+        let pending = self.pending_pair.as_ref()?;
+        if !target_matches(target, &pending.session, &pending.info) {
+            return None;
+        }
+        let pending = self.pending_pair.take()?;
+        self.emit(HostEvent::PairRequestClosed {
+            peer: pending.info.peer_device_id,
+            detail: "已开始配对".to_owned(),
+        });
+        Some((pending.session, pending.info))
+    }
+
+    /// 取消当前待处理请求（本机开始其他动作时调用）。
+    async fn cancel_pending_pair(&mut self, detail: &str) {
+        let Some(pending) = self.pending_pair.take() else {
+            return;
+        };
+        let peer = pending.info.peer_device_id;
+        // 本机主动开始其他动作不是对请求方的“配对失败”，用 Busy 以免推动对方进入冷却。
+        close_with(&pending.session, FaultCode::Busy, detail).await;
+        pending.session.close();
+        self.emit(HostEvent::PairRequestClosed {
+            peer,
+            detail: detail.to_owned(),
+        });
     }
 
     fn handle_local(&mut self, command: HostCommand) {
@@ -1036,7 +1189,23 @@ impl Host {
         self.emit_mappings();
 
         loop {
-            let Some(command) = self.commands.recv().await else {
+            let command = tokio::select! {
+                command = self.commands.recv() => command,
+                accepted = self.endpoint.accept() => {
+                    match accepted {
+                        Ok(second) => {
+                            self.reject_second_session(second).await;
+                        }
+                        Err(error) => {
+                            if !matches!(error, TransportError::EndpointClosed) {
+                                self.error(&error);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            let Some(command) = command else {
                 break;
             };
             match command {
@@ -1204,10 +1373,13 @@ impl Host {
             }
         };
         if !self.note_connection(&session, &info) {
-            self.error_detail("设备尚未配对：请先配对");
-            reject_unauthorized(&session, "设备尚未配对：请先配对").await;
+            // 未配对设备的入站连接按设计只能触发配对（`doc/Design.md` 第二节）。
+            // 这里只登记待处理请求，不阻塞宿主循环。
+            self.begin_inbound_pair(session, info).await;
             return;
         }
+        // 会话优先：本机进入服务前先取消待处理请求，避免两套流程同时占用界面。
+        self.cancel_pending_pair("已开始处理其他会话").await;
         self.emit(HostEvent::Connected(connection_view(
             &session, &info, true, false,
         )));
@@ -1234,6 +1406,7 @@ impl Host {
         enum Wake {
             Command(Option<HostCommand>),
             Message(std::result::Result<Msg, TransportError>),
+            Inbound(Box<std::result::Result<Session, TransportError>>),
         }
 
         // 接收 future 跨 select 保存：命令分支获胜时不能丢弃半条帧。
@@ -1242,6 +1415,7 @@ impl Host {
             match tokio::select! {
                 command = self.commands.recv() => Wake::Command(command),
                 message = &mut incoming => Wake::Message(message),
+                accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
             } {
                 Wake::Command(None) => return Some("宿主已停止".to_owned()),
                 Wake::Command(Some(HostCommand::Shutdown)) => {
@@ -1266,6 +1440,7 @@ impl Host {
                 Wake::Command(Some(HostCommand::Connect { .. } | HostCommand::Pair { .. })) => {
                     self.error_detail("当前已有会话；请先断开");
                 }
+                // 会话开始时已经取消待处理请求；这里只可能是界面迟到的重复回应。
                 Wake::Command(Some(HostCommand::PairRespond { .. } | HostCommand::CancelPair)) => {}
                 Wake::Command(Some(command)) => self.handle_local(command),
                 Wake::Message(result) => {
@@ -1287,100 +1462,243 @@ impl Host {
                     }
                     incoming = Box::pin(session.recv_message());
                 }
+                Wake::Inbound(result) => match *result {
+                    Ok(second) => self.reject_second_session(second).await,
+                    Err(error) => {
+                        if !matches!(error, TransportError::EndpointClosed) {
+                            self.error(&error);
+                        }
+                        return Some("端点已关闭".to_owned());
+                    }
+                },
             }
         }
+    }
+
+    /// 当前已有会话时快速拒绝第二条入站连接，避免发起方长时间等待。
+    ///
+    /// 同一时刻只允许一条会话；第二条连接若能完成握手，回 `Busy` 后关闭。
+    async fn reject_second_session(&mut self, session: Session) {
+        let info = match tokio::time::timeout(PAIR_CONNECT_TIMEOUT, session.establish(None)).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(error)) => {
+                self.error(&error);
+                session.close();
+                return;
+            }
+            Err(_) => {
+                session.close();
+                return;
+            }
+        };
+        let detail = if self.is_trusted(info.peer_device_id) {
+            "当前已有会话；请先断开"
+        } else {
+            "当前已有会话，暂时无法处理配对请求"
+        };
+        close_with(&session, FaultCode::Busy, detail).await;
+        session.close();
     }
 
     // ------------------------------------------------------------------
     // 配对
     // ------------------------------------------------------------------
 
-    async fn run_pair(&mut self, target: Option<HostTarget>) {
-        match target {
-            Some(target) => {
-                let Some(addr) = self.resolve_target(&target) else {
-                    return;
-                };
-                let session = match self.endpoint.dial(addr, None).await {
-                    Ok(session) => session,
-                    Err(error) => {
-                        self.error(&error);
-                        return;
-                    }
-                };
-                let session = Arc::new(session);
-                let info = match session.establish(None).await {
-                    Ok(info) => info,
-                    Err(error) => {
-                        self.error(&error);
-                        session.close();
-                        return;
-                    }
-                };
+    /// 主动配对：拨号与接受入站同时进行，按 `keep_connection` 规则选一条连接。
+    ///
+    /// 双方同时点对方时各自会建立两条连接；两端独立计算出的规范连接是同一条
+    /// （设备 ID 小者为 QUIC client），选它即可收敛。只有一条连接时（对方没有
+    /// 同时发起）等一个短暂的竞争窗口后直接使用，避免单方主动时永远等不到
+    /// “规范方向”。
+    async fn run_pair(&mut self, target: &HostTarget, seeded: Option<(Session, SessionInfo)>) {
+        // 界面命令到达前已被登记为待处理请求的同一目标：直接作为候选入站连接。
+        let mut inbound = seeded;
+        let mut race_deadline = inbound.as_ref().map(|_| Instant::now() + PAIR_RACE_WINDOW);
+        // 这条入站连接已经是规范方向时，无需再拨号。
+        if inbound
+            .as_ref()
+            .is_some_and(|(session, _)| !session.is_redundant())
+        {
+            if let Some((session, info)) = inbound.take() {
                 let _ = self.pair_over_session(&session, &info).await;
                 session.close();
             }
-            None => loop {
-                let wake = tokio::select! {
-                    accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
-                    command = self.commands.recv() => match command {
-                        Some(command) => Wake::Command(command),
-                        None => {
-                            self.stop = true;
+            return;
+        }
+
+        let Some(addr) = self.resolve_target(target) else {
+            // 发现条目可能刚被移除；已有待处理连接时直接用它完成配对。
+            if let Some((session, info)) = inbound.take() {
+                let _ = self.pair_over_session(&session, &info).await;
+                session.close();
+            } else {
+                // `resolve_target` 已发 `Error`；配对浮层还需要 `PairFailed` 才能关闭。
+                self.pair_error("发现到的设备没有可用地址");
+            }
+            return;
+        };
+
+        // 出站尝试放进独立任务：主循环同时接受入站，避免双方同时拨号时
+        // 各自卡在 `establish` 上。接收端被丢弃时任务会关闭已建立的连接。
+        let endpoint = Arc::clone(&self.endpoint);
+        let dial_target = target.clone();
+        let (dial_tx, dial_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = dial_for_pair(endpoint, addr, dial_target).await;
+            if let Err(result) = dial_tx.send(result)
+                && let Ok((session, _)) = result
+            {
+                session.close();
+            }
+        });
+
+        let mut dial = Some(dial_rx);
+        let mut outbound: Option<(Session, SessionInfo)> = None;
+        let mut dial_grace_used = false;
+
+        let chosen: (Session, SessionInfo) = loop {
+            enum Wake {
+                Accepted(Box<std::result::Result<Session, TransportError>>),
+                Dialed(Box<std::result::Result<(Session, SessionInfo), String>>),
+                Command(Option<HostCommand>),
+                RaceTimeout,
+            }
+            let wake = tokio::select! {
+                biased;
+                accepted = self.endpoint.accept() => Wake::Accepted(Box::new(accepted)),
+                result = async {
+                    match dial.as_mut() {
+                        Some(receiver) => receiver
+                            .await
+                            .unwrap_or_else(|_| Err("配对连接任务已取消".to_owned())),
+                        None => std::future::pending().await,
+                    }
+                } => Wake::Dialed(Box::new(result)),
+                command = self.commands.recv() => Wake::Command(command),
+                () = wait_until(race_deadline) => Wake::RaceTimeout,
+            };
+            match wake {
+                Wake::Accepted(result) => match *result {
+                    Ok(session) => {
+                        let info = match tokio::time::timeout(
+                            PAIR_CONNECT_TIMEOUT,
+                            session.establish(None),
+                        )
+                        .await
+                        {
+                            Ok(Ok(info)) => info,
+                            // 竞争中的另一条连接被对端放弃是正常情况；不要把它
+                            // 当成宿主错误事件，否则界面会在配对过程中弹错误。
+                            Ok(Err(_)) | Err(_) => {
+                                session.close();
+                                continue;
+                            }
+                        };
+                        if !target_matches(target, &session, &info) {
+                            close_with(&session, FaultCode::Busy, "正在与另一台设备配对").await;
+                            continue;
+                        }
+                        if !session.is_redundant() {
+                            close_pair(inbound.take());
+                            close_pair(outbound.take());
+                            break (session, info);
+                        }
+                        if let Some((old, _)) = inbound.replace((session, info)) {
+                            old.close();
+                        }
+                        race_deadline.get_or_insert_with(|| Instant::now() + PAIR_RACE_WINDOW);
+                    }
+                    Err(error) => {
+                        if !matches!(error, TransportError::EndpointClosed) {
+                            self.error(&error);
+                        }
+                    }
+                },
+                Wake::Dialed(result) => {
+                    dial = None;
+                    match *result {
+                        Ok((session, info)) => {
+                            if !session.is_redundant() {
+                                close_pair(inbound.take());
+                                close_pair(outbound.take());
+                                break (session, info);
+                            }
+                            if let Some((old, _)) = outbound.replace((session, info)) {
+                                old.close();
+                            }
+                            race_deadline.get_or_insert_with(|| Instant::now() + PAIR_RACE_WINDOW);
+                        }
+                        Err(detail) => {
+                            // 出站失败时，已经到达的入站连接就是唯一可用的连接。
+                            if let Some(pair) = inbound.take().or_else(|| outbound.take()) {
+                                break pair;
+                            }
+                            self.pair_error(detail);
                             return;
                         }
-                    },
-                    event = next_discovery(&mut self.discovery) => Wake::Discovery(event),
-                };
-                match wake {
-                    Wake::Command(HostCommand::CancelPair) => {
-                        self.emit(HostEvent::PairFailed {
-                            detail: "配对已取消".to_owned(),
-                        });
+                    }
+                }
+                Wake::Command(command) => match command {
+                    Some(HostCommand::CancelPair) | None => {
+                        close_pair(inbound.take());
+                        close_pair(outbound.take());
+                        self.pair_error("配对已取消");
                         return;
                     }
-                    Wake::Command(HostCommand::Shutdown) => {
+                    Some(HostCommand::Shutdown) => {
+                        close_pair(inbound.take());
+                        close_pair(outbound.take());
                         self.emit(HostEvent::Shutdown);
                         self.stop = true;
                         return;
                     }
-                    Wake::Command(_) => {}
-                    Wake::Inbound(result) => match *result {
-                        Ok(session) => {
-                            let info = match session.establish(None).await {
-                                Ok(info) => info,
-                                Err(error) => {
-                                    self.error(&error);
-                                    session.close();
-                                    continue;
-                                }
-                            };
-                            let paired = self.pair_over_session(&session, &info).await;
-                            session.close();
-                            if paired {
-                                return;
-                            }
-                        }
-                        Err(error) => {
-                            if !matches!(error, TransportError::EndpointClosed) {
-                                self.error(&error);
-                            }
-                            return;
-                        }
-                    },
-                    Wake::Discovery(Some(Ok(event))) => self.handle_discovery(event),
-                    Wake::Discovery(Some(Err(error))) => self.error(&error),
-                    Wake::Discovery(None) => {}
+                    Some(HostCommand::Connect { .. } | HostCommand::Pair { .. }) => {
+                        self.error_detail("正在配对；请先完成或取消");
+                    }
+                    Some(command) => self.handle_local(command),
+                },
+                Wake::RaceTimeout => {
+                    race_deadline = None;
+                    // 只有冗余入站、且本机出站仍在拨号：规范方向是本机出站。
+                    // 先给一次短宽限等拨号结果；仍未完成说明对端已经在用这条
+                    // 入站连接（或根本不会接受），回到入站。
+                    if inbound.is_some() && outbound.is_none() && dial.is_some() && !dial_grace_used
+                    {
+                        dial_grace_used = true;
+                        race_deadline = Some(Instant::now() + PAIR_DIAL_GRACE);
+                        continue;
+                    }
+                    if let Some(pair) = inbound.take().or_else(|| outbound.take()) {
+                        break pair;
+                    }
                 }
-            },
+            }
+        };
+
+        // 已经选定的连接之外，不再需要拨号任务。接收端若已收到出站连接，
+        // 这里显式关闭；若尚未完成，丢弃接收端会让任务关闭仍在建立的连接。
+        if let Some(mut receiver) = dial.take()
+            && let Ok(Ok((session, _))) = receiver.try_recv()
+        {
+            session.close();
         }
+        close_pair(inbound.take());
+        close_pair(outbound.take());
+        let (session, info) = chosen;
+        let _ = self.pair_over_session(&session, &info).await;
+        session.close();
     }
 
+    /// 出站配对：本机拨号后展示短码，等待本机确认与对端确认。
     async fn pair_over_session(&mut self, session: &Session, info: &SessionInfo) -> bool {
         let peer = info.peer_device_id;
         let name = info.peer_name.to_string();
         if self.is_trusted(peer) {
-            self.emit(HostEvent::Paired { peer, name });
+            self.emit(HostEvent::Paired {
+                peer,
+                name,
+                initiator: session.local_side() == Side::Client,
+            });
             finish_session(session).await;
             return true;
         }
@@ -1390,29 +1708,12 @@ impl Host {
                 remaining.as_secs_f64()
             );
             reject_unauthorized(session, &detail).await;
-            self.emit(HostEvent::PairFailed { detail });
+            self.pair_error(detail);
             return false;
         }
-
-        let mut exporter = [0_u8; EXPORTER_BYTES];
-        if let Err(error) =
-            session.export_keying_material(EXPORTER_LABEL, EXPORTER_CONTEXT, &mut exporter)
-        {
-            self.error(&error);
+        let Some(code) = self.derive_pair_code(session) else {
             session.close();
             return false;
-        }
-        let code = match derive_short_code(
-            &exporter,
-            session.local_public_key(),
-            session.peer_public_key(),
-        ) {
-            Ok(code) => code,
-            Err(error) => {
-                self.error(&error);
-                session.close();
-                return false;
-            }
         };
         self.emit(HostEvent::PairCode {
             peer,
@@ -1420,25 +1721,99 @@ impl Host {
             code: code.as_text(),
         });
 
+        // 等待本机确认时也读对端消息：对端拒绝 / 请求超时会立即结束，
+        // 不必等到本机点确认后才在下一步发现连接已经关闭。
+        //
+        // 对端可能先确认（它的 `PairConfirm` 先到）：先存下派生值，等本机
+        // 确认后再发送本端确认并比对，不能把这条消息当成协议错误丢弃。
+        let local_hash = code.to_digest();
+        let mut peer_confirm: Option<Digest> = None;
+        let deadline = tokio::time::Instant::now() + PAIR_DECISION_TIMEOUT;
+        let mut incoming = Box::pin(session.recv_message());
         let accept = loop {
-            match self.commands.recv().await {
-                Some(HostCommand::PairRespond { accept }) => break accept,
-                Some(HostCommand::CancelPair) | None => break false,
-                Some(HostCommand::Shutdown) => {
-                    self.stop = true;
-                    break false;
+            tokio::select! {
+                command = self.commands.recv() => match command {
+                    Some(HostCommand::PairRespond { accept }) => break accept,
+                    Some(HostCommand::CancelPair) | None => break false,
+                    Some(HostCommand::Shutdown) => {
+                        self.stop = true;
+                        break false;
+                    }
+                    Some(HostCommand::Connect { .. } | HostCommand::Pair { .. }) => {
+                        self.error_detail("正在配对；请先完成或取消");
+                    }
+                    Some(command) => self.handle_local(command),
+                },
+                message = &mut incoming, if peer_confirm.is_none() => match message {
+                    Ok(Msg::PairConfirm(confirm)) => {
+                        if confirm.code_hash != local_hash {
+                            let state = self.gate.record_failure(peer, Instant::now());
+                            let detail = mismatch_detail(state);
+                            reject_unauthorized(session, &detail).await;
+                            self.pair_error(detail);
+                            return false;
+                        }
+                        peer_confirm = Some(confirm.code_hash);
+                    }
+                    Ok(Msg::Fault(fault)) => {
+                        drop(incoming);
+                        if matches!(fault.code, FaultCode::Unauthorized | FaultCode::Aborted) {
+                            self.gate.record_failure(peer, Instant::now());
+                        }
+                        session.close();
+                        self.pair_error(peer_fault_detail(&fault));
+                        return false;
+                    }
+                    Ok(other) => {
+                        drop(incoming);
+                        session.close();
+                        self.pair_error(format!("配对期望短码确认，收到 {}", other.kind()));
+                        return false;
+                    }
+                    Err(error) => {
+                        drop(incoming);
+                        session.close();
+                        self.pair_error(error.to_string());
+                        return false;
+                    }
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    drop(incoming);
+                    close_with(session, FaultCode::Aborted, "等待本机确认超时").await;
+                    self.pair_error("等待本机确认超时");
+                    return false;
                 }
-                Some(_) => {}
             }
         };
+        drop(incoming);
         if !accept {
             close_with(session, FaultCode::Aborted, "用户在配对确认时取消").await;
-            self.emit(HostEvent::PairFailed {
-                detail: "配对已取消".to_owned(),
-            });
+            self.pair_error("配对已取消");
             return false;
         }
 
+        match self
+            .exchange_pair_confirm(session, info, code, peer_confirm)
+            .await
+        {
+            Ok(()) => true,
+            Err(detail) => {
+                self.pair_error(detail);
+                false
+            }
+        }
+    }
+
+    /// 收发 `PairConfirm` 并写入信任库；两端共用同一份实现。
+    async fn exchange_pair_confirm(
+        &mut self,
+        session: &Session,
+        info: &SessionInfo,
+        code: ShortCode,
+        peer_confirm: Option<Digest>,
+    ) -> std::result::Result<(), String> {
+        let peer = info.peer_device_id;
+        let name = info.peer_name.to_string();
         let local_hash = code.to_digest();
         if let Err(error) = session
             .send_message(&Msg::PairConfirm(PairConfirm {
@@ -1446,25 +1821,26 @@ impl Host {
             }))
             .await
         {
-            self.error(&error);
             session.close();
-            return false;
+            return Err(format!("发送配对确认失败：{error}"));
         }
 
-        let peer_message =
-            match tokio::time::timeout(Duration::from_secs(120), session.recv_message()).await {
-                Ok(Ok(message)) => message,
-                Ok(Err(error)) => {
-                    self.error(&error);
-                    session.close();
-                    return false;
+        let peer_message = match peer_confirm {
+            Some(code_hash) => Msg::PairConfirm(PairConfirm { code_hash }),
+            None => {
+                match tokio::time::timeout(PAIR_CONFIRM_TIMEOUT, session.recv_message()).await {
+                    Ok(Ok(message)) => message,
+                    Ok(Err(error)) => {
+                        session.close();
+                        return Err(format!("等待对端配对确认失败：{error}"));
+                    }
+                    Err(_) => {
+                        session.close();
+                        return Err("等待对端配对确认超时".to_owned());
+                    }
                 }
-                Err(_) => {
-                    self.error_detail("等待对端配对确认超时");
-                    session.close();
-                    return false;
-                }
-            };
+            }
+        };
 
         match peer_message {
             Msg::PairConfirm(confirm) if confirm.code_hash == local_hash => {
@@ -1475,49 +1851,153 @@ impl Host {
                         .store_mut()
                         .pair_device(&new_device(info, now), &addr, now)
                 {
-                    self.error(&error);
-                    session.close();
-                    return false;
+                    return Err(format!("写入信任库失败：{error}"));
                 }
                 self.gate.record_success(peer);
                 if let Err(error) = self.engine.ensure_share_mappings() {
                     self.error(&error);
                 }
-                self.emit(HostEvent::Paired { peer, name });
+                self.emit(HostEvent::Paired {
+                    peer,
+                    name,
+                    initiator: session.local_side() == Side::Client,
+                });
                 self.emit_trusted();
                 finish_session(session).await;
                 self.emit_mappings();
                 self.emit_shares();
-                true
+                Ok(())
             }
             Msg::PairConfirm(_) => {
                 let state = self.gate.record_failure(peer, Instant::now());
-                let detail = match state {
-                    GateState::Cooling { remaining, .. } => format!(
-                        "短码不一致，配对被拒绝；冷却 {:.0} 秒",
-                        remaining.as_secs_f64()
-                    ),
-                    GateState::Ready => "短码不一致，配对被拒绝".to_owned(),
-                };
+                let detail = mismatch_detail(state);
                 reject_unauthorized(session, &detail).await;
-                self.emit(HostEvent::PairFailed { detail });
-                false
+                Err(detail)
             }
             Msg::Fault(fault) => {
-                if fault.code == FaultCode::Unauthorized {
+                if matches!(fault.code, FaultCode::Unauthorized | FaultCode::Aborted) {
                     self.gate.record_failure(peer, Instant::now());
                 }
                 session.close();
-                self.emit(HostEvent::PairFailed {
-                    detail: format!("对端拒绝：{}", fault.detail),
-                });
-                false
+                Err(peer_fault_detail(&fault))
             }
             other => {
                 session.close();
-                self.error_detail(&format!("配对期望 PairConfirm，收到 {}", other.kind()));
-                false
+                Err(format!("配对期望 PairConfirm，收到 {}", other.kind()))
             }
+        }
+    }
+
+    /// 从当前连接派生短码；失败时直接发 `PairFailed`，调用方负责关闭连接。
+    fn derive_pair_code(&mut self, session: &Session) -> Option<ShortCode> {
+        let mut exporter = [0_u8; EXPORTER_BYTES];
+        if let Err(error) =
+            session.export_keying_material(EXPORTER_LABEL, EXPORTER_CONTEXT, &mut exporter)
+        {
+            self.pair_error(format!("导出配对短码失败：{error}"));
+            return None;
+        }
+        match derive_short_code(
+            &exporter,
+            session.local_public_key(),
+            session.peer_public_key(),
+        ) {
+            Ok(code) => Some(code),
+            Err(error) => {
+                self.pair_error(format!("派生配对短码失败：{error}"));
+                None
+            }
+        }
+    }
+
+    /// 未配对入站连接：登记待处理请求并发事件，立即返回主循环。
+    async fn begin_inbound_pair(&mut self, session: Session, info: SessionInfo) {
+        let peer = info.peer_device_id;
+        let name = info.peer_name.to_string();
+        if self.is_trusted(peer) {
+            self.emit(HostEvent::Paired {
+                peer,
+                name,
+                initiator: session.local_side() == Side::Client,
+            });
+            finish_session(&session).await;
+            return;
+        }
+        if let GateState::Cooling { remaining, stage } = self.gate.state(peer, Instant::now()) {
+            let detail = format!(
+                "配对失败次数过多（第 {stage} 次冷却），请 {:.0} 秒后重试",
+                remaining.as_secs_f64()
+            );
+            reject_unauthorized(&session, &detail).await;
+            return;
+        }
+        if self
+            .pending_pair
+            .as_ref()
+            .is_some_and(|pending| pending.info.peer_device_id != peer)
+        {
+            close_with(&session, FaultCode::Busy, "正在处理另一配对请求").await;
+            return;
+        }
+        // 同一对端重试：替换旧请求，避免界面残留过期短码。
+        if let Some(old) = self.pending_pair.take() {
+            old.session.close();
+        }
+        let Some(code) = self.derive_pair_code(&session) else {
+            session.close();
+            return;
+        };
+
+        let id = self.next_pending_id;
+        self.next_pending_id = self.next_pending_id.wrapping_add(1).max(1);
+        let deadline = Instant::now() + self.pair_request_ttl;
+        let closed = session.closed();
+        let closed_tx = self.pair_closed_tx.clone();
+        tokio::spawn(async move {
+            closed.await;
+            let _ = closed_tx.send(id);
+        });
+        self.pending_pair = Some(PendingPair {
+            id,
+            session,
+            info,
+            code,
+            deadline,
+        });
+        self.emit(HostEvent::PairRequest {
+            peer,
+            name,
+            code: code.as_text(),
+        });
+    }
+
+    /// 界面接受 / 拒绝待处理请求。
+    async fn respond_pending_pair(&mut self, accept: bool) {
+        let Some(pending) = self.pending_pair.take() else {
+            return;
+        };
+        let peer = pending.info.peer_device_id;
+        if !accept {
+            close_with(&pending.session, FaultCode::Aborted, "配对请求被拒绝").await;
+            pending.session.close();
+            self.gate.record_failure(peer, Instant::now());
+            self.emit(HostEvent::PairRequestClosed {
+                peer,
+                detail: "已拒绝配对请求".to_owned(),
+            });
+            return;
+        }
+
+        let result = self
+            .exchange_pair_confirm(&pending.session, &pending.info, pending.code, None)
+            .await;
+        pending.session.close();
+        if let Err(detail) = result {
+            self.emit(HostEvent::PairRequestClosed {
+                peer,
+                detail: detail.clone(),
+            });
+            self.pair_error(detail);
         }
     }
 
@@ -1712,6 +2192,13 @@ impl Host {
             detail: detail.to_owned(),
         });
     }
+
+    /// 配对失败统一走 `PairFailed`，让界面关闭配对浮层并给出可读原因。
+    fn pair_error(&mut self, detail: impl Into<String>) {
+        self.emit(HostEvent::PairFailed {
+            detail: detail.into(),
+        });
+    }
 }
 
 async fn next_discovery(
@@ -1720,6 +2207,51 @@ async fn next_discovery(
     match discovery {
         Some(discovery) => Some(discovery.next().await),
         None => std::future::pending().await,
+    }
+}
+
+/// 主动配对的一端：拨号 + 对称握手 + 目标校验。
+async fn dial_for_pair(
+    endpoint: Arc<PeerEndpoint>,
+    addr: SocketAddr,
+    target: HostTarget,
+) -> std::result::Result<(Session, SessionInfo), String> {
+    let session = tokio::time::timeout(PAIR_CONNECT_TIMEOUT, endpoint.dial(addr, None))
+        .await
+        .map_err(|_| "连接对端超时".to_owned())?
+        .map_err(|error| error.to_string())?;
+    let info = tokio::time::timeout(PAIR_CONNECT_TIMEOUT, session.establish(None))
+        .await
+        .map_err(|_| "对端握手超时；请让对方稍后重试".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !target_matches(&target, &session, &info) {
+        session.close();
+        return Err("对端设备与目标不符".to_owned());
+    }
+    Ok((session, info))
+}
+
+/// 入站连接是否就是本次配对的目标（发现前缀或直连地址）。
+fn target_matches(target: &HostTarget, session: &Session, info: &SessionInfo) -> bool {
+    match target {
+        HostTarget::Direct(addr) => session.remote_address().ip() == addr.ip(),
+        HostTarget::DevicePrefix(prefix) => &info.peer_device_id.as_bytes()[..8] == prefix,
+    }
+}
+
+fn close_pair(pair: Option<(Session, SessionInfo)>) {
+    if let Some((session, _)) = pair {
+        session.close();
+    }
+}
+
+/// 有截止时间时等待到期，没有待处理请求时永远挂起（不占用定时器）。
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -1977,6 +2509,25 @@ fn is_connection_closed(error: &EngineError) -> bool {
         error,
         EngineError::Transport(TransportError::Read { .. } | TransportError::ConnectionLost { .. })
     )
+}
+
+fn peer_fault_detail(fault: &Fault) -> String {
+    let prefix = if fault.code == FaultCode::Busy {
+        "对端忙"
+    } else {
+        "对端拒绝"
+    };
+    format!("{prefix}：{}", fault.detail)
+}
+
+fn mismatch_detail(state: GateState) -> String {
+    match state {
+        GateState::Cooling { remaining, .. } => format!(
+            "短码不一致，配对被拒绝；冷却 {:.0} 秒",
+            remaining.as_secs_f64()
+        ),
+        GateState::Ready => "短码不一致，配对被拒绝".to_owned(),
+    }
 }
 
 async fn reject_unauthorized(session: &Session, detail: &str) {

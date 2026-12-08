@@ -36,20 +36,18 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn host(data_dir: &Path, name: &str) -> HostHandle {
+    host_with_ttl(data_dir, name, Duration::from_secs(60))
+}
+
+fn host_with_ttl(data_dir: &Path, name: &str, pair_request_ttl: Duration) -> HostHandle {
     HostHandle::spawn(HostConfig {
         data_dir: data_dir.to_path_buf(),
         peer_name: PeerName::new(name).unwrap(),
         listen: "127.0.0.1:0".parse().unwrap(),
         discovery: false,
+        pair_request_ttl,
     })
     .unwrap()
-}
-
-async fn next(handle: &mut HostHandle) -> HostEvent {
-    tokio::time::timeout(Duration::from_secs(15), handle.next_event())
-        .await
-        .expect("等待宿主事件超时")
-        .expect("宿主已停止")
 }
 
 async fn wait_for(
@@ -58,7 +56,10 @@ async fn wait_for(
     predicate: impl Fn(&HostEvent) -> bool,
 ) -> HostEvent {
     loop {
-        let event = next(handle).await;
+        let event = tokio::time::timeout(Duration::from_secs(15), handle.next_event())
+            .await
+            .unwrap_or_else(|_| panic!("等待 {label} 超时"))
+            .expect("宿主已停止");
         if predicate(&event) {
             return event;
         }
@@ -77,23 +78,24 @@ fn mappings(event: &HostEvent) -> Option<&[MappingView]> {
 
 async fn pair(a: &mut HostHandle, b: &mut HostHandle) {
     let a_addr = a.listen_addr();
-    a.send(HostCommand::Pair { target: None });
+    // A 无需任何“等待配对”命令：未配对入站连接直接登记为待处理请求。
     b.send(HostCommand::Pair {
-        target: Some(HostTarget::Direct(a_addr)),
+        target: HostTarget::Direct(a_addr),
     });
 
-    let code_a = wait_for(a, "A 的短码", |event| {
-        matches!(event, HostEvent::PairCode { .. })
+    let request = wait_for(a, "A 的配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
     })
     .await;
+    let HostEvent::PairRequest { code: code_a, .. } = request else {
+        unreachable!();
+    };
     let code_b = wait_for(b, "B 的短码", |event| {
         matches!(event, HostEvent::PairCode { .. })
     })
     .await;
-    let (HostEvent::PairCode { code: code_a, .. }, HostEvent::PairCode { code: code_b, .. }) =
-        (code_a, code_b)
-    else {
-        panic!("两端都应收到短码");
+    let HostEvent::PairCode { code: code_b, .. } = code_b else {
+        unreachable!();
     };
     assert_eq!(code_a, code_b, "同一条连接派生的短码必须一致");
 
@@ -824,4 +826,404 @@ async fn conflict_choices_round_trip_through_the_channel() {
     let _ = fs::remove_dir_all(&b_data);
     let _ = fs::remove_dir_all(&a_root);
     let _ = fs::remove_dir_all(&b_root);
+}
+
+async fn ready(handle: &mut HostHandle) {
+    wait_for(handle, "就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+}
+
+async fn start_request(requester: &mut HostHandle, target: &mut HostHandle) -> String {
+    requester.send(HostCommand::Pair {
+        target: HostTarget::Direct(target.listen_addr()),
+    });
+    let request = wait_for(target, "配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
+    })
+    .await;
+    let HostEvent::PairRequest { code, .. } = request else {
+        unreachable!();
+    };
+    let code_b = wait_for(requester, "发起方短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { code: code_b, .. } = code_b else {
+        unreachable!();
+    };
+    assert_eq!(code, code_b, "同一连接的短码必须一致");
+    code
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declined_pair_request_closes_both_sides() {
+    let a_data = temp_dir("decline-a");
+    let b_data = temp_dir("decline-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    start_request(&mut b, &mut a).await;
+    a.send(HostCommand::PairRespond { accept: false });
+
+    let closed = wait_for(&mut a, "请求关闭", |event| {
+        matches!(event, HostEvent::PairRequestClosed { .. })
+    })
+    .await;
+    let HostEvent::PairRequestClosed { detail, .. } = closed else {
+        unreachable!();
+    };
+    assert!(detail.contains("拒绝"), "详情应说明拒绝：{detail}");
+
+    let failed = wait_for(&mut b, "配对失败", |event| {
+        matches!(event, HostEvent::PairFailed { .. })
+    })
+    .await;
+    let HostEvent::PairFailed { detail } = failed else {
+        unreachable!();
+    };
+    assert!(detail.contains("拒绝"), "发起方应看到拒绝原因：{detail}");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_request_expires_and_notifies_both_sides() {
+    let a_data = temp_dir("expire-a");
+    let b_data = temp_dir("expire-b");
+    let mut a = host_with_ttl(&a_data, "a", Duration::from_millis(500));
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    start_request(&mut b, &mut a).await;
+
+    let closed = wait_for(&mut a, "请求超时", |event| {
+        matches!(event, HostEvent::PairRequestClosed { .. })
+    })
+    .await;
+    let HostEvent::PairRequestClosed { detail, .. } = closed else {
+        unreachable!();
+    };
+    assert!(detail.contains("超时"), "详情应说明超时：{detail}");
+
+    let failed = wait_for(&mut b, "配对失败", |event| {
+        matches!(event, HostEvent::PairFailed { .. })
+    })
+    .await;
+    let HostEvent::PairFailed { detail } = failed else {
+        unreachable!();
+    };
+    assert!(detail.contains("超时"), "发起方应看到超时原因：{detail}");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn second_pair_request_is_busy_while_one_pending() {
+    let a_data = temp_dir("busy-a");
+    let b_data = temp_dir("busy-b");
+    let c_data = temp_dir("busy-c");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    let mut c = host(&c_data, "c");
+    ready(&mut a).await;
+    ready(&mut b).await;
+    ready(&mut c).await;
+
+    start_request(&mut a, &mut b).await;
+
+    c.send(HostCommand::Pair {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    let failed = wait_for(&mut c, "第二个请求被拒", |event| {
+        matches!(event, HostEvent::PairFailed { .. })
+    })
+    .await;
+    let HostEvent::PairFailed { detail } = failed else {
+        unreachable!();
+    };
+    assert!(
+        detail.contains("另一配对请求"),
+        "应明确告知正在处理其他请求：{detail}"
+    );
+
+    drop(a);
+    drop(b);
+    drop(c);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&c_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_commands_work_while_pair_request_pending() {
+    let a_data = temp_dir("pending-local-a");
+    let b_data = temp_dir("pending-local-b");
+    let root = temp_dir("pending-local-root");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    start_request(&mut a, &mut b).await;
+
+    // 待处理请求不能阻塞本机命令。
+    b.send(HostCommand::CreateShare {
+        root: root.clone(),
+        name: "pending-local".to_owned(),
+    });
+    let event = wait_for(
+        &mut b,
+        "待处理期间创建共享",
+        |event| matches!(event, HostEvent::Shares(shares) if !shares.is_empty()),
+    )
+    .await;
+    assert!(matches!(event, HostEvent::Shares(_)));
+
+    b.send(HostCommand::PairRespond { accept: false });
+    wait_for(&mut b, "请求关闭", |event| {
+        matches!(event, HostEvent::PairRequestClosed { .. })
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_request_closes_when_requester_cancels() {
+    let a_data = temp_dir("cancel-a");
+    let b_data = temp_dir("cancel-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    start_request(&mut b, &mut a).await;
+    b.send(HostCommand::CancelPair);
+
+    let failed = wait_for(&mut b, "配对取消", |event| {
+        matches!(event, HostEvent::PairFailed { .. })
+    })
+    .await;
+    let HostEvent::PairFailed { detail } = failed else {
+        unreachable!();
+    };
+    assert!(detail.contains("取消"), "发起方应看到取消：{detail}");
+
+    let closed = wait_for(&mut a, "请求关闭", |event| {
+        matches!(event, HostEvent::PairRequestClosed { .. })
+    })
+    .await;
+    let HostEvent::PairRequestClosed { detail, .. } = closed else {
+        unreachable!();
+    };
+    assert!(
+        detail.contains("取消") || detail.contains("断开"),
+        "被动方应及时释放请求：{detail}"
+    );
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_side_can_confirm_before_active_side() {
+    let a_data = temp_dir("early-confirm-a");
+    let b_data = temp_dir("early-confirm-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    start_request(&mut b, &mut a).await;
+
+    // 被动端先确认并发送 PairConfirm；主动端此时还在等待本机确认。
+    a.send(HostCommand::PairRespond { accept: true });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    b.send(HostCommand::PairRespond { accept: true });
+
+    wait_for(&mut a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pairing_request_during_session_is_rejected_busy() {
+    let a_data = temp_dir("busy-session-a");
+    let b_data = temp_dir("busy-session-b");
+    let c_data = temp_dir("busy-session-c");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    let mut c = host(&c_data, "c");
+    ready(&mut a).await;
+    ready(&mut b).await;
+    ready(&mut c).await;
+
+    pair(&mut a, &mut b).await;
+
+    // B 主动连上 A，A 处于入站服务；此时 C 的配对请求应被快速拒绝，而不是挂起。
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(
+        &mut a,
+        "A 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
+
+    c.send(HostCommand::Pair {
+        target: HostTarget::Direct(a.listen_addr()),
+    });
+    let failed = wait_for(&mut c, "会话期间配对被拒", |event| {
+        matches!(event, HostEvent::PairFailed { .. })
+    })
+    .await;
+    let HostEvent::PairFailed { detail } = failed else {
+        unreachable!();
+    };
+    assert!(
+        detail.contains("当前已有会话"),
+        "应告知对端当前忙：{detail}"
+    );
+
+    drop(a);
+    drop(b);
+    drop(c);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&c_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_pair_attempts_converge_on_one_connection() {
+    let a_data = temp_dir("simultaneous-a");
+    let b_data = temp_dir("simultaneous-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    a.send(HostCommand::Pair {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    b.send(HostCommand::Pair {
+        target: HostTarget::Direct(a.listen_addr()),
+    });
+
+    let code_a = wait_for(&mut a, "A 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let code_b = wait_for(&mut b, "B 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let (HostEvent::PairCode { code: code_a, .. }, HostEvent::PairCode { code: code_b, .. }) =
+        (code_a, code_b)
+    else {
+        unreachable!();
+    };
+    assert_eq!(code_a, code_b, "同时发起时必须收敛到同一条连接");
+
+    a.send(HostCommand::PairRespond { accept: true });
+    b.send(HostCommand::PairRespond { accept: true });
+    let paired_a = wait_for(&mut a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let paired_b = wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let (HostEvent::Paired { initiator: ia, .. }, HostEvent::Paired { initiator: ib, .. }) =
+        (paired_a, paired_b)
+    else {
+        unreachable!();
+    };
+    assert!(ia ^ ib, "同一条连接上只有 client 一侧应标记为 initiator");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_pair_reuses_pending_request_from_same_peer() {
+    let a_data = temp_dir("seed-pending-a");
+    let b_data = temp_dir("seed-pending-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    // B 先发起，A 先收到请求（入站连接已建立）。
+    b.send(HostCommand::Pair {
+        target: HostTarget::Direct(a.listen_addr()),
+    });
+    wait_for(&mut a, "A 的配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
+    })
+    .await;
+    let code_b = wait_for(&mut b, "B 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { code: code_b, .. } = code_b else {
+        unreachable!();
+    };
+
+    // A 随后也点同一设备：应复用待处理连接，而不是取消它。
+    a.send(HostCommand::Pair {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    let code_a = wait_for(&mut a, "A 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { code: code_a, .. } = code_a else {
+        unreachable!();
+    };
+    assert_eq!(code_a, code_b, "复用待处理连接后短码必须一致");
+
+    a.send(HostCommand::PairRespond { accept: true });
+    b.send(HostCommand::PairRespond { accept: true });
+    wait_for(&mut a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
 }

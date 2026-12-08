@@ -23,6 +23,12 @@ export struct PeerRow {
     state: string,
 }
 
+export struct PairRequestRow {
+    prefix: string,
+    title: string,
+    code: string,
+}
+
 export struct TrustedRow {
     prefix: string,
     title: string,
@@ -148,6 +154,7 @@ component Sidebar inherits Rectangle {
     in property <bool> collapsed;
     in property <int> device-count;
     in property <int> pending-count;
+    in property <int> pair-request-count;
     in property <int> published-count;
     in property <int> trash-count;
     in property <bool> connected;
@@ -231,8 +238,10 @@ component Sidebar inherits Rectangle {
             icon-name: "device";
             selected: root.tab == 0;
             collapsed: root.collapsed;
-            badge: root.pending-count > 0 ? "待接受 \{root.pending-count}" : "\{root.device-count}";
-            badge-tone: root.pending-count > 0 ? 3 : 0;
+            badge: root.pair-request-count > 0 ? "请求 \{root.pair-request-count}"
+                : root.pending-count > 0 ? "待接受 \{root.pending-count}"
+                : "\{root.device-count}";
+            badge-tone: root.pair-request-count > 0 || root.pending-count > 0 ? 3 : 0;
             clicked => { root.switch-tab(0); }
             navigate(delta) => { root.switch-tab(root.step(delta)); }
         }
@@ -436,6 +445,9 @@ export component MainWindow inherits Window {
     in property <float> repaint-pulse: 0.0;
 
     in property <[PeerRow]> peers;
+    in property <[PairRequestRow]> pair-requests;
+    in property <int> pair-request-count: 0;
+    in property <bool> pair-request-busy: false;
     in property <[TrustedRow]> trusted;
 
     // 页签：0 = 设备，1 = 本机，3 = 回收站；2 保留为空号。
@@ -566,7 +578,6 @@ export component MainWindow inherits Window {
     in property <string> pair-code: "";
     in property <string> pair-hint: "";
     in property <bool> pair-busy: false;
-    in property <bool> pair-wait-mode: false;
     in property <bool> pair-cancelling: false;
 
     // 目录选择器（Android / 测试后端走内置浏览器；桌面走系统对话框）。
@@ -584,8 +595,8 @@ export component MainWindow inherits Window {
     callback connect-peer(prefix: string, title: string);
     callback connect-trusted(prefix: string, addr: string, title: string);
     callback pair-peer(prefix: string, title: string);
-    callback wait-pair();
     callback pair-respond(accept: bool);
+    callback open-pair-requests();
     callback pair-cancel();
     callback disconnect();
     callback switch-tab(index: int);
@@ -632,6 +643,7 @@ export component MainWindow inherits Window {
             collapsed: root.narrow;
             device-count: root.trusted.length;
             pending-count: root.pending-count;
+            pair-request-count: root.pair-request-count;
             published-count: root.published.length;
             trash-count: root.trash.length;
             connected: root.connected;
@@ -770,6 +782,27 @@ export component MainWindow inherits Window {
                         text: root.status;
                         tone: root.status-error ? 3 : root.status-kind;
                         horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            // 入站配对请求只提示，不弹配对浮层；分类与接受动作在「添加设备」内。
+            if root.pair-request-count > 0 : Rectangle {
+                background: Theme.background;
+                HorizontalBox {
+                    width: min(parent.width, Theme.content-max-width);
+                    x: (parent.width - self.width) / 2;
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: Theme.space-2;
+                    padding-bottom: 0px;
+
+                    Notice {
+                        text: "有 \{root.pair-request-count} 个配对请求；打开「添加设备」核对短码后接受。";
+                        tone: 2;
+                        action-text: "查看";
+                        horizontal-stretch: 1;
+                        action => { root.open-pair-requests(); }
                     }
                 }
             }
@@ -2095,7 +2128,10 @@ export component MainWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(parent.width - 32px, 720px);
-            height: min(parent.height - 40px, root.peers.length == 0 ? 360px : (root.peers.length <= 2 ? 480px : 640px));
+            height: min(parent.height - 40px,
+                360px
+                + (root.pair-requests.length > 0 ? 168px : 0px)
+                + (root.peers.length == 0 ? 0px : (root.peers.length <= 2 ? 120px : 280px)));
             background: Theme.surface;
             border-width: 1px;
             border-color: Theme.border;
@@ -2126,12 +2162,6 @@ export component MainWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         AppButton {
-                            text: "开始配对";
-                            small: true;
-                            enabled: root.actions-enabled;
-                            clicked => { root.wait_pair(); }
-                        }
-                        AppButton {
                             text: "关闭";
                             small: true;
                             ghost: true;
@@ -2155,11 +2185,111 @@ export component MainWindow inherits Window {
                         action => { root.disconnect(); }
                     }
 
-                    if root.peers.length == 0 : EmptyState {
+                    if root.pair-requests.length > 0 : VerticalBox {
+                        spacing: Theme.space-2;
+                        HorizontalBox {
+                            spacing: Theme.space-2;
+                            Text {
+                                text: "配对请求";
+                                font-size: Theme.font-title;
+                                font-weight: 600;
+                                color: Theme.text;
+                                horizontal-stretch: 1;
+                            }
+                            Badge {
+                                text: "\{root.pair-requests.length}";
+                                tone: 3;
+                            }
+                        }
+                        for request in root.pair-requests : Card {
+                            width: 100%;
+                            min-height: 104px;
+                            VerticalBox {
+                                padding: Theme.space-3;
+                                spacing: Theme.space-2;
+                                HorizontalBox {
+                                    spacing: Theme.space-3;
+                                    cross-axis-alignment: center;
+                                    Rectangle {
+                                        width: 40px;
+                                        height: 40px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.warning-soft;
+                                        Icon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "device";
+                                            size: 20px;
+                                            color: Theme.warning;
+                                        }
+                                    }
+                                    VerticalBox {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: request.title;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "设备 " + request.prefix;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-secondary;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "短码 " + request.code;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                                HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    alignment: end;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    AppButton {
+                                        text: "拒绝";
+                                        small: true;
+                                        ghost: true;
+                                        enabled: root.actions-enabled && !root.pair-request-busy;
+                                        clicked => { root.pair-respond(false); }
+                                    }
+                                    AppButton {
+                                        text: "短码一致，接受";
+                                        small: true;
+                                        primary: true;
+                                        enabled: root.actions-enabled && !root.pair-request-busy;
+                                        clicked => { root.pair-respond(true); }
+                                    }
+                                }
+                                if root.pair-request-busy : Text {
+                                    text: "正在等待对端确认……";
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-secondary;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.pair-requests.length > 0 && root.peers.length > 0 : Divider { }
+
+                    if root.peers.length > 0 : Text {
+                        text: "附近设备";
+                        vertical-stretch: 0;
+                        font-size: Theme.font-small;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                    }
+
+                    if root.peers.length == 0 && root.pair-requests.length == 0 : EmptyState {
                         vertical-stretch: 1;
                         icon-name: "search";
                         title: "正在搜索附近设备…";
-                        body: "让另一台设备在同一 WiFi 下运行 LocalSync，或让对方点「开始配对」后在这里连接。";
+                        body: "让另一台设备在同一 WiFi 下运行 LocalSync；对方点击你的设备后，这里会出现配对请求。";
                     }
 
                     if root.peers.length > 0 : ListView {
@@ -2324,7 +2454,7 @@ export component MainWindow inherits Window {
                     }
 
                     Text {
-                        text: "两端显示相同的 6 位短码后，各自确认。不一致时务必取消。";
+                        text: "两端显示相同的 6 位短码后各自确认；对方需要在「添加设备」中接受请求。不一致时务必取消。";
                         vertical-stretch: 0;
                         color: Theme.text-secondary;
                         font-size: Theme.font-small;

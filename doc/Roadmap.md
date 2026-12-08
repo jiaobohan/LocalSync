@@ -137,8 +137,11 @@
 | M7d | 映射管理 / 授权、差异预演视图、同步进度 | M7c | 功能完成（2026-12-05）；同上 |
 | M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 本机 A+B 验收通过；Debian 双机完整重跑待执行 |
 | M7f | 视觉与交互打磨：主题、状态设计、中文排版、高 DPI、深色模式 | M7e | 实现完成（2026-12-06）；系统内视觉清单待执行 |
+| M7n | 入站配对请求常驻化与同时配对仲裁 | M7m | 实现完成（2026-12-07） |
 
-**当前状态（2026-12-07）**：三页设备中心成形——设备页（持久信任库列表、设备详情、添加设备子窗口）、本机页（身份 + 共享目录）、回收站页；桌面左侧导航（窄窗口收成图标栏）、移动端底部导航与单栏；映射支持创建 / 接受 / 撤销 / 修改本机目录（`ChangeMappingRoot`）；本地共享目录以 `shares` 保存，先于配对和连接存在，断开不消失；共享目录带展示名（默认本机路径），接收端只看到名称；当前自动对全部已配对设备可见，新配对自动补齐映射，共享项增删改同步全部物化映射；同步模式由接收端在接受时本地选择，创建端不再下发；只有预演与执行要求本机主动连接；预演（筛选、虚拟化列表、桌面内联冲突、严格删除确认）、执行进度与终局、冲突三选项、回收站恢复均可用；宽屏内容列上限 1200px，最大与最小窗口尺寸稳定。M7g–M7m 是 M7f 之后的界面迭代，逐轮记录见提交 `8e8feca` / `4ec01b6` / `6127b25`。证据：`m7_host::local_mapping_commands_work_during_inbound_service`、`m7_host::local_shares_exist_without_peers_and_follow_new_pairings`、`store::mappings::same_root_maps_all_peers_to_one_share`、`store::mappings::share_root_change_revoke_and_delete_reach_all_mappings`、`ui::inbound_service_keeps_local_actions_and_connection_status`、`ui::disconnect_keeps_local_shared_directories_manageable`、`proto::codec::every_variant_roundtrips_through_a_frame`。
+**当前状态（2026-12-07）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接。未完成项见阻塞项。
+
+**M7n 证据**：`cargo test --workspace --offline` 384 passed / 0 failed / 4 ignored；`cargo test -p localsync-engine --test m7_host --offline` 16 passed；`cargo test -p localsync-ui --offline` 57 passed / 3 ignored。关键用例：`m7_host::simultaneous_pair_attempts_converge_on_one_connection`、`m7_host::active_pair_reuses_pending_request_from_same_peer`、`ui::pair_request_only_hints_and_groups_into_add_device_list`、`ui::server_side_of_simultaneous_pairing_does_not_auto_connect`；历史证据见提交说明。
 
 **契约**：命令 / 事件通道见 `doc/Design.md` 第五节，`Prepared` 会话态见 `doc/StateMachine.md` 第六节，修改映射本机目录的清缓存与迁移见 `doc/Database.md`。
 
@@ -146,7 +149,7 @@
 
 1. **M7e Debian 双机重跑**：Secret Service / X11 / Wayland / ufw / 跨机 mDNS，以及完整流程（发现 → 配对 → 映射 → 严格删除 → 冲突 → 回收站 → 反向同步）；
 2. **M7f 系统内视觉清单**：Debian X11 + Wayland 一轮、Windows 真实 150% / 200% 缩放、系统深色模式、字体缺失回退；清单见 `doc/Dev.md` 第十一节；
-3. **已知功能缺口**：执行期间不可取消；原生标题栏关闭事件在 Slint 1.18 无回调，可能绕过退出确认；解除配对 / 自动重连 / 历史记录本轮不做；窄窗口导航文字只靠 Tooltip；Android 返回键未关闭发现子窗口。
+3. **已知功能缺口**：执行期间不可取消；原生标题栏关闭事件在 Slint 1.18 无回调，可能绕过退出确认；解除配对 / 自动重连 / 历史记录本轮不做；窄窗口导航文字只靠 Tooltip；Android 返回键未关闭发现子窗口；会话中或本机正在配对其他设备时，配对请求回 `Busy`；极端丢包下同时发起仍可能各选一条连接，重试即可。
 
 ### M8 Android（L，进行中：2026-12-06）
 

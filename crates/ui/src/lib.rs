@@ -37,8 +37,8 @@ mod generated {
 }
 
 use generated::{
-    ConflictRow, DirRow, MainWindow, MappingRow, PeerRow, PreviewRow, SummaryStat, TrashRow,
-    TrustedRow,
+    ConflictRow, DirRow, MainWindow, MappingRow, PairRequestRow, PeerRow, PreviewRow, SummaryStat,
+    TrashRow, TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
@@ -97,6 +97,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         peer_name: PeerName::new(default_peer_name())?,
         listen: LISTEN_ADDR.parse()?,
         discovery: true,
+        pair_request_ttl: Duration::from_secs(60),
     };
     let host = Rc::new(RefCell::new(HostHandle::spawn(config)?));
 
@@ -106,6 +107,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let state = Rc::new(RefCell::new(UiState::default()));
     let models = Models::new();
     window.set_peers(ModelRc::from(Rc::clone(&models.peers)));
+    window.set_pair_requests(ModelRc::from(Rc::clone(&models.pair_requests)));
     window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
     window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
     window.set_published(ModelRc::from(Rc::clone(&models.published)));
@@ -195,6 +197,17 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 };
                 apply_event(&window, &mut state.borrow_mut(), &models, event);
+            }
+            let auto_connect = state.borrow_mut().pending_auto_connect.take();
+            if let Some(target) = auto_connect {
+                if host.borrow().send(HostCommand::Connect { target }) {
+                    window.set_connecting(true);
+                    window.set_status_error(false);
+                    window.set_status("已配对，正在连接……".into());
+                } else {
+                    window.set_status("宿主已停止，无法连接".into());
+                    window.set_status_error(true);
+                }
             }
             let mut state = state.borrow_mut();
             if let Some(until) = state.toast_until
@@ -304,6 +317,16 @@ struct UiState {
     /// 当前会话是否由本端主动拨号；本地映射管理不依赖会话方向，
     /// 仅预演 / 执行要求本端主动连接。
     outbound: bool,
+    /// 待用户处理的入站配对请求；与主动配对的浮层互斥。
+    pair_requests: Vec<PairRequestView>,
+    /// 已接受某个入站请求，等待对端确认。
+    pair_request_busy: bool,
+    /// 本机主动配对的目标（设备前缀 + 连接目标），用于配对成功后自动建会话。
+    pair_connect_after: Option<(String, HostTarget)>,
+    /// 配对成功、等待信任列表带回最近地址后再自动连接。
+    auto_connect_peer: Option<DeviceId>,
+    /// 事件处理完成后由 UI 定时器发送一次 `Connect`。
+    pending_auto_connect: Option<HostTarget>,
     selected: Option<MappingId>,
     /// 当前操作的本地共享项目；与 `selected` 互斥，用于共享目录对话框。
     selected_share: Option<i64>,
@@ -336,6 +359,12 @@ struct UiState {
     progress_started_at: Option<Instant>,
 }
 
+struct PairRequestView {
+    peer: DeviceId,
+    name: String,
+    code: String,
+}
+
 struct ConflictState {
     key: PathKey,
     path: PathBuf,
@@ -354,6 +383,7 @@ struct PreviewState {
 #[derive(Clone)]
 struct Models {
     peers: Rc<VecModel<PeerRow>>,
+    pair_requests: Rc<VecModel<PairRequestRow>>,
     trusted: Rc<VecModel<TrustedRow>>,
     mappings: Rc<VecModel<MappingRow>>,
     published: Rc<VecModel<MappingRow>>,
@@ -371,6 +401,7 @@ impl Models {
     fn new() -> Self {
         Self {
             peers: Rc::new(VecModel::default()),
+            pair_requests: Rc::new(VecModel::default()),
             trusted: Rc::new(VecModel::default()),
             mappings: Rc::new(VecModel::default()),
             published: Rc::new(VecModel::default()),
@@ -415,25 +446,31 @@ fn wire_callbacks(
 
     let weak = window.as_weak();
     let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
     window.on_pair_peer(move |prefix, title| {
         let Some(window) = weak.upgrade() else {
             return;
         };
+        if window.get_pairing() {
+            return;
+        }
         let Some(target) = HostTarget::parse(prefix.as_str()) else {
             window.set_status("设备地址无效，无法配对".into());
             window.set_status_error(true);
             return;
         };
         if handle.borrow().send(HostCommand::Pair {
-            target: Some(target),
+            target: target.clone(),
         }) {
+            shared.borrow_mut().pair_connect_after = Some((prefix.as_str().to_owned(), target));
             window.set_pairing(true);
             window.set_pair_busy(false);
-            window.set_pair_wait_mode(false);
             window.set_pair_cancelling(false);
             window.set_pair_code("".into());
             window.set_pair_title(format!("与 {title} 配对").into());
-            window.set_pair_hint("已向对端发起配对，等待短码……".into());
+            window.set_pair_hint(
+                "已发起配对请求，等待对方在「添加设备」中核对并接受；短码一致后各自确认。".into(),
+            );
             window.set_status_error(false);
             window.set_status(format!("正在与 {title} 配对").into());
         } else {
@@ -444,28 +481,7 @@ fn wire_callbacks(
 
     let weak = window.as_weak();
     let handle = Rc::clone(host);
-    window.on_wait_pair(move || {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        if handle.borrow().send(HostCommand::Pair { target: None }) {
-            window.set_pairing(true);
-            window.set_pair_busy(false);
-            window.set_pair_wait_mode(true);
-            window.set_pair_cancelling(false);
-            window.set_pair_code("".into());
-            window.set_pair_title("等待对端配对".into());
-            window.set_pair_hint("让对端选择本机并发起配对；短码出现后双方核对。".into());
-            window.set_status_error(false);
-            window.set_status("等待对端发起配对".into());
-        } else {
-            window.set_status("宿主已停止，无法配对".into());
-            window.set_status_error(true);
-        }
-    });
-
-    let weak = window.as_weak();
-    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
     window.on_pair_respond(move |accept| {
         let Some(window) = weak.upgrade() else {
             return;
@@ -475,6 +491,8 @@ fn wire_callbacks(
             window.set_status_error(true);
             return;
         }
+        shared.borrow_mut().pair_request_busy = true;
+        window.set_pair_request_busy(true);
         window.set_pair_busy(true);
         window.set_pair_hint(if accept {
             "已确认，等待对端确认……".into()
@@ -484,13 +502,22 @@ fn wire_callbacks(
     });
 
     let weak = window.as_weak();
+    window.on_open_pair_requests(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        window.set_tab(0);
+        window.set_discovery_open(true);
+    });
+
+    let weak = window.as_weak();
     let handle = Rc::clone(host);
     window.on_pair_cancel(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
         let sent = handle.borrow().send(HostCommand::CancelPair);
-        // 等待对端模式下宿主只处理 CancelPair；短码确认阶段还需要回绝。
+        // 出站配对在等待本机确认时需要回绝；CancelPair 同时覆盖入站请求。
         let responded = handle
             .borrow()
             .send(HostCommand::PairRespond { accept: false });
@@ -1476,8 +1503,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connecting(false);
             window.set_pairing(false);
             window.set_discovery_open(false);
-            window.set_pair_wait_mode(false);
             window.set_pair_cancelling(false);
+            window.set_pair_request_busy(false);
+            clear_pair_requests(window, state);
             window.set_tab(0);
             window.set_outbound(false);
             state.connected_peer = None;
@@ -1493,6 +1521,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.syncing = false;
             state.dialog_pending = false;
             state.accept_pending = false;
+            state.pair_connect_after = None;
+            state.auto_connect_peer = None;
+            state.pending_auto_connect = None;
             clear_preview(window, state, models);
             clear_selected(window);
             state.trash.clear();
@@ -1542,6 +1573,21 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         }
         HostEvent::Trusted(list) => {
             state.trusted = list;
+            if let Some(peer) = state.auto_connect_peer
+                && let Some(device) = state.trusted.iter().find(|device| device.device_id == peer)
+            {
+                let target = device
+                    .last_addr
+                    .as_deref()
+                    .and_then(|addr| addr.parse().ok())
+                    .map(HostTarget::Direct)
+                    .or_else(|| state.pair_connect_after.take().map(|(_, target)| target));
+                if target.is_some() {
+                    state.pending_auto_connect = target;
+                    state.auto_connect_peer = None;
+                    state.pair_connect_after = None;
+                }
+            }
             refresh_views(window, state, models);
         }
         HostEvent::Connected(connection) => {
@@ -1553,6 +1599,10 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connecting(false);
             window.set_pairing(false);
             window.set_discovery_open(false);
+            state.pair_connect_after = None;
+            state.auto_connect_peer = None;
+            state.pending_auto_connect = None;
+            clear_pair_requests(window, state);
             window.set_connected(true);
             window.set_connected_name(connection.name.clone().into());
             window.set_connected_addr(connection.address.to_string().into());
@@ -1597,18 +1647,62 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_pair_busy(false);
             window.set_pair_title(format!("与 {name} 配对").into());
             window.set_pair_code(code.clone().into());
-            window.set_pair_hint("两端显示一致后，各自点击「代码一致，确认」。".into());
+            window.set_pair_hint(
+                "两端显示一致后各自确认；对方在「添加设备」中接受请求后完成配对。".into(),
+            );
             window.set_status_kind(0);
             window.set_status(format!("配对短码：{code}").into());
         }
-        HostEvent::Paired { name, .. } => {
+        HostEvent::PairRequest { peer, name, code } => {
+            state.pair_requests.retain(|request| request.peer != peer);
+            state.pair_requests.push(PairRequestView {
+                peer,
+                name: name.clone(),
+                code: format_code(&code),
+            });
+            state.pair_request_busy = false;
+            window.set_pair_request_busy(false);
+            refresh_views(window, state, models);
+            if !window.get_connected() && !window.get_connecting() && !window.get_pairing() {
+                show_toast(
+                    window,
+                    state,
+                    &format!("{name} 请求配对，打开「添加设备」核对短码"),
+                    false,
+                );
+            }
+        }
+        HostEvent::PairRequestClosed { peer, detail } => {
+            state.pair_requests.retain(|request| request.peer != peer);
+            state.pair_request_busy = false;
+            window.set_pair_request_busy(false);
+            refresh_views(window, state, models);
+            show_toast(window, state, &detail, false);
+        }
+        HostEvent::Paired {
+            peer,
+            name,
+            initiator,
+        } => {
+            let paired_prefix = hex_bytes(&peer.as_bytes()[..8]);
+            if initiator
+                && state
+                    .pair_connect_after
+                    .as_ref()
+                    .is_some_and(|(prefix, _)| *prefix == paired_prefix)
+            {
+                state.auto_connect_peer = Some(peer);
+            }
             window.set_pairing(false);
             window.set_pair_busy(false);
-            window.set_pair_wait_mode(false);
             window.set_pair_cancelling(false);
+            window.set_pair_request_busy(false);
+            state.pair_request_busy = false;
+            state.pair_requests.retain(|request| request.peer != peer);
             window.set_connecting(false);
             window.set_status_kind(1);
             window.set_status(format!("已配对：{name}").into());
+            refresh_views(window, state, models);
             show_toast(
                 window,
                 state,
@@ -1617,31 +1711,24 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             );
         }
         HostEvent::PairFailed { detail } => {
+            state.pair_connect_after = None;
+            state.auto_connect_peer = None;
+            state.pending_auto_connect = None;
             window.set_connecting(false);
             window.set_pair_busy(false);
-            let cancelled = window.get_pair_cancelling() || detail.contains("取消");
-            if window.get_pair_wait_mode() && !cancelled {
-                // 等待模式沿用 CLI 语义：一次失败后宿主继续等待，浮层保留。
-                window.set_pair_code("".into());
-                window.set_pair_hint(format!("配对失败：{detail}；继续等待对端……").into());
-            } else {
-                window.set_pairing(false);
-                window.set_pair_wait_mode(false);
-                window.set_pair_cancelling(false);
-            }
+            window.set_pair_request_busy(false);
+            window.set_pairing(false);
+            window.set_pair_cancelling(false);
+            state.pair_request_busy = false;
+            let cancelled = detail.contains("取消");
             if cancelled {
                 window.set_status_error(false);
                 window.set_status_kind(0);
                 window.set_status("".into());
                 show_toast(window, state, "已取消配对", false);
-            } else if window.get_pair_wait_mode() {
-                window.set_status_error(false);
-                window.set_status_kind(2);
-                window.set_status(format!("配对失败：{detail}；继续等待对端").into());
-                show_toast(window, state, &format!("配对失败：{detail}"), false);
             } else {
                 window.set_status_kind(3);
-                window.set_status(format!("配对失败：{detail}；请让对端进入等待后重试").into());
+                window.set_status(format!("配对失败：{detail}").into());
                 show_toast(window, state, &format!("配对失败：{detail}"), true);
             }
         }
@@ -1955,14 +2042,18 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.previewing = false;
             state.syncing = false;
             state.dialog_pending = false;
+            state.pair_connect_after = None;
+            state.auto_connect_peer = None;
+            state.pending_auto_connect = None;
             window.set_connected(false);
             window.set_connected_addr("".into());
             window.set_session_direction("".into());
             window.set_connecting(false);
             window.set_outbound(false);
             window.set_pairing(false);
-            window.set_pair_wait_mode(false);
             window.set_pair_cancelling(false);
+            window.set_pair_request_busy(false);
+            clear_pair_requests(window, state);
             window.set_syncing(false);
             window.set_previewing(false);
             window.set_conflict_dialog_open(false);
@@ -1986,6 +2077,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
 
     // 页内提示随状态事件重算：状态行只由会话事件驱动，页面级提示不得滞留在其他页签。
     refresh_trash_notice(window);
+}
+
+/// 清空待处理请求及其忙碌标记；调用方负责刷新派生视图。
+fn clear_pair_requests(window: &MainWindow, state: &mut UiState) {
+    state.pair_requests.clear();
+    state.pair_request_busy = false;
+    window.set_pair_request_busy(false);
 }
 
 fn show_toast(window: &MainWindow, state: &mut UiState, text: &str, error: bool) {
@@ -2279,10 +2377,20 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
             .map(|device| SharedString::from(device.name.clone()))
             .collect::<Vec<_>>(),
     );
+    let pending_prefixes: HashSet<String> = state
+        .pair_requests
+        .iter()
+        .map(|request| hex_bytes(&request.peer.as_bytes()[..8]))
+        .collect();
+    models
+        .pair_requests
+        .set_vec(pair_request_rows(&state.pair_requests));
+    window.set_pair_request_count(i32::try_from(state.pair_requests.len()).unwrap_or(i32::MAX));
     models.peers.set_vec(peer_rows(
         &state.peers,
         &state.trusted,
         state.connected_peer,
+        &pending_prefixes,
     ));
     refresh_device_header(window, state);
     refresh_mapping_models(window, state, models);
@@ -2767,11 +2875,24 @@ fn mapping_tech(mapping: &MappingView) -> String {
     )
 }
 
+/// 待处理请求单独成组，不再重复出现在“附近设备”里。
+fn pair_request_rows(requests: &[PairRequestView]) -> Vec<PairRequestRow> {
+    requests
+        .iter()
+        .map(|request| PairRequestRow {
+            prefix: hex_bytes(&request.peer.as_bytes()[..8]).into(),
+            title: request.name.clone().into(),
+            code: request.code.clone().into(),
+        })
+        .collect()
+}
+
 /// 发现 + 信任合并后的设备列表：在线设备在前，已配对但离线的设备在后。
 fn peer_rows(
     peers: &[PeerView],
     trusted: &[TrustedDeviceView],
     connected: Option<DeviceId>,
+    pending_prefixes: &HashSet<String>,
 ) -> Vec<PeerRow> {
     let trusted_prefixes: HashSet<String> = trusted
         .iter()
@@ -2779,6 +2900,7 @@ fn peer_rows(
         .collect();
     let mut rows: Vec<PeerRow> = peers
         .iter()
+        .filter(|peer| !pending_prefixes.contains(&hex_bytes(&peer.device_id_prefix)))
         .map(|peer| {
             let prefix = hex_bytes(&peer.device_id_prefix);
             let is_trusted = trusted_prefixes.contains(&prefix);
@@ -3553,6 +3675,7 @@ mod tests {
             let window = MainWindow::new().unwrap();
             let models = Models::new();
             window.set_peers(ModelRc::from(Rc::clone(&models.peers)));
+            window.set_pair_requests(ModelRc::from(Rc::clone(&models.pair_requests)));
             window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
             window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
             window.set_published(ModelRc::from(Rc::clone(&models.published)));
@@ -4117,6 +4240,7 @@ mod tests {
         harness.apply(HostEvent::Paired {
             peer: peer_id,
             name: "peer".to_owned(),
+            initiator: true,
         });
         assert!(!harness.window.get_pairing());
         assert_eq!(harness.window.get_status(), "已配对：peer");
@@ -4262,38 +4386,221 @@ mod tests {
     }
 
     #[test]
-    fn wait_mode_keeps_overlay_after_failure_until_cancel() {
+    fn pair_failure_closes_overlay_and_clears_cancel_state() {
         init_headless_backend();
         let mut harness = Harness::new();
         harness.apply(ready_event());
         harness.window.set_pairing(true);
-        harness.window.set_pair_wait_mode(true);
 
-        // 等待模式：一次失败后宿主仍在等待，浮层保留并清空短码。
         harness.apply(HostEvent::PairFailed {
             detail: "短码不一致".to_owned(),
         });
-        assert!(harness.window.get_pairing());
-        assert_eq!(harness.window.get_pair_code(), "");
-        assert!(harness.window.get_pair_hint().contains("继续等待"));
+        assert!(!harness.window.get_pairing());
+        assert_eq!(harness.window.get_status_kind(), 3);
+        assert!(harness.window.get_toast().contains("短码不一致"));
 
-        // 通用错误同样不关闭等待浮层。
-        harness.apply(HostEvent::Error {
-            detail: "发现事件错误".to_owned(),
-        });
-        assert!(harness.window.get_pairing());
-
-        // 用户取消后，失败事件关闭浮层。
+        // 用户取消后，失败事件同样关闭浮层，但按“已取消”而不是错误提示。
+        harness.window.set_pairing(true);
         harness.window.set_pair_cancelling(true);
         harness.apply(HostEvent::PairFailed {
             detail: "配对已取消".to_owned(),
         });
         assert!(!harness.window.get_pairing());
-        assert!(!harness.window.get_pair_wait_mode());
         assert_eq!(harness.window.get_status(), "");
         assert_eq!(harness.window.get_status_kind(), 0);
         assert!(!harness.window.get_status_error());
         assert_eq!(harness.window.get_toast(), "已取消配对");
+    }
+
+    #[test]
+    fn pair_request_only_hints_and_groups_into_add_device_list() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xab; 32]);
+        harness.apply(HostEvent::Peers(vec![displayed_peer(
+            0xab,
+            "laptop",
+            "192.168.1.20:47001",
+        )]));
+
+        harness.apply(HostEvent::PairRequest {
+            peer,
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+
+        // 不弹配对浮层，只留下提示、计数与请求行。
+        assert!(!harness.window.get_pairing());
+        assert_eq!(harness.window.get_pair_request_count(), 1);
+        assert!(!harness.window.get_pair_request_busy());
+        assert_eq!(harness.models.pair_requests.row_count(), 1);
+        let request = harness.models.pair_requests.row_data(0).unwrap();
+        assert_eq!(request.title, "laptop");
+        assert_eq!(request.prefix, "ab".repeat(8));
+        assert_eq!(request.code, "042 817");
+        assert!(harness.window.get_toast().contains("请求配对"));
+        // 请求设备从“附近设备”移出，避免重复显示。
+        assert_eq!(harness.models.peers.row_count(), 0);
+
+        // 关闭请求后回到普通发现列表。
+        harness.apply(HostEvent::PairRequestClosed {
+            peer,
+            detail: "已拒绝配对请求".to_owned(),
+        });
+        assert_eq!(harness.window.get_pair_request_count(), 0);
+        assert_eq!(harness.models.pair_requests.row_count(), 0);
+        assert_eq!(harness.models.peers.row_count(), 1);
+        assert!(!harness.window.get_pairing());
+    }
+
+    #[test]
+    fn pair_request_dialog_renders_without_pairing_overlay() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Peers(vec![displayed_peer(
+            0xab,
+            "laptop",
+            "192.168.1.20:47001",
+        )]));
+        harness.apply(HostEvent::PairRequest {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+        harness.window.set_discovery_open(true);
+        show_sized(&harness.window, 900.0, 600.0);
+        let buffer = harness.window.window().take_snapshot().unwrap();
+        assert!(buffer.width() > 0 && buffer.height() > 0);
+        assert!(!harness.window.get_pairing());
+
+        harness.window.set_mobile(true);
+        apply_layout_flags(&harness.window, 360.0, 760.0);
+        harness
+            .window
+            .window()
+            .set_size(slint::LogicalSize::new(360.0, 760.0));
+        let buffer = harness.window.window().take_snapshot().unwrap();
+        assert!(buffer.width() > 0 && buffer.height() > 0);
+    }
+
+    #[test]
+    fn paired_event_removes_matching_pair_request() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xab; 32]);
+        harness.apply(HostEvent::PairRequest {
+            peer,
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+        harness.window.set_pair_request_busy(true);
+        harness.state.pair_request_busy = true;
+
+        harness.apply(HostEvent::Paired {
+            peer,
+            name: "laptop".to_owned(),
+            initiator: false,
+        });
+        assert_eq!(harness.window.get_pair_request_count(), 0);
+        assert!(!harness.window.get_pair_request_busy());
+        assert!(!harness.state.pair_request_busy);
+        assert!(
+            harness.state.pending_auto_connect.is_none(),
+            "被动接受的请求不应反向拨号"
+        );
+    }
+
+    #[test]
+    fn matching_paired_event_queues_auto_connect_for_initiated_pairing() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xab; 32]);
+        let fallback = HostTarget::Direct("192.168.1.99:47001".parse().unwrap());
+        harness.state.pair_connect_after = Some(("ab".repeat(8), fallback));
+
+        harness.apply(HostEvent::Paired {
+            peer,
+            name: "laptop".to_owned(),
+            initiator: true,
+        });
+        assert_eq!(harness.state.auto_connect_peer, Some(peer));
+        assert!(
+            harness.state.pending_auto_connect.is_none(),
+            "必须等信任列表带回最近地址后再拨号"
+        );
+
+        harness.apply(HostEvent::Trusted(vec![TrustedDeviceView {
+            device_id: peer,
+            name: "laptop".to_owned(),
+            paired_at: Some(now_ms()),
+            last_seen_at: None,
+            last_addr: Some("192.168.1.20:47001".to_owned()),
+        }]));
+        assert_eq!(
+            harness.state.pending_auto_connect,
+            Some(HostTarget::Direct("192.168.1.20:47001".parse().unwrap()))
+        );
+        assert!(harness.state.pair_connect_after.is_none());
+        assert!(harness.state.auto_connect_peer.is_none());
+    }
+
+    #[test]
+    fn server_side_of_simultaneous_pairing_does_not_auto_connect() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xef; 32]);
+        harness.state.pair_connect_after = Some((
+            "ef".repeat(8),
+            HostTarget::Direct("192.168.1.30:47001".parse().unwrap()),
+        ));
+
+        harness.apply(HostEvent::Paired {
+            peer,
+            name: "peer".to_owned(),
+            initiator: false,
+        });
+        assert!(
+            harness.state.auto_connect_peer.is_none(),
+            "同时配对时只有 client 一侧拨号，server 一侧不能重复连接"
+        );
+
+        harness.apply(HostEvent::Trusted(vec![TrustedDeviceView {
+            device_id: peer,
+            name: "peer".to_owned(),
+            paired_at: Some(now_ms()),
+            last_seen_at: None,
+            last_addr: Some("192.168.1.30:47002".to_owned()),
+        }]));
+        assert!(harness.state.pending_auto_connect.is_none());
+    }
+
+    #[test]
+    fn auto_connect_falls_back_to_pairing_target_without_last_addr() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xcd; 32]);
+        let fallback = HostTarget::Direct("10.0.0.7:47001".parse().unwrap());
+        harness.state.pair_connect_after = Some(("cd".repeat(8), fallback.clone()));
+
+        harness.apply(HostEvent::Paired {
+            peer,
+            name: "phone".to_owned(),
+            initiator: true,
+        });
+        harness.apply(HostEvent::Trusted(vec![TrustedDeviceView {
+            device_id: peer,
+            name: "phone".to_owned(),
+            paired_at: Some(now_ms()),
+            last_seen_at: None,
+            last_addr: None,
+        }]));
+        assert_eq!(harness.state.pending_auto_connect, Some(fallback));
     }
 
     #[test]
@@ -5461,6 +5768,7 @@ mod tests {
             ],
             &[],
             None,
+            &HashSet::new(),
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "device-171");
@@ -5480,6 +5788,7 @@ mod tests {
             ],
             &[trusted(0x01, "laptop")],
             None,
+            &HashSet::new(),
         );
         assert!(!rows[0].trusted);
         assert!(rows[1].trusted);
