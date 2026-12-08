@@ -231,9 +231,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-08 | workspace | 通过 | 通过 | 391 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-08 | workspace | 通过 | 通过 | 392 passed / 0 failed / 4 ignored | 通过 |
 
-- UI 包单独计数：64 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：65 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
 
@@ -624,7 +624,7 @@ sqlite3 "$Data\localsync.db" "select log_id,mode,status,verify_diff from sync_lo
 ### 2. 状态覆盖
 
 - [ ] 无设备、发现中、已发现、连接中、已连接、断开、未配对、配对短码、配对失败；
-- [ ] 无映射、待接受、授权撤销；
+- [ ] 无映射、对方共享目录未选本机目录、授权撤销；
 - [ ] 同步预演（空 / 仅新增 / 覆盖 / 删除）、进度、完成、待定、校验失败；
 - [ ] 冲突三选项、严格删除确认、回收站空 / 有内容 / 已恢复；
 - [ ] 错误状态给出可读原因与下一步建议，不是裸错误码。

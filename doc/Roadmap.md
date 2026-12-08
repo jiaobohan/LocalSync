@@ -66,9 +66,9 @@
 
 **目标**：映射双端一致，清单可交换。
 
-**交付**：映射创建与删除、双端镜像（创建端拥有 `mapping_id` 与共享目录名称；对端存"待接受"，接受时选择本地目录、同步模式并同时建立反向授权）；授权与映射分离、撤销后降级显示；删除映射同事务撤销本端授权；完整列表对账 + 连续两次缺失护栏；目录代数 + 清单摘要；清单流式分块（512 条 / 1 MiB）带背压，接收侧写临时表。
+**交付**：映射创建与删除、双端镜像（创建端拥有 `mapping_id` 与共享目录名称；对端存镜像行，首次检查变化时选择本地目录、同步模式并同时建立反向授权；M7o 起界面不再单列待接受）；授权与映射分离、撤销后降级显示；删除映射同事务撤销本端授权；完整列表对账 + 连续两次缺失护栏；目录代数 + 清单摘要；清单流式分块（512 条 / 1 MiB）带背压，接收侧写临时表。
 
-**退出标准**：一端建映射，另一端出现待接受项；接受后可双向拉取；一端删除映射，另一端在连续两次完整列表后删除镜像且本端授权已被撤销；10 万文件清单交换内存平稳（夹具快照）；代数未变时跳过清单交换（夹具快照）。
+**退出标准**：一端建映射，另一端出现镜像项；选择本机目录后可双向拉取（M7o 起界面首次检查变化时隐式完成选择）；一端删除映射，另一端在连续两次完整列表后删除镜像且本端授权已被撤销；10 万文件清单交换内存平稳（夹具快照）；代数未变时跳过清单交换（夹具快照）。
 
 **边界**：非创建端不能单方删除或拒绝映射（镜像语义），要停止同步须由创建端删除；清单内容在 M3 由 `engine::ManifestSource` 夹具提供，真实扫描归 M4。
 
@@ -138,10 +138,13 @@
 | M7e | 冲突三选项、严格删除确认、回收站撤销、真实双机验收 | M7d | 本机 A+B 验收通过；Debian 双机完整重跑待执行 |
 | M7f | 视觉与交互打磨：主题、状态设计、中文排版、高 DPI、深色模式 | M7e | 实现完成（2026-12-06）；系统内视觉清单待执行 |
 | M7n | 入站配对请求常驻化与同时配对仲裁 | M7m | 实现完成（2026-12-07） |
+| M7o | 设备详情只展示对方共享目录；去掉待接受 / 就绪状态与独立接受步骤，首次检查变化时隐式选择本机目录 | M7n | 实现完成（2026-12-08） |
 
-**当前状态（2026-12-07）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接。未完成项见阻塞项。
+**当前状态（2026-12-08）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接；M7o 将设备详情收敛为只展示对方共享目录，本机目录在首次检查变化时隐式选择，不再出现待接受 / 就绪状态或独立接受按钮。未完成项见阻塞项。
 
-**M7n 证据**：`cargo test --workspace --offline` 391 passed / 0 failed / 4 ignored；`cargo test -p localsync-engine --test m7_host --offline` 16 passed；`cargo test -p localsync-ui --offline` 64 passed / 3 ignored。关键用例：`m7_host::simultaneous_pair_attempts_converge_on_one_connection`、`m7_host::active_pair_reuses_pending_request_from_same_peer`、`ui::pair_request_only_hints_and_groups_into_add_device_list`、`ui::server_side_of_simultaneous_pairing_does_not_auto_connect`、`ui::pair_request_hint_stays_compact_and_steps_aside_for_dialog`、`ui::pair_request_dialog_fits_minimum_windows`、`ui::error_status_keeps_detail_without_verbose_suffix`；历史证据见提交说明。
+**M7o 证据**：`cargo test --workspace --offline` 392 passed / 0 failed / 4 ignored；`cargo test -p localsync-ui --offline` 65 passed / 3 ignored；`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`cargo build --workspace --all-targets --offline` 通过；`cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline`（显式设置 `ANDROID_HOME` / `ANDROID_JAR`）通过。关键用例：`ui::mapping_rows_label_state_origin_and_selection`、`ui::selecting_unset_peer_mapping_offers_local_directory`、`ui::first_preview_implicitly_selects_root_then_previews`、`ui::connected_device_list_opens_device_detail_and_scopes_mappings`。
+
+**M7n 证据（历史）**：`cargo test --workspace --offline` 391 passed / 0 failed / 4 ignored；`cargo test -p localsync-engine --test m7_host --offline` 16 passed；`cargo test -p localsync-ui --offline` 64 passed / 3 ignored。关键用例：`m7_host::simultaneous_pair_attempts_converge_on_one_connection`、`m7_host::active_pair_reuses_pending_request_from_same_peer`、`ui::pair_request_only_hints_and_groups_into_add_device_list`、`ui::server_side_of_simultaneous_pairing_does_not_auto_connect`、`ui::pair_request_hint_stays_compact_and_steps_aside_for_dialog`、`ui::pair_request_dialog_fits_minimum_windows`、`ui::error_status_keeps_detail_without_verbose_suffix`；历史证据见提交说明。
 
 **契约**：命令 / 事件通道见 `doc/Design.md` 第五节，`Prepared` 会话态见 `doc/StateMachine.md` 第六节，修改映射本机目录的清缓存与迁移见 `doc/Database.md`。
 

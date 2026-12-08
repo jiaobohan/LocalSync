@@ -1,7 +1,7 @@
 // LocalSync 主界面。
 //
-// 信息架构：设备主页以信任库为持久列表（在线 / 离线 / 待接受），
-// 连接后进入共享目录 → 同步详情；发现页负责添加设备与配对；
+// 信息架构：设备主页以信任库为持久列表（在线 / 离线），
+// 连接后进入对方共享目录 → 同步详情；发现页负责添加设备与配对；
 // 本机页管理身份与共享目录；回收站独立保留。
 // 视觉 token 在 theme.slint，通用控件在 components.slint。
 
@@ -153,7 +153,6 @@ component Sidebar inherits Rectangle {
     in property <int> tab;
     in property <bool> collapsed;
     in property <int> device-count;
-    in property <int> pending-count;
     in property <int> pair-request-count;
     in property <int> published-count;
     in property <int> trash-count;
@@ -239,9 +238,8 @@ component Sidebar inherits Rectangle {
             selected: root.tab == 0;
             collapsed: root.collapsed;
             badge: root.pair-request-count > 0 ? "请求 \{root.pair-request-count}"
-                : root.pending-count > 0 ? "待接受 \{root.pending-count}"
                 : "\{root.device-count}";
-            badge-tone: root.pair-request-count > 0 || root.pending-count > 0 ? 3 : 0;
+            badge-tone: root.pair-request-count > 0 ? 3 : 0;
             clicked => { root.switch-tab(0); }
             navigate(delta) => { root.switch-tab(root.step(delta)); }
         }
@@ -501,7 +499,6 @@ export component MainWindow inherits Window {
     in property <string> device-id-full: "";
     in property <string> listen: "—";
     in property <string> protection: "—";
-    in property <int> pending-count: 0;
     in property <int> mapping-count: 0;
     in property <string> status: "正在启动……";
     in property <bool> status-error: false;
@@ -564,7 +561,7 @@ export component MainWindow inherits Window {
     in property <string> selected-meta: "";
     in property <string> selected-tech: "";
     in property <string> selected-state: "";
-    in property <bool> selected-pending: false;
+    in property <bool> selected-needs-root: false;
     in property <bool> selected-ready: false;
     in property <bool> selected-created: false;
     in property <bool> selected-revoked: false;
@@ -649,13 +646,12 @@ export component MainWindow inherits Window {
     in-out property <string> mapping-root: "";
     in-out property <string> mapping-name: "";
     property <string> dialog-confirm-label: root.dialog == "create" ? "共享"
-        : root.dialog == "accept" ? "接受共享"
         : root.dialog == "change-root" || root.dialog == "change-share" ? "保存"
         : root.dialog == "delete" ? "删除"
         : root.dialog == "revoke" ? "撤销授权"
         : "确定";
     property <bool> dialog-confirm-enabled: !root.dialog-busy
-        && ((root.dialog != "create" && root.dialog != "accept" && root.dialog != "change-root" && root.dialog != "change-share") || root.mapping-root != "");
+        && ((root.dialog != "create" && root.dialog != "change-root" && root.dialog != "change-share") || root.mapping-root != "");
 
     // 配对。
     in property <bool> pairing: false;
@@ -690,7 +686,6 @@ export component MainWindow inherits Window {
     callback select-mapping(id: string);
     callback clear-mapping-selection();
     callback preview-mapping();
-    callback accept-mapping();
     callback execute-sync();
     callback leave-preview();
     callback edit-mapping-root(id: string);
@@ -727,7 +722,6 @@ export component MainWindow inherits Window {
             tab: root.tab;
             collapsed: root.narrow;
             device-count: root.trusted.length;
-            pending-count: root.pending-count;
             pair-request-count: root.pair-request-count;
             published-count: root.published.length;
             trash-count: root.trash.length;
@@ -940,7 +934,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // 概览：已配对 / 共享目录 / 待接受；移动端与短窗口收起，把空间留给设备列表。
+                        // 概览：已配对 / 共享目录；移动端与短窗口收起，把空间留给设备列表。
                         if root.trusted.length > 0 && !root.short && !root.mobile : HorizontalBox {
                             vertical-stretch: 0;
                             spacing: Theme.space-2;
@@ -953,13 +947,6 @@ export component MainWindow inherits Window {
                             StatChip {
                                 value: "\{root.mapping-count}";
                                 label: "共享目录";
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                            }
-                            StatChip {
-                                value: "\{root.pending-count}";
-                                label: "待接受";
-                                tone: root.pending-count > 0 ? 2 : 0;
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                             }
@@ -1204,7 +1191,7 @@ export component MainWindow inherits Window {
                                                 }
                                                 Badge {
                                                     text: mapping.state;
-                                                    tone: mapping.state == "已就绪" || mapping.state == "已共享" ? 2 : 0;
+                                                    tone: mapping.state == "已共享" ? 2 : 0;
                                                 }
                                             }
                                             Text {
@@ -1642,7 +1629,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                if !root.selected-pending : Card {
+                                if !root.selected-needs-root : Card {
                                     VerticalBox {
                                         padding: Theme.space-3;
                                         alignment: start;
@@ -1675,7 +1662,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                if root.selected-pending : Card {
+                                if root.selected-needs-root : Card {
                                     VerticalBox {
                                         padding: Theme.space-3;
                                         alignment: start;
@@ -1695,24 +1682,10 @@ export component MainWindow inherits Window {
                                             placeholder-text: "本机目录绝对路径";
                                             min-width: 0px;
                                         }
-                                        Segmented {
-                                            options: ["合并（只增不删）", "镜像（与对方一致）"];
-                                            current-index: root.sync-mode-index;
-                                            changed(index) => { root.sync-mode-index = index; }
-                                        }
-                                        HorizontalBox {
-                                            alignment: end;
-                                            AppButton {
-                                                text: "接受共享";
-                                                primary: true;
-                                                enabled: root.mapping-root != "" && root.mapping-actions-enabled;
-                                                clicked => { root.accept-mapping(); }
-                                            }
-                                        }
                                     }
                                 }
 
-                                if root.selected-ready : Card {
+                                if root.selected-ready || root.selected-needs-root : Card {
                                     VerticalBox {
                                         padding: Theme.space-3;
                                         alignment: start;
@@ -1722,7 +1695,7 @@ export component MainWindow inherits Window {
                                             FieldLabel { text: "同步方式"; vertical-alignment: center; }
                                             Rectangle { horizontal-stretch: 1; }
                                             Text {
-                                                text: "仅本次";
+                                                text: root.selected-needs-root ? "默认" : "仅本次";
                                                 font-size: Theme.font-caption;
                                                 color: Theme.text-muted;
                                                     }
@@ -1736,12 +1709,12 @@ export component MainWindow inherits Window {
                                 }
 
 
-                                if root.selected-ready : HorizontalBox {
+                                if root.selected-ready || root.selected-needs-root : HorizontalBox {
                                     spacing: Theme.space-2;
                                     AppButton {
                                         text: root.previewing ? "正在检查…" : "检查变化";
                                         primary: true;
-                                        enabled: root.selected-can-preview;
+                                        enabled: root.selected-can-preview && (root.selected-ready || root.mapping-root != "");
                                         clicked => { root.preview-mapping(); }
                                     }
                                 }
@@ -2540,7 +2513,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.dialog == "create" || root.dialog == "accept" || root.dialog == "change-root" || root.dialog == "change-share" : VerticalBox {
+        if root.dialog == "create" || root.dialog == "change-root" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;
             FieldLabel { text: root.dialog == "change-root" ? "新的本机目录" : "本机目录"; }
             HorizontalBox {

@@ -73,11 +73,11 @@ CREATE TABLE grants (
 **与映射的联动（M3）**：
 
 - 创建映射时，同事务为本端 `local_root` 创建或复用对目标对端的 `grant`（暴露该目录）；
-- 接受映射（`accepted` 0→1）时，同事务为本端所选 `local_root` 创建或复用对创建端的 `grant`，使创建端也能反向拉取；
+- 首次为映射选择本机目录（`accepted` 0→1）时，同事务为本端所选 `local_root` 创建或复用对创建端的 `grant`，使创建端也能反向拉取；界面不单设接受步骤；
 - 复用同 `(peer_device_id, root_path)` 的现有行；若已撤销，清 `revoked_at` 重新启用（M3 不保留同一目录的多次授予 / 撤销历史）；
 - 删除映射时，同事务把对应 `grant` 置 `revoked_at`（保留行做审计），不物理删除；
 - 撤销授权不删除映射，只让对端看到 `GrantRevoked`；
-- 修改已接受映射的本机目录时，同事务撤销旧授权、为新目录创建 / 启用授权，并清空该映射的 `hash_cache` / `sync_state`、把本机 `generation` / `manifest_digest` 归零（`peer_generation` / `peer_digest` 描述对端目录，保留）；待接受、授权已撤销或仍有未恢复回收站条目的映射拒绝修改。
+- 修改已接受映射的本机目录时，同事务撤销旧授权、为新目录创建 / 启用授权，并清空该映射的 `hash_cache` / `sync_state`、把本机 `generation` / `manifest_digest` 归零（`peer_generation` / `peer_digest` 描述对端目录，保留）；尚未选择本机目录、授权已撤销或仍有未恢复回收站条目的映射拒绝修改。
 
 ### 3. `shares` — 本地共享目录（不镜像）
 
@@ -136,9 +136,9 @@ CREATE INDEX mappings_by_share ON mappings(share_id) WHERE share_id IS NOT NULL;
 | --- | --- | --- |
 | `mapping_id` | 是 | 创建端随机生成，双端同值 |
 | `peer_device_id` | 是 | 对端设备 |
-| `default_mode` | 否 | `0 = 宽松`（接收端默认）、`1 = 严格`；接收端在接受时设置，列表对账不得覆盖；单次同步可临时覆盖 |
+| `default_mode` | 否 | `0 = 宽松`（接收端默认）、`1 = 严格`；接收端首次选择本机目录时设置，列表对账不得覆盖；单次同步可临时覆盖 |
 | `local_root` | 否 | 本机目录绝对路径（平台编码字节，由 `platform` 编解码）；`accepted = 0` 时为空字节（尚未选择）；对端看到的是它自己的本地路径 |
-| `grant_id` | 否 | 本机对创建端的授权；待接受行为 `NULL`；撤销写 `grants.revoked_at`，不置 `NULL`（v1 遗留的 `NULL` 视为已撤销） |
+| `grant_id` | 否 | 本机对创建端的授权；尚未选择本机目录时为 `NULL`；撤销写 `grants.revoked_at`，不置 `NULL`（v1 遗留的 `NULL` 视为已撤销） |
 | `share_id` | 否 | 本端共享项；同一共享项在每个已配对设备上各有一条映射，镜像映射与旧命令行映射为 `NULL` |
 | `name` | 是 | 共享目录展示名；创建端列表下发，镜像端只保存名称，不保存源端路径 |
 | `generation` | 否 | **本机目录**的代数，内容变更时递增 |
@@ -146,7 +146,7 @@ CREATE INDEX mappings_by_share ON mappings(share_id) WHERE share_id IS NOT NULL;
 | `peer_generation` | 缓存 | 对端上次报告的代数，仅用于"代数未变则跳过清单交换" |
 | `peer_digest` | 缓存 | 对端上次报告的摘要 |
 | `origin` | 否 | `0 = 本端创建`、`1 = 对端创建`；只有 `origin = 0` 的行进入 `MappingsListing` |
-| `accepted` | 否 | `0 = 待接受`（本地目录未选）、`1 = 已接受`；只有已接受的行参与扫描与同步 |
+| `accepted` | 否 | `0 = 本地目录未选`（对端共享的镜像，界面仍直接展示为共享目录）、`1 = 已选择`；只有已选择的行参与扫描与同步 |
 | `missing_listings` | 否 | `origin = 1` 的行连续多少次完整列表缺失；`>= 2` 才删除，见到即清零 |
 
 镜像字段的权威方是**创建端**（`origin = 0` 的那台）：
@@ -292,8 +292,8 @@ CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored
 | 创建共享目录 | `shares` 插入与全部已配对设备的 `mappings` / `grants` 物化，同事务；共享项与映射都写入名称 |
 | 修改共享目录 | `shares.root_path` / `name` 与所有物化映射的 `local_root` / `name` / `grant_id` / 代数 / 摘要更新，并清空各映射 `hash_cache` / `sync_state`，同事务 |
 | 删除共享目录 | 所有物化映射对应 `grants.revoked_at` 置位，删除 `shares` 并级联删除映射，同事务 |
-| 接受镜像映射 | 接收端写 `local_root`、`grant_id`、`default_mode` 与 `accepted = 1`，同事务 |
-| 接受映射 | `mappings.local_root` + `accepted = 1` + `grant_id` 与 `grants` 创建 / 启用，同事务 |
+| 首次选择镜像映射的本机目录 | 接收端写 `local_root`、`grant_id`、`default_mode` 与 `accepted = 1`，同事务；由首次预演隐式提交 |
+| 接受映射（内部） | `mappings.local_root` + `accepted = 1` + `grant_id` 与 `grants` 创建 / 启用，同事务 |
 | 删除映射 | `mappings` 删除与对应 `grants.revoked_at` 置位，同事务 |
 | 修改本机目录 | 旧 `grants.revoked_at` 置位、新授权创建 / 启用、`mappings.local_root` / `grant_id` / 本机代数 / 本机摘要更新，并清空该映射 `hash_cache` / `sync_state`，同事务 |
 

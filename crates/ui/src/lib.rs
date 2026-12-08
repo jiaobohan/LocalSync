@@ -336,8 +336,6 @@ struct UiState {
     previewing: bool,
     syncing: bool,
     dialog_pending: bool,
-    /// 直接接受共享目录（无二次对话框）后的等待标记。
-    accept_pending: bool,
     /// 已加载的回收站条目（按映射合并；打开页签时整体刷新）。
     trash: Vec<TrashView>,
     trash_reset_pending: bool,
@@ -648,14 +646,25 @@ fn wire_callbacks(
             st.selected = Some(mapping_id);
             st.selected_share = None;
             window.set_tech_open(false);
-            if let Some((peer, mode)) = st
+            if let Some((peer, mode, root)) = st
                 .mappings
                 .iter()
                 .find(|m| m.mapping_id == mapping_id)
-                .map(|mapping| (mapping.peer, mapping.mode))
+                .map(|mapping| {
+                    (
+                        mapping.peer,
+                        mapping.mode,
+                        mapping
+                            .root
+                            .as_ref()
+                            .map(|root| root.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                })
             {
                 st.selected_device = Some(peer);
                 window.set_sync_mode_index(mode_index(mode));
+                window.set_mapping_root(root.into());
             }
             refresh_views(&window, &st, &select_models);
         }
@@ -885,12 +894,28 @@ fn wire_callbacks(
             window.set_status_error(true);
             return;
         }
+        if !st.outbound {
+            drop(st);
+            window.set_status("本次连接由对方发起；请在对方设备上开始同步".into());
+            window.set_status_error(true);
+            return;
+        }
+        let accepted = mapping.accepted;
         let mode = mode_from_index(window.get_sync_mode_index());
+        let root = window.get_mapping_root().trim().to_owned();
         drop(st);
-        if handle
-            .borrow()
-            .send(HostCommand::SyncPreview { mapping_id, mode })
-        {
+        let commands = match preview_commands(mapping_id, accepted, mode, &root) {
+            Ok(commands) => commands,
+            Err(detail) => {
+                window.set_status_kind(3);
+                window.set_status(detail.into());
+                return;
+            }
+        };
+        let sent = commands
+            .into_iter()
+            .all(|command| handle.borrow().send(command));
+        if sent {
             let mut st = shared.borrow_mut();
             st.previewing = true;
             create_preview_placeholder(&window, &mut st, &preview_models);
@@ -899,40 +924,6 @@ fn wire_callbacks(
         } else {
             window.set_status("宿主已停止，无法检查变化".into());
             window.set_status_error(true);
-        }
-    });
-
-    let weak = window.as_weak();
-    let handle = Rc::clone(host);
-    let shared = Rc::clone(state);
-    window.on_accept_mapping(move || {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let mut st = shared.borrow_mut();
-        if !window.get_mapping_actions_enabled() {
-            return;
-        }
-        let Some(mapping_id) = st.selected else {
-            return;
-        };
-        let root = window.get_mapping_root().trim().to_owned();
-        if root.is_empty() {
-            window.set_status_kind(3);
-            window.set_status("请先选择本机目录。".into());
-            return;
-        }
-        if handle.borrow().send(HostCommand::AcceptMapping {
-            mapping_id,
-            root: PathBuf::from(root),
-            mode: mode_from_index(window.get_sync_mode_index()),
-        }) {
-            st.accept_pending = true;
-            window.set_status_kind(0);
-            window.set_status("正在接受共享目录……".into());
-        } else {
-            window.set_status_kind(3);
-            window.set_status("宿主已停止，无法接受共享目录".into());
         }
     });
 
@@ -1400,17 +1391,6 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
                 name: window.get_mapping_name().trim().to_owned(),
             })
         }
-        "accept" => {
-            let mapping_id = selected.ok_or("请选择一个待接受的映射")?;
-            if root_text.is_empty() {
-                return Err("请输入本机目录");
-            }
-            Ok(HostCommand::AcceptMapping {
-                mapping_id,
-                root: PathBuf::from(root_text),
-                mode: mode_from_index(window.get_sync_mode_index()),
-            })
-        }
         "change-root" => {
             if root_text.is_empty() {
                 return Err("请输入本机目录");
@@ -1506,7 +1486,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.previewing = false;
             state.syncing = false;
             state.dialog_pending = false;
-            state.accept_pending = false;
             state.pair_connect_after = None;
             state.auto_connect_peer = None;
             state.pending_auto_connect = None;
@@ -1608,7 +1587,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.outbound = false;
             state.previewing = false;
             state.syncing = false;
-            state.accept_pending = false;
             state.trash_refresh_toast = false;
             window.set_outbound(false);
             window.set_connected(false);
@@ -1735,12 +1713,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                     .any(|mapping| mapping.mapping_id == entry.mapping_id)
             });
             refresh_views(window, state, models);
-            if state.accept_pending {
-                state.accept_pending = false;
-                window.set_status_kind(1);
-                window.set_status("已接受共享目录，可以检查变化。".into());
-                show_toast(window, state, "已接受共享目录", false);
-            }
             if state.dialog_pending {
                 let dialog = window.get_dialog();
                 state.dialog_pending = false;
@@ -1988,7 +1960,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_delete_dialog_open(false);
             if window.get_dialog() != "" {
                 state.dialog_pending = false;
-                state.accept_pending = false;
                 window.set_dialog_busy(false);
                 window.set_dialog_error(detail.clone().into());
             }
@@ -2381,13 +2352,12 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
         &state.trusted,
         now_ms(),
     ));
-    window.set_mapping_count(i32::try_from(state.shares.len()).unwrap_or(i32::MAX));
-    window.set_pending_count(
+    window.set_mapping_count(
         i32::try_from(
             state
                 .mappings
                 .iter()
-                .filter(|mapping| !mapping.accepted)
+                .filter(|mapping| !mapping.created_locally)
                 .count(),
         )
         .unwrap_or(i32::MAX),
@@ -2438,7 +2408,7 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
     let mapping_count = state
         .mappings
         .iter()
-        .filter(|mapping| mapping.peer == peer)
+        .filter(|mapping| mapping.peer == peer && !mapping.created_locally)
         .count();
     window.set_selected_device(peer.to_hex().into());
     window.set_peer_title(title.into());
@@ -2500,7 +2470,7 @@ fn clear_selected(window: &MainWindow) {
     window.set_selected_meta("".into());
     window.set_selected_tech("".into());
     window.set_selected_state("".into());
-    window.set_selected_pending(false);
+    window.set_selected_needs_root(false);
     window.set_selected_ready(false);
     window.set_selected_created(false);
     window.set_selected_revoked(false);
@@ -2533,7 +2503,7 @@ fn update_selected(window: &MainWindow, state: &UiState) {
             .into(),
         );
         window.set_selected_state(share_state_label(share).to_owned().into());
-        window.set_selected_pending(false);
+        window.set_selected_needs_root(false);
         window.set_selected_ready(false);
         window.set_selected_created(false);
         window.set_selected_revoked(share.paused);
@@ -2566,7 +2536,7 @@ fn update_selected(window: &MainWindow, state: &UiState) {
     window.set_selected_meta(mapping_meta(mapping).into());
     window.set_selected_tech(mapping_tech(mapping).into());
     window.set_selected_state(state_label(mapping).into());
-    window.set_selected_pending(!mapping.accepted);
+    window.set_selected_needs_root(!mapping.accepted);
     window.set_selected_ready(mapping.accepted && !mapping.grant_revoked);
     window.set_selected_created(mapping.created_locally);
     window.set_selected_revoked(mapping.grant_revoked);
@@ -2729,10 +2699,35 @@ fn request_trash(
     }
 }
 
+/// 首次检查变化时隐式完成本机目录选择（内部 `AcceptMapping`），不单设接受步骤。
+fn preview_commands(
+    mapping_id: MappingId,
+    accepted: bool,
+    mode: SyncMode,
+    root: &str,
+) -> Result<Vec<HostCommand>, &'static str> {
+    let preview = HostCommand::SyncPreview { mapping_id, mode };
+    if accepted {
+        return Ok(vec![preview]);
+    }
+    let root = root.trim();
+    if root.is_empty() {
+        return Err("请先选择本机目录。");
+    }
+    Ok(vec![
+        HostCommand::AcceptMapping {
+            mapping_id,
+            root: PathBuf::from(root),
+            mode,
+        },
+        preview,
+    ])
+}
+
 fn can_preview(state: &UiState, mapping: &MappingView) -> bool {
     // 只有主动拨号的会话可发起预演 / 执行；本地映射管理不受会话方向限制。
-    mapping.accepted
-        && !mapping.grant_revoked
+    // 尚未选择本机目录的对端共享也可预演：首次点击时由 UI 隐式完成目录选择。
+    !mapping.grant_revoked
         && state.outbound
         && state.connected_peer == Some(mapping.peer)
         && !state.previewing
@@ -2883,19 +2878,15 @@ fn trusted_rows(state: &UiState, now: i64) -> Vec<TrustedRow> {
             let prefix = hex_bytes(&device.device_id.as_bytes()[..8]);
             let connected = state.connected_peer == Some(device.device_id);
             let online = connected || discovered.contains(&prefix);
-            let related: Vec<&MappingView> = state
+            let mapping_count = state
                 .mappings
                 .iter()
-                .filter(|mapping| mapping.peer == device.device_id)
-                .collect();
-            let mapping_count = related.len();
-            let pending = related.iter().filter(|mapping| !mapping.accepted).count();
+                .filter(|mapping| mapping.peer == device.device_id && !mapping.created_locally)
+                .count();
             let summary = if mapping_count == 0 {
                 "还没有共享目录".to_owned()
-            } else if pending == 0 {
-                format!("{mapping_count} 个共享目录")
             } else {
-                format!("{mapping_count} 个共享目录 · {pending} 个待接受")
+                format!("{mapping_count} 个共享目录")
             };
             let title = if connected {
                 state
@@ -2966,7 +2957,8 @@ fn trusted_rows(state: &UiState, now: i64) -> Vec<TrustedRow> {
     rows
 }
 
-/// 设备详情里的目录映射：角色 + 映射标识 + 本机目录 + 双方代数 / 摘要。
+/// 设备详情只列对方共享的目录；本端共享目录统一在本机页管理。
+/// 角色 + 映射标识 + 本机目录 + 双方代数 / 摘要。
 fn device_mapping_rows(
     mappings: &[MappingView],
     peer: DeviceId,
@@ -2974,7 +2966,7 @@ fn device_mapping_rows(
 ) -> Vec<MappingRow> {
     mappings
         .iter()
-        .filter(|mapping| mapping.peer == peer)
+        .filter(|mapping| mapping.peer == peer && !mapping.created_locally)
         .map(|mapping| MappingRow {
             id: mapping.mapping_id.to_hex().into(),
             title: mapping_folder(mapping).into(),
@@ -3361,15 +3353,11 @@ fn mode_from_index(index: i32) -> SyncMode {
 }
 
 fn state_label(mapping: &MappingView) -> &'static str {
-    if !mapping.accepted {
-        "待接受"
-    } else if mapping.grant_revoked {
+    if mapping.grant_revoked {
         "已暂停"
-    } else if mapping.created_locally {
-        // 创建端不知道对端是否已接受；本端只确认「已共享」。
-        "已共享"
     } else {
-        "已就绪"
+        // 对端共享目录是否存在本机目录属于内部状态，界面统一显示为已共享。
+        "已共享"
     }
 }
 
@@ -3613,15 +3601,26 @@ mod tests {
 
         fn select(&mut self, mapping_id: MappingId) {
             self.state.selected = Some(mapping_id);
-            if let Some((peer, mode)) = self
+            if let Some((peer, mode, root)) = self
                 .state
                 .mappings
                 .iter()
                 .find(|mapping| mapping.mapping_id == mapping_id)
-                .map(|mapping| (mapping.peer, mapping.mode))
+                .map(|mapping| {
+                    (
+                        mapping.peer,
+                        mapping.mode,
+                        mapping
+                            .root
+                            .as_ref()
+                            .map(|root| root.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                })
             {
                 self.state.selected_device = Some(peer);
                 self.window.set_sync_mode_index(mode_index(mode));
+                self.window.set_mapping_root(root.into());
             }
             refresh_views(&self.window, &self.state, &self.models);
         }
@@ -3954,7 +3953,7 @@ mod tests {
         let mut h = Harness::new();
         h.apply(ready_event());
         h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
-        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        let accepted = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
         h.apply(HostEvent::Mappings(vec![accepted.clone()]));
         h.window.set_tab(0);
         h.open_device(DeviceId::from_bytes([0xab; 32]));
@@ -4168,9 +4167,9 @@ mod tests {
         assert!(fired.get(), "预演面板内的按钮必须响应鼠标点击");
     }
 
-    /// 接受面板的路径输入框必须点击即聚焦，否则只能靠 Tab 才能输入。
+    /// 尚未选择本机目录的对方共享，路径输入框必须点击即聚焦。
     #[test]
-    fn accept_path_input_focuses_on_click() {
+    fn unset_peer_mapping_path_input_focuses_on_click() {
         init_headless_backend();
         let mut h = Harness::new();
         h.apply(ready_event());
@@ -4353,27 +4352,17 @@ mod tests {
             "已连接：peer（192.168.1.20:47001）"
         );
 
-        // 模拟接受映射：对话框提交中，状态行临时文案。
-        harness.window.set_dialog("accept".into());
+        // 模拟本地共享提交：对话框关闭后状态行回到真实结果。
+        harness.window.set_dialog("create".into());
         harness.window.set_dialog_busy(true);
         harness.window.set_status("正在保存共享设置……".into());
         harness.state.dialog_pending = true;
 
-        harness.apply(HostEvent::Mappings(vec![mapping(
-            0x01,
-            0xab,
-            false,
-            true,
-            false,
-            SyncMode::Loose,
-        )]));
+        harness.apply(HostEvent::Mappings(Vec::new()));
 
         assert_eq!(harness.window.get_dialog(), "");
         assert!(!harness.window.get_dialog_busy());
-        assert_eq!(
-            harness.window.get_status(),
-            "已连接：peer（192.168.1.20:47001）"
-        );
+        assert_eq!(harness.window.get_status(), "已共享，所有已配对设备可见");
     }
 
     #[test]
@@ -4682,23 +4671,25 @@ mod tests {
     #[test]
     fn mapping_rows_label_state_origin_and_selection() {
         let peer = DeviceId::from_bytes([0xab; 32]);
-        let pending = mapping(0x01, 0xab, false, false, false, SyncMode::Loose);
-        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Strict);
+        let unset = mapping(0x01, 0xab, false, false, false, SyncMode::Loose);
+        let ready = mapping(0x02, 0xab, false, true, false, SyncMode::Strict);
+        let local = mapping(0x04, 0xab, true, true, false, SyncMode::Loose);
 
-        // 设备详情：同一设备的两条映射都列出，角色与双方状态清晰。
+        // 设备详情只列对方共享的目录；本端物化映射不出现在设备详情。
         let rows = device_mapping_rows(
-            &[pending.clone(), ready.clone()],
+            &[unset.clone(), ready.clone(), local],
             peer,
             Some(ready.mapping_id),
         );
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "docs", "接收端只看到共享目录名称");
         assert_eq!(rows[0].role, "对方共享给我");
-        assert_eq!(rows[0].state, "待接受");
+        assert_eq!(rows[0].state, "已共享", "不再区分待接受与就绪");
         assert_eq!(rows[0].root, "未选择本机目录");
         assert!(!rows[0].selected);
-        assert_eq!(rows[0].meta, "合并 · 待接受");
+        assert_eq!(rows[0].meta, "合并 · 已共享");
         assert_eq!(rows[1].title, "docs");
-        assert_eq!(rows[1].role, "我共享给对方");
+        assert_eq!(rows[1].role, "对方共享给我");
         assert_eq!(rows[1].state, "已共享");
         assert!(rows[1].selected);
 
@@ -4720,7 +4711,7 @@ mod tests {
         assert_eq!(published[2].state, "已共享");
         assert_eq!(published[2].meta, "");
 
-        let revoked = mapping(0x03, 0xab, true, true, true, SyncMode::Loose);
+        let revoked = mapping(0x03, 0xab, false, true, true, SyncMode::Loose);
         let rows = device_mapping_rows(std::slice::from_ref(&revoked), peer, None);
         assert_eq!(rows[0].state, "已暂停");
     }
@@ -4734,8 +4725,8 @@ mod tests {
             trusted(0xab, "laptop"),
             trusted(0x01, "phone"),
         ]));
-        let local = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
-        let peer = mapping(0x03, 0x01, false, false, false, SyncMode::Strict);
+        let local = mapping(0x02, 0xab, false, false, false, SyncMode::Loose);
+        let peer = mapping(0x03, 0x01, true, true, false, SyncMode::Strict);
         h.apply(HostEvent::Mappings(vec![local.clone(), peer]));
         h.apply(HostEvent::Shares(vec![share(
             7,
@@ -4760,7 +4751,7 @@ mod tests {
         assert!(!offline.connected);
         assert!(!offline.online);
 
-        // 进入详情后只显示该设备的映射；本机页只列本端公开目录。
+        // 进入详情后只显示该设备共享给本机的目录；本机页只列本端公开目录。
         h.open_device(DeviceId::from_bytes([0xab; 32]));
         assert_eq!(h.window.get_peer_title(), "laptop");
         assert!(h.window.get_peer_online());
@@ -4944,7 +4935,7 @@ mod tests {
         let mut h = Harness::new();
         h.apply(ready_event());
         h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
-        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        let accepted = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
         h.apply(HostEvent::Mappings(vec![accepted]));
         h.apply(HostEvent::Shares(vec![share(
             7,
@@ -4964,7 +4955,6 @@ mod tests {
         assert_eq!(row.state, "离线");
         assert_eq!(row.summary, "1 个共享目录");
         assert_eq!(h.window.get_mapping_count(), 1);
-        assert_eq!(h.window.get_pending_count(), 0);
         assert!(!h.window.get_connected());
     }
 
@@ -4989,7 +4979,6 @@ mod tests {
         assert_eq!(row.id, "7");
         assert_eq!(row.state, "已共享");
         assert_eq!(row.meta, "");
-        assert_eq!(h.window.get_mapping_count(), 1);
     }
 
     /// 本机页整页一个滚动条：共享目录行计入页面内容高度，不再嵌独立列表滚动。
@@ -5061,7 +5050,7 @@ mod tests {
     }
 
     #[test]
-    fn selecting_pending_mapping_shows_accept_state() {
+    fn selecting_unset_peer_mapping_offers_local_directory() {
         init_headless_backend();
         let mut harness = Harness::new();
         harness.apply(ready_event());
@@ -5076,12 +5065,40 @@ mod tests {
         );
         assert_eq!(harness.window.get_selected_title(), "docs");
         assert_eq!(harness.window.get_selected_role(), "对方共享给我");
-        assert_eq!(harness.window.get_selected_state(), "待接受");
-        assert!(harness.window.get_selected_pending());
+        assert_eq!(harness.window.get_selected_state(), "已共享");
+        assert!(harness.window.get_selected_needs_root());
         assert!(!harness.window.get_selected_ready());
         assert!(!harness.window.get_selected_created());
         assert!(!harness.window.get_selected_can_preview());
         assert!(harness.window.get_selected_tech().contains("代数 3"));
+    }
+
+    #[test]
+    fn first_preview_implicitly_selects_root_then_previews() {
+        let mapping_id = MappingId::from_bytes([0x01; 16]);
+        let commands =
+            preview_commands(mapping_id, false, SyncMode::Strict, "D:/sync/docs").unwrap();
+        assert!(matches!(
+            commands[0],
+            HostCommand::AcceptMapping { mapping_id: id, ref root, mode }
+                if id == mapping_id && root.as_path() == Path::new("D:/sync/docs") && mode == SyncMode::Strict
+        ));
+        assert!(matches!(
+            commands[1],
+            HostCommand::SyncPreview { mapping_id: id, mode }
+                if id == mapping_id && mode == SyncMode::Strict
+        ));
+        assert_eq!(
+            preview_commands(mapping_id, false, SyncMode::Loose, "  ").unwrap_err(),
+            "请先选择本机目录。"
+        );
+
+        let commands = preview_commands(mapping_id, true, SyncMode::Loose, "").unwrap();
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            commands[0],
+            HostCommand::SyncPreview { mapping_id: id, .. } if id == mapping_id
+        ));
     }
 
     #[test]
@@ -5622,20 +5639,10 @@ mod tests {
             "请输入本机目录"
         );
 
-        // 接受 / 删除 / 撤销都使用当前选中的映射。
+        // 修改目录 / 删除 / 撤销都使用当前选中的映射。
         let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
         harness.apply(HostEvent::Mappings(vec![ready.clone()]));
         harness.state.selected = Some(ready.mapping_id);
-
-        harness.window.set_dialog("accept".into());
-        harness.window.set_mapping_root("D:/sync/other".into());
-        harness.window.set_sync_mode_index(1);
-        let command = dialog_command(&harness.window, &harness.state).unwrap();
-        assert!(matches!(
-            command,
-            HostCommand::AcceptMapping { mapping_id, mode, .. }
-                if mapping_id == ready.mapping_id && mode == SyncMode::Strict
-        ));
 
         harness.window.set_dialog("change-root".into());
         harness.window.set_mapping_root("D:/sync/new".into());
@@ -5963,7 +5970,7 @@ mod tests {
     }
 
     #[test]
-    fn home_device_rows_track_connection_online_and_pending() {
+    fn home_device_rows_track_connection_and_online() {
         let now = 10 * 86_400_000;
         let state = UiState {
             trusted: vec![trusted(0xab, "laptop"), trusted(0x01, "phone")],
@@ -5985,7 +5992,7 @@ mod tests {
         assert!(rows[0].online);
         assert!(rows[0].connected);
         assert_eq!(rows[0].state, "已连接");
-        assert_eq!(rows[0].summary, "2 个共享目录 · 1 个待接受");
+        assert_eq!(rows[0].summary, "2 个共享目录");
         assert_eq!(rows[1].title, "phone");
         assert!(rows[1].online);
         assert!(!rows[1].connected);
@@ -6291,7 +6298,7 @@ mod tests {
             trusted(0x01, "phone"),
             trusted(0xab, "laptop"),
         ]));
-        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        let accepted = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
         let pending = mapping(0x03, 0x01, false, false, false, SyncMode::Strict);
         mappings.apply(HostEvent::Mappings(vec![accepted.clone(), pending.clone()]));
         mappings.apply(connected_event(0xab, "laptop"));
@@ -6301,17 +6308,10 @@ mod tests {
         mappings.snapshot(&out.join("m7d-devices-900x600.png"), 900.0, 600.0);
         mappings.snapshot(&out.join("m7d-devices-min-640x420.png"), 640.0, 420.0);
 
-        // 待接受映射：目录输入与接受对话框（pending 属于 phone）。
+        // 对方共享目录：首次选择本机目录，不出现独立的接受对话框。
         mappings.open_device(DeviceId::from_bytes([0x01; 32]));
         mappings.select(pending.mapping_id);
-        mappings.snapshot(&out.join("m7d-pending-accept-900x600.png"), 900.0, 600.0);
-        mappings.window.set_dialog("accept".into());
-        mappings
-            .window
-            .set_dialog_title("接受共享目录：phone".into());
-        mappings.window.set_dialog_hint("".into());
-        mappings.snapshot(&out.join("m7d-accept-dialog-900x600.png"), 900.0, 600.0);
-        mappings.window.set_dialog("".into());
+        mappings.snapshot(&out.join("m7d-peer-share-900x600.png"), 900.0, 600.0);
 
         mappings.open_device(DeviceId::from_bytes([0xab; 32]));
         mappings.select(accepted.mapping_id);
