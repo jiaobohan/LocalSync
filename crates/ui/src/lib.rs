@@ -4921,6 +4921,43 @@ mod tests {
         assert_eq!(h.window.get_mapping_count(), 1);
     }
 
+    /// 本机页整页一个滚动条：共享目录行计入页面内容高度，不再嵌独立列表滚动。
+    #[test]
+    fn local_page_scrolls_all_shares_as_one_page() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_tab(1);
+        show_sized(&h.window, 900.0, 600.0);
+        // change tracker 在元素创建时不会上报初始高度；先渲染空页并下发一次
+        // 共享目录建立基线，再下发最终列表读取整页内容高度。
+        let _ = h.window.window().take_snapshot();
+        h.apply(HostEvent::Shares(vec![share(
+            7,
+            "docs",
+            "D:/sync/docs",
+            false,
+            1,
+            1,
+        )]));
+        let _ = h.window.window().take_snapshot();
+
+        h.apply(HostEvent::Shares(vec![
+            share(7, "docs", "D:/sync/docs", false, 1, 1),
+            share(8, "photos", "D:/sync/photos", false, 1, 1),
+            share(9, "music", "D:/sync/music", false, 1, 1),
+            share(10, "archive", "D:/sync/archive", false, 1, 1),
+        ]));
+        let _ = h.window.window().take_snapshot();
+        let content = h.window.get_local_content_height();
+
+        // 900×600 窗口下四行共享目录超过窗口高度：滚动条属于整页，而不是列表内部。
+        assert!(
+            content > 600.0,
+            "多个共享目录应由整页滚动承载：content={content}"
+        );
+    }
+
     #[test]
     fn selecting_pending_mapping_shows_accept_state() {
         init_headless_backend();

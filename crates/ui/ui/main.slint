@@ -536,6 +536,8 @@ export component MainWindow inherits Window {
     out property <length> preview-footer-height: 0px;
     out property <length> preview-pane-height: max(0px, root.content-height - 24px);
     out property <length> preview-row-pitch: Theme.preview-row-height + Theme.space-2xs;
+    // 本机页整页滚动的内容高度（布局回归）。
+    out property <length> local-content-height: 0px;
     property <bool> preview-danger: root.needs-delete-confirm;
     in property <bool> tech-open: false;
 
@@ -1807,107 +1809,117 @@ export component MainWindow inherits Window {
             // ==============================================================
             // 1. 本机
             // ==============================================================
-            if root.tab == 1 : VerticalBox {
+            // 本机页整页共享一个滚动条：标题、身份、说明与共享目录一起滚动，
+            // 不再把目录列表嵌进独立滚动的 ListView。
+            if root.tab == 1 : ScrollView {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
-                padding-left: root.page-pad;
-                padding-right: root.page-pad;
-                padding-top: root.short ? Theme.space-3 : Theme.space-5;
-                padding-bottom: Theme.space-4;
-                spacing: root.short ? Theme.space-2 : Theme.space-3;
+                content-width: self.width;
 
-                PageHeader {
-                    title: "本机";
-                    subtitle: "设备身份与本机共享的目录。";
-                    dense: root.short;
-                    large: root.mobile;
-                }
+                local-content := VerticalBox {
+                    width: 100%;
+                    alignment: start;
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: root.short ? Theme.space-3 : Theme.space-5;
+                    padding-bottom: Theme.space-4;
+                    spacing: root.short ? Theme.space-2 : Theme.space-3;
+                    changed height => { root.local-content-height = self.height; }
 
-                // 身份卡片：单一标签列，桌面与移动端的三行数值严格对齐。
-                if !root.short : Card {
-                    vertical-stretch: 0;
-                    VerticalBox {
-                        padding: Theme.space-3;
-                        SelfDetails {
-                            device-id: root.device-id;
-                            device-id-full: root.device-id-full;
-                            listen: root.listen;
-                            protection: root.protection;
+                    PageHeader {
+                        title: "本机";
+                        subtitle: "设备身份与本机共享的目录。";
+                        dense: root.short;
+                        large: root.mobile;
+                    }
+
+                    // 身份卡片：单一标签列，桌面与移动端的三行数值严格对齐。
+                    if !root.short : Card {
+                        vertical-stretch: 0;
+                        VerticalBox {
+                            padding: Theme.space-3;
+                            SelfDetails {
+                                device-id: root.device-id;
+                                device-id-full: root.device-id-full;
+                                listen: root.listen;
+                                protection: root.protection;
+                            }
                         }
                     }
-                }
 
-                HorizontalBox {
-                    vertical-stretch: 0;
-                    spacing: Theme.space-2;
-                    Text {
-                        text: "我共享的目录";
-                        font-size: Theme.font-title;
-                        font-weight: 600;
-                        color: Theme.text;
+                    HorizontalBox {
+                        vertical-stretch: 0;
+                        spacing: Theme.space-2;
+                        Text {
+                            text: "我共享的目录";
+                            font-size: Theme.font-title;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Badge {
+                            text: "\{root.published.length}";
+                            tone: 0;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        create-button := AppButton {
+                            text: "添加共享目录";
+                            primary: true;
+                            enabled: !root.syncing && !root.previewing;
+                            changed height => { root.create-button-height = self.height; }
+                            clicked => {
+                                root.dialog = "create";
+                                root.dialog-title = "共享目录";
+                                root.dialog-hint = "选择一个本机目录共享给所有已配对设备；新配对的设备也会自动可见。";
+                                root.mapping-root = "";
+                                root.mapping-name = "";
+                                root.dialog-error = "";
+                                root.dialog-busy = false;
+                            }
+                        }
                     }
-                    Badge {
-                        text: "\{root.published.length}";
+
+                    if !root.short : Text {
+                        vertical-stretch: 0;
+                        text: "共享目录是只读源：对方只能读取；写入与删除永远只发生在本机。";
+                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    if root.connected && !root.outbound : Notice {
+                        vertical-stretch: 0;
+                        text: "本次会话由对方发起：本机仍可管理共享目录；同步由对方发起。";
                         tone: 0;
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                    create-button := AppButton {
-                        text: "添加共享目录";
-                        primary: true;
-                        enabled: !root.syncing && !root.previewing;
-                        changed height => { root.create-button-height = self.height; }
-                        clicked => {
-                            root.dialog = "create";
-                            root.dialog-title = "共享目录";
-                            root.dialog-hint = "选择一个本机目录共享给所有已配对设备；新配对的设备也会自动可见。";
-                            root.mapping-root = "";
-                            root.mapping-name = "";
-                            root.dialog-error = "";
-                            root.dialog-busy = false;
-                        }
+
+                    if root.published.length == 0 : EmptyState {
+                        vertical-stretch: 1;
+                        padding: Theme.space-3;
+                        spacing: Theme.space-2;
+                        icon-name: "folder";
+                        title: "还没有共享目录";
+                        body: "添加一个本机目录；当前对所有已配对设备可见，没有设备时设置也会保存在本机。";
                     }
-                }
 
-                if !root.short : Text {
-                    vertical-stretch: 0;
-                    text: "共享目录是只读源：对方只能读取；写入与删除永远只发生在本机。";
-                    font-size: Theme.font-small;
-                    color: Theme.text-secondary;
-                    wrap: word-wrap;
-                }
-
-                if root.connected && !root.outbound : Notice {
-                    vertical-stretch: 0;
-                    text: "本次会话由对方发起：本机仍可管理共享目录；同步由对方发起。";
-                    tone: 0;
-                }
-
-                if root.published.length == 0 : EmptyState {
-                    vertical-stretch: 1;
-                    padding: Theme.space-3;
-                    spacing: Theme.space-2;
-                    icon-name: "folder";
-                    title: "还没有共享目录";
-                    body: "添加一个本机目录；当前对所有已配对设备可见，没有设备时设置也会保存在本机。";
-                }
-
-                // 共享目录列表：虚拟化滚动，目录多时不再把页面撑出窗口。
-                if root.published.length > 0 : Rectangle {
-                    vertical-stretch: 1;
-                    ListView {
-                        width: 100%;
-                        height: 100%;
+                    // 共享目录行按内容取高：卡片不再固定 108px，多行时不会互相覆盖。
+                    if root.published.length > 0 : VerticalBox {
+                        padding: 0px;
+                        spacing: Theme.space-2;
+                        alignment: start;
+                        vertical-stretch: 0;
                         for row in root.published : VerticalBox {
                             padding: 0px;
-                            height: 108px;
-                            padding-bottom: Theme.space-2;
+                            vertical-stretch: 0;
                             Card {
                                 width: 100%;
+                                min-height: 100px;
                                 VerticalBox {
                                     padding: Theme.space-3;
                                     spacing: Theme.space-2;
+                                    alignment: start;
 
                                     HorizontalBox {
+                                        padding: 0px;
                                         spacing: Theme.space-3;
                                         Rectangle {
                                             width: 40px;
@@ -1923,6 +1935,7 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                         VerticalBox {
+                                            padding: 0px;
                                             horizontal-stretch: 1;
                                             spacing: 3px;
                                             Text {
@@ -1954,6 +1967,7 @@ export component MainWindow inherits Window {
                                     }
 
                                     HorizontalBox {
+                                        padding: 0px;
                                         spacing: Theme.space-2;
                                         Text {
                                             text: row.meta;
