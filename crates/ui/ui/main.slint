@@ -532,6 +532,8 @@ export component MainWindow inherits Window {
     out property <length> preview-header-height: 0px;
     out property <length> detail-viewport-height: tabs-viewport.height;
     out property <length> content-height: tabs-viewport.height;
+    // 页签内容列宽度（布局回归）：移动端单栏必须铺满窗口。
+    out property <length> page-width: tabs-viewport.width;
     out property <length> preview-list-space: 0px;
     out property <length> preview-footer-height: 0px;
     out property <length> preview-pane-height: max(0px, root.content-height - 24px);
@@ -682,7 +684,11 @@ export component MainWindow inherits Window {
                     background: Theme.border;
                 }
 
+                // 布局默认按内容取高；必须显式撑满 52px 并在交叉轴居中，
+                // 否则品牌与连接状态点会贴住屏幕顶边（安全区内边距之上）。
                 HorizontalBox {
+                    height: 100%;
+                    cross-axis-alignment: center;
                     padding: 0px;
                     padding-left: root.page-pad;
                     padding-right: root.page-pad;
@@ -2105,6 +2111,9 @@ export component MainWindow inherits Window {
         // 移动端底部导航
         // ------------------------------------------------------------------
         if root.mobile : Rectangle {
+            // NavTab 的隐式 max-width 会把整列布局的宽度压到内容宽；
+            // 显式放开，保证移动端单栏始终铺满窗口。
+            max-width: 100000px;
             height: 52px + root.safe-area-insets.bottom;
             background: Theme.surface;
             Rectangle {
@@ -2336,6 +2345,9 @@ export component MainWindow inherits Window {
 
                                     VerticalBox {
                                         horizontal-stretch: 1;
+                                        // 允许文本列压到 0：360 宽时地址按省略号收尾，
+                                        // 否则会把「配对」按钮挤出卡片、压到滚动条上。
+                                        min-width: 0px;
                                         spacing: 2px;
                                         HorizontalBox {
                                             spacing: Theme.space-2;
@@ -2368,6 +2380,9 @@ export component MainWindow inherits Window {
 
                                     if peer.action != "已连接" : AppButton {
                                         text: peer.action;
+                                        // 紧凑窗口用紧凑按钮：360 宽以下仍要给
+                                        // 标题、状态徽标和地址留出宽度。
+                                        small: root.compact;
                                         primary: true;
                                         enabled: root.actions-enabled;
                                         clicked => {

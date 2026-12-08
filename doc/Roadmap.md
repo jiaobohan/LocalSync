@@ -162,9 +162,11 @@
 | 切片 | 内容 | 状态 |
 |---|---|---|
 | M8a | Android 构建链与界面骨架：`crates/ui` 拆 lib / bin、`android_main`、内部数据目录、APK 元数据与权限、16 KB 对齐 | 构建完成（2026-12-06）；真机启动待验证 |
-| M8b | 窄屏单栏布局：设备 / 本机 / 回收站一屏一栏，目录详情与对话框全宽 | 单栏布局完成（2026-12-06）；真机待验证 |
+| M8b | 窄屏单栏布局：设备 / 本机 / 回收站一屏一栏，目录详情与对话框全宽 | 单栏布局完成（2026-12-06）；移动端布局回归补齐（2026-12-08）；真机待验证 |
 | M8c | Kotlin 胶水：全文件权限、前台服务与通知、`MulticastLock` / Wi-Fi 绑定、媒体库刷新、日志导出 | 未开始 |
 | M8d | 真机 ↔ 桌面双向同步与国产 ROM 排障验收 | 未开始 |
+
+**M8b 证据**：`cargo test --workspace --offline` 388 passed / 0 failed / 4 ignored；`cargo test -p localsync-ui --offline` 61 passed / 3 ignored；`cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline` 通过。关键用例：`ui::mobile_column_fills_window_width`、`ui::mobile_top_bar_centers_content`、`ui::discover_action_button_stays_inside_card_on_phone`。
 
 **退出标准**：真机与桌面完成一次双向同步；国产 ROM 上可自助排障。
 

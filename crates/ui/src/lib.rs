@@ -3720,20 +3720,46 @@ mod tests {
         }
 
         fn snapshot(&self, path: &Path, width: f32, height: f32) {
+            self.render(width, height).save(path).unwrap();
+        }
+
+        /// 按窗口逻辑尺寸渲染到内存位图，供布局回归断言使用（不落盘）。
+        fn render(&self, width: f32, height: f32) -> image::RgbaImage {
             apply_layout_flags(&self.window, width, height);
             self.window.show().unwrap();
             self.window
                 .window()
                 .set_size(slint::LogicalSize::new(width, height));
             let buffer = self.window.window().take_snapshot().unwrap();
-            let image = image::RgbaImage::from_raw(
-                buffer.width(),
-                buffer.height(),
-                buffer.as_bytes().to_vec(),
-            )
-            .unwrap();
-            image.save(path).unwrap();
+            image::RgbaImage::from_raw(buffer.width(), buffer.height(), buffer.as_bytes().to_vec())
+                .unwrap()
         }
+    }
+
+    /// 主色像素判定：`Theme.accent`、`success` 这类青绿在浅色 / 深色下都满足。
+    fn is_teal(pixel: &image::Rgba<u8>) -> bool {
+        let [r, g, b, _] = pixel.0;
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        g > 90 && g > r + 40 && b > r + 30 && b < g + 20
+    }
+
+    /// 统计矩形区域内所有主色像素的坐标。
+    fn teal_pixels(
+        image: &image::RgbaImage,
+        x0: u32,
+        x1: u32,
+        y0: u32,
+        y1: u32,
+    ) -> Vec<(u32, u32)> {
+        let mut hits = Vec::new();
+        for y in y0..y1.min(image.height()) {
+            for x in x0..x1.min(image.width()) {
+                if is_teal(image.get_pixel(x, y)) {
+                    hits.push((x, y));
+                }
+            }
+        }
+        hits
     }
 
     fn ready_event() -> HostEvent {
@@ -4067,6 +4093,66 @@ mod tests {
             h.window.get_selected_mapping(),
             accepted.mapping_id.to_hex()
         );
+    }
+
+    /// 移动端单栏必须铺满窗口：底部导航的内容宽度曾把整列压到 224px，
+    /// 320–360 宽的手机上右侧留下大片空白。
+    #[test]
+    fn mobile_column_fills_window_width() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.window.set_mobile(true);
+        h.apply(ready_event());
+        for (width, height) in [(360.0_f32, 760.0_f32), (500.0, 800.0)] {
+            show_sized(&h.window, width, height);
+            // 布局在渲染时结算；先渲染一帧再读度量。
+            let _ = h.window.window().take_snapshot();
+            assert_eq!(
+                h.window.get_page_width(),
+                width,
+                "{width} 宽的手机窗口内容列没有铺满"
+            );
+        }
+    }
+
+    /// 移动端顶栏内容在 52px 内垂直居中；曾整体贴住屏幕顶边（状态点被裁掉一半）。
+    #[test]
+    fn mobile_top_bar_centers_content() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.window.set_mobile(true);
+        h.apply(ready_event());
+        let image = h.render(360.0, 760.0);
+        let brand = teal_pixels(&image, 0, 80, 0, 52);
+        assert!(!brand.is_empty(), "顶栏品牌标记没有渲染出来");
+        let top = brand.iter().map(|(_, y)| *y).min().unwrap();
+        let bottom = brand.iter().map(|(_, y)| *y).max().unwrap();
+        assert!(
+            top >= 8 && bottom <= 44,
+            "顶栏品牌没有垂直居中：y={top}..{bottom}"
+        );
+    }
+
+    /// 360 宽时「添加设备」列表行的操作按钮必须留在卡片内：
+    /// 文本列不可压缩曾把「配对」按钮挤出卡片、压到滚动条上。
+    #[test]
+    fn discover_action_button_stays_inside_card_on_phone() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.window.set_mobile(true);
+        h.apply(ready_event());
+        h.apply(HostEvent::Peers(vec![
+            displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
+            displayed_peer(0x01, "phone", "192.168.1.21:47001"),
+        ]));
+        h.window.set_discovery_open(true);
+        let image = h.render(360.0, 760.0);
+        // 卡片内容右边界 ≈ 308（16 对话框 + 24 内边距 + 280 卡片 − 12 卡片内边距），
+        // 滚动条在 314 左右；按钮任何主色像素都不该越过 310。
+        let action = teal_pixels(&image, 0, 360, 300, 650);
+        assert!(!action.is_empty(), "没有找到列表行的主操作按钮");
+        let right = action.iter().map(|(x, _)| *x).max().unwrap();
+        assert!(right < 310, "「配对」按钮越过卡片内容右边界：x={right}");
     }
 
     /// 预演头部重排后，900×600 常规窗口要能看到 ≥5 行差异。
