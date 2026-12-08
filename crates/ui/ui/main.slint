@@ -17,10 +17,6 @@ export struct PeerRow {
     title: string,
     host: string,
     addresses: string,
-    trusted: bool,
-    online: bool,
-    action: string,
-    state: string,
 }
 
 export struct PairRequestRow {
@@ -520,6 +516,8 @@ export component MainWindow inherits Window {
     in property <float> repaint-pulse: 0.0;
 
     in property <[PeerRow]> peers;
+    // 发现到的设备总数（含已配对）：用来区分「正在搜索」与「都已配对」两种空态。
+    in property <int> nearby-count: 0;
     in property <[PairRequestRow]> pair-requests;
     in property <int> pair-request-count: 0;
     in property <bool> pair-request-busy: false;
@@ -615,9 +613,11 @@ export component MainWindow inherits Window {
     out property <length> device-content-height: 0px;
     // 入站配对请求提示条高度（布局回归）：必须保持单行紧凑。
     out property <length> pair-hint-height: root.pair-request-count > 0 && !root.discovery-open ? Theme.pair-hint-height : 0px;
-    // 「添加设备」子窗口的面板高度与内容首选高度（布局回归）。
+    // 「添加设备」子窗口的面板尺寸、正文自然高度与正文可视高度（布局回归）。
+    out property <length> discovery-panel-width: 0px;
     out property <length> discovery-panel-height: 0px;
     out property <length> discovery-content-height: 0px;
+    out property <length> discovery-viewport-height: 0px;
     property <bool> preview-danger: root.needs-delete-confirm;
     in property <bool> tech-open: false;
 
@@ -673,7 +673,6 @@ export component MainWindow inherits Window {
     callback request-quit();
     callback confirm-quit();
     callback cancel-quit();
-    callback connect-peer(prefix: string, title: string);
     callback connect-trusted(prefix: string, addr: string, title: string);
     callback pair-peer(prefix: string, title: string);
     callback pair-respond(accept: bool);
@@ -1118,12 +1117,24 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        Text {
+                        HorizontalBox {
                             vertical-stretch: 0;
-                            text: root.peer-addr;
-                            font-size: Theme.font-caption;
-                            color: Theme.text-secondary;
-                            overflow: elide;
+                            spacing: Theme.space-2;
+                            Text {
+                                text: root.peer-addr;
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            // 已配对设备的连接入口：「添加设备」只列未配对设备。
+                            if !root.peer-connected : AppButton {
+                                text: root.connecting ? "连接中…" : "连接";
+                                small: true;
+                                primary: true;
+                                enabled: root.actions-enabled && (root.peer-online || root.peer-last-addr != "");
+                                clicked => { root.connect-trusted(root.peer-prefix, root.peer-last-addr, root.peer-title); }
+                            }
                         }
                         Text {
                             vertical-stretch: 0;
@@ -2085,18 +2096,26 @@ export component MainWindow inherits Window {
         panel := Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(parent.width - 32px, 720px);
-            // 内容决定高度：配对请求行紧凑后不再用固定魔法值撑高子窗口。
-            // 附近设备列表有上限并可滚动，窗口过矮时只显示一行。
-            height: min(parent.height - 40px, max(240px, panel-content.preferred-height + 2px));
+            // 子窗口放大到 800 宽；高度随内容增长，超出可用区域时只滚动正文。
+            width: min(parent.width - 32px, 800px);
+            // 标题行固定，正文自然高度决定窗口高度；正文超高时只滚动正文，
+            // 面板本身始终留在可见区域内。
+            height: min(parent.height - 40px, max(280px, header-row.preferred-height + body-content.preferred-height + 2 * self.pad + self.gap));
             changed height => { root.discovery-panel-height = self.height; }
+            changed width => { root.discovery-panel-width = self.width; }
             clip: true;
             background: Theme.surface;
             border-width: 1px;
             border-color: Theme.border;
             border-radius: Theme.radius-lg;
 
+            // 短窗口收紧内边距与行距，与页面断点保持一致。
+            private property <length> pad: root.short ? Theme.space-4 : Theme.dialog-padding;
+            private property <length> gap: root.short ? Theme.space-2 : Theme.space-3;
+
             focus := FocusScope {
+                width: 100%;
+                height: 100%;
                 init => { self.focus(); }
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
@@ -2107,11 +2126,11 @@ export component MainWindow inherits Window {
                 }
 
                 panel-content := VerticalBox {
-                    padding: root.short ? Theme.space-4 : Theme.dialog-padding;
-                    spacing: root.short ? Theme.space-2 : Theme.space-3;
-                    changed preferred-height => { root.discovery-content-height = self.preferred-height; }
+                    height: 100%;
+                    padding: panel.pad;
+                    spacing: panel.gap;
 
-                    HorizontalBox {
+                    header-row := HorizontalBox {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         Text {
@@ -2129,233 +2148,234 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.connected : Notice {
-                        text: "已有会话；请先断开。";
-                        vertical-stretch: 0;
-                        tone: 0;
-                        action-text: "断开";
-                        action => { root.disconnect(); }
-                    }
+                    // 正文整块共享一个滚动条：会话提示、配对请求与附近设备一起滚动，
+                    // 附近设备不再嵌进自带滚动条的 ListView。
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        changed height => { root.discovery-viewport-height = self.height; }
 
-                    if root.pair-requests.length > 0 : VerticalBox {
-                        spacing: Theme.space-2;
-                        alignment: start;
-                        vertical-stretch: 0;
-                        HorizontalBox {
-                            vertical-stretch: 0;
-                            spacing: Theme.space-2;
-                            Text {
-                                text: "配对请求";
-                                font-size: Theme.font-title;
-                                font-weight: 600;
-                                color: Theme.text;
-                                horizontal-stretch: 1;
+                        body-content := VerticalBox {
+                            width: 100%;
+                            alignment: start;
+                            // 右侧留出滚动条槽位，卡片与操作按钮不被滚动条压住。
+                            padding-right: Theme.space-2;
+                            spacing: panel.gap;
+                            changed preferred-height => { root.discovery-content-height = self.preferred-height; }
+
+                            if root.connected : Notice {
+                                text: "已有会话；请先断开。";
+                                vertical-stretch: 0;
+                                tone: 0;
+                                action-text: "断开";
+                                action => { root.disconnect(); }
                             }
-                            Badge {
-                                text: "\{root.pair-requests.length}";
-                                tone: 3;
-                            }
-                        }
-                        for request in root.pair-requests : VerticalBox {
-                            padding: 0px;
-                            // 重复项不按内容自动取高：显式给卡片高度，等待对端确认时多一行。
-                            height: root.pair-request-busy ? 120px : 98px;
-                            Card {
-                                width: 100%;
-                                height: 100%;
-                                VerticalBox {
-                                    padding: Theme.space-3;
-                                    spacing: Theme.space-2;
-                                    alignment: start;
+
+                            if root.pair-requests.length > 0 : VerticalBox {
+                                spacing: Theme.space-2;
+                                alignment: start;
+                                vertical-stretch: 0;
+                                HorizontalBox {
                                     vertical-stretch: 0;
+                                    spacing: Theme.space-2;
+                                    Text {
+                                        text: "配对请求";
+                                        font-size: Theme.font-title;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Badge {
+                                        text: "\{root.pair-requests.length}";
+                                        tone: 3;
+                                    }
+                                }
+                                for request in root.pair-requests : VerticalBox {
+                                    padding: 0px;
+                                    // 重复项不按内容自动取高：显式给卡片高度，等待对端确认时多一行。
+                                    height: root.pair-request-busy ? 120px : 98px;
+                                    Card {
+                                        width: 100%;
+                                        height: 100%;
+                                        VerticalBox {
+                                            padding: Theme.space-3;
+                                            spacing: Theme.space-2;
+                                            alignment: start;
+                                            vertical-stretch: 0;
+                                            HorizontalBox {
+                                                height: 36px;
+                                                vertical-stretch: 0;
+                                                spacing: Theme.space-2;
+                                                cross-axis-alignment: center;
+                                                Rectangle {
+                                                    width: 36px;
+                                                    height: 36px;
+                                                    border-radius: Theme.radius-md;
+                                                    background: Theme.warning-soft;
+                                                    Icon {
+                                                        x: (parent.width - self.width) / 2;
+                                                        y: (parent.height - self.height) / 2;
+                                                        name: "device";
+                                                        size: 18px;
+                                                        color: Theme.warning;
+                                                    }
+                                                }
+                                                VerticalBox {
+                                                    horizontal-stretch: 1;
+                                                    // 允许文本列压到 0：手机上名称与设备前缀按省略号收尾，
+                                                    // 短码和操作按钮始终留在卡片内。
+                                                    min-width: 0px;
+                                                    spacing: 1px;
+                                                    Text {
+                                                        text: request.title;
+                                                        font-weight: 600;
+                                                        color: Theme.text;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: "设备 " + request.prefix;
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-secondary;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                VerticalBox {
+                                                    spacing: 0px;
+                                                    Text {
+                                                        text: "短码";
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-secondary;
+                                                        horizontal-alignment: right;
+                                                    }
+                                                    Text {
+                                                        text: request.code;
+                                                        font-size: Theme.font-body;
+                                                        font-weight: 600;
+                                                        letter-spacing: 1px;
+                                                        color: Theme.text;
+                                                        horizontal-alignment: right;
+                                                    }
+                                                }
+                                            }
+                                            HorizontalBox {
+                                                height: 28px;
+                                                vertical-stretch: 0;
+                                                spacing: Theme.space-2;
+                                                alignment: end;
+                                                Rectangle { horizontal-stretch: 1; }
+                                                AppButton {
+                                                    text: "拒绝";
+                                                    small: true;
+                                                    ghost: true;
+                                                    enabled: root.actions-enabled && !root.pair-request-busy;
+                                                    clicked => { root.pair-respond(false); }
+                                                }
+                                                AppButton {
+                                                    text: "短码一致，接受";
+                                                    small: true;
+                                                    primary: true;
+                                                    enabled: root.actions-enabled && !root.pair-request-busy;
+                                                    clicked => { root.pair-respond(true); }
+                                                }
+                                            }
+                                            if root.pair-request-busy : Text {
+                                                text: "正在等待对端确认……";
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-secondary;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.pair-requests.length > 0 && root.peers.length > 0 : Divider { }
+
+                            if root.peers.length > 0 : Text {
+                                text: "附近设备";
+                                vertical-stretch: 0;
+                                font-size: Theme.font-small;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+
+                            if root.peers.length == 0 && root.pair-requests.length == 0 : EmptyState {
+                                icon-name: "search";
+                                // 发现结果全部已配对时不能再说“正在搜索”。
+                                title: root.nearby-count > 0 ? "附近的设备都已配对" : "正在搜索附近设备…";
+                            }
+
+                            // 设备行按内容取高：多出来的设备交给正文共享滚动条，
+                            // 不再限行或另起一个内部滚动列表。
+                            if root.peers.length > 0 : VerticalBox {
+                                alignment: start;
+                                vertical-stretch: 0;
+                                spacing: Theme.space-2;
+                                for peer in root.peers : Card {
+                                    width: 100%;
+                                    min-height: 76px;
                                     HorizontalBox {
-                                        height: 36px;
-                                        vertical-stretch: 0;
-                                        spacing: Theme.space-2;
+                                        padding: Theme.space-3;
+                                        spacing: Theme.space-3;
                                         cross-axis-alignment: center;
+
                                         Rectangle {
-                                            width: 36px;
-                                            height: 36px;
+                                            width: 40px;
+                                            height: 40px;
                                             border-radius: Theme.radius-md;
-                                            background: Theme.warning-soft;
+                                            background: Theme.accent-soft;
                                             Icon {
                                                 x: (parent.width - self.width) / 2;
                                                 y: (parent.height - self.height) / 2;
                                                 name: "device";
-                                                size: 18px;
-                                                color: Theme.warning;
+                                                size: 20px;
+                                                color: Theme.accent;
                                             }
                                         }
+
                                         VerticalBox {
                                             horizontal-stretch: 1;
-                                            // 允许文本列压到 0：手机上名称与设备前缀按省略号收尾，
-                                            // 短码和操作按钮始终留在卡片内。
+                                            // 允许文本列压到 0：360 宽时地址按省略号收尾，
+                                            // 否则会把「配对」按钮挤出卡片、压到滚动条上。
                                             min-width: 0px;
-                                            spacing: 1px;
-                                            Text {
-                                                text: request.title;
-                                                font-weight: 600;
-                                                color: Theme.text;
-                                                overflow: elide;
-                                            }
-                                            Text {
-                                                text: "设备 " + request.prefix;
-                                                font-size: Theme.font-caption;
-                                                color: Theme.text-secondary;
-                                                overflow: elide;
-                                            }
-                                        }
-                                        VerticalBox {
-                                            spacing: 0px;
-                                            Text {
-                                                text: "短码";
-                                                font-size: Theme.font-caption;
-                                                color: Theme.text-secondary;
-                                                horizontal-alignment: right;
-                                            }
-                                            Text {
-                                                text: request.code;
-                                                font-size: Theme.font-body;
-                                                font-weight: 600;
-                                                letter-spacing: 1px;
-                                                color: Theme.text;
-                                                horizontal-alignment: right;
-                                            }
-                                        }
-                                    }
-                                    HorizontalBox {
-                                        height: 28px;
-                                        vertical-stretch: 0;
-                                        spacing: Theme.space-2;
-                                        alignment: end;
-                                        Rectangle { horizontal-stretch: 1; }
-                                        AppButton {
-                                            text: "拒绝";
-                                            small: true;
-                                            ghost: true;
-                                            enabled: root.actions-enabled && !root.pair-request-busy;
-                                            clicked => { root.pair-respond(false); }
-                                        }
-                                        AppButton {
-                                            text: "短码一致，接受";
-                                            small: true;
-                                            primary: true;
-                                            enabled: root.actions-enabled && !root.pair-request-busy;
-                                            clicked => { root.pair-respond(true); }
-                                        }
-                                    }
-                                    if root.pair-request-busy : Text {
-                                        text: "正在等待对端确认……";
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text-secondary;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if root.pair-requests.length > 0 && root.peers.length > 0 : Divider { }
-
-                    if root.peers.length > 0 : Text {
-                        text: "附近设备";
-                        vertical-stretch: 0;
-                        font-size: Theme.font-small;
-                        font-weight: 600;
-                        color: Theme.text-secondary;
-                    }
-
-                    if root.peers.length == 0 && root.pair-requests.length == 0 : EmptyState {
-                        icon-name: "search";
-                        title: "正在搜索附近设备…";
-                    }
-
-                    if root.peers.length > 0 : ListView {
-                        width: 100%;
-                        // 窗口高度不足时只留一行，其余靠列表自身滚动；
-                        // 常规窗口最多三行，避免子窗口被附近设备无限撑高。
-                        height: min(root.peers.length * 84px, root.short ? 84px : root.compact ? 168px : 252px);
-                        for peer in root.peers : VerticalBox {
-                            padding: 0px;
-                            padding-bottom: Theme.space-2;
-                            Card {
-                                width: 100%;
-                                min-height: 76px;
-                                HorizontalBox {
-                                    padding: Theme.space-3;
-                                    spacing: Theme.space-3;
-                                    cross-axis-alignment: center;
-
-                                    Rectangle {
-                                        width: 40px;
-                                        height: 40px;
-                                        border-radius: Theme.radius-md;
-                                        background: peer.online ? Theme.accent-soft : Theme.surface-muted;
-                                        Icon {
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            name: "device";
-                                            size: 20px;
-                                            color: peer.online ? Theme.accent : Theme.text-muted;
-                                        }
-                                    }
-
-                                    VerticalBox {
-                                        horizontal-stretch: 1;
-                                        // 允许文本列压到 0：360 宽时地址按省略号收尾，
-                                        // 否则会把「配对」按钮挤出卡片、压到滚动条上。
-                                        min-width: 0px;
-                                        spacing: 2px;
-                                        HorizontalBox {
-                                            spacing: Theme.space-2;
+                                            spacing: 2px;
                                             Text {
                                                 text: peer.title;
                                                 min-width: 48px;
                                                 font-weight: 600;
                                                 color: Theme.text;
                                                 overflow: elide;
-                                                horizontal-stretch: 1;
                                             }
-                                            Badge {
-                                                text: peer.state;
-                                                tone: peer.online ? (peer.trusted ? 2 : 1) : 0;
+                                            if peer.host != "" : Text {
+                                                text: peer.host;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-secondary;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: peer.addresses;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
                                             }
                                         }
-                                        if peer.host != "" : Text {
-                                            text: peer.host;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text-secondary;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: peer.addresses;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text-muted;
-                                            overflow: elide;
-                                        }
-                                    }
 
-                                    if peer.action != "已连接" : AppButton {
-                                        text: peer.action;
-                                        // 紧凑窗口用紧凑按钮：360 宽以下仍要给
-                                        // 标题、状态徽标和地址留出宽度。
-                                        small: root.compact;
-                                        primary: true;
-                                        enabled: root.actions-enabled;
-                                        clicked => {
-                                            if peer.trusted && peer.online {
-                                                root.connect-peer(peer.prefix, peer.title);
-                                            } else if peer.trusted {
-                                                root.connect-trusted(peer.prefix, peer.addresses, peer.title);
-                                            } else {
-                                                root.pair-peer(peer.prefix, peer.title);
-                                            }
+                                        // 「附近设备」只剩未配对设备，操作固定为配对；
+                                        // 已配对设备的连接入口在设备详情。
+                                        AppButton {
+                                            text: "配对";
+                                            // 紧凑窗口用紧凑按钮：360 宽以下仍要给
+                                            // 标题与地址留出宽度。
+                                            small: root.compact;
+                                            primary: true;
+                                            enabled: root.actions-enabled;
+                                            clicked => { root.pair-peer(peer.prefix, peer.title); }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-
                 }
             }
         }

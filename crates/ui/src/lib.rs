@@ -423,27 +423,6 @@ fn wire_callbacks(
 ) {
     let weak = window.as_weak();
     let handle = Rc::clone(host);
-    window.on_connect_peer(move |prefix, title| {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let Some(target) = HostTarget::parse(prefix.as_str()) else {
-            window.set_status("设备地址无效，无法连接".into());
-            window.set_status_error(true);
-            return;
-        };
-        if handle.borrow().send(HostCommand::Connect { target }) {
-            window.set_connecting(true);
-            window.set_status_error(false);
-            window.set_status(format!("正在连接：{title}").into());
-        } else {
-            window.set_status("宿主已停止，无法连接".into());
-            window.set_status_error(true);
-        }
-    });
-
-    let weak = window.as_weak();
-    let handle = Rc::clone(host);
     let shared = Rc::clone(state);
     window.on_pair_peer(move |prefix, title| {
         let Some(window) = weak.upgrade() else {
@@ -2337,12 +2316,10 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
         .pair_requests
         .set_vec(pair_request_rows(&state.pair_requests));
     window.set_pair_request_count(i32::try_from(state.pair_requests.len()).unwrap_or(i32::MAX));
-    models.peers.set_vec(peer_rows(
-        &state.peers,
-        &state.trusted,
-        state.connected_peer,
-        &pending_prefixes,
-    ));
+    models
+        .peers
+        .set_vec(peer_rows(&state.peers, &state.trusted, &pending_prefixes));
+    window.set_nearby_count(i32::try_from(state.peers.len()).unwrap_or(i32::MAX));
     refresh_device_header(window, state);
     refresh_mapping_models(window, state, models);
     refresh_shares(window, state, models);
@@ -2789,78 +2766,36 @@ fn pair_request_rows(requests: &[PairRequestView]) -> Vec<PairRequestRow> {
         .collect()
 }
 
-/// 发现 + 信任合并后的设备列表：在线设备在前，已配对但离线的设备在后。
+/// 「附近设备」只列未配对的发现结果：已配对设备在设备页管理与连接，
+/// 待处理的配对请求单独成组，都不在这里重复出现。
 fn peer_rows(
     peers: &[PeerView],
     trusted: &[TrustedDeviceView],
-    connected: Option<DeviceId>,
     pending_prefixes: &HashSet<String>,
 ) -> Vec<PeerRow> {
-    let trusted_prefixes: HashSet<String> = trusted
+    let paired_prefixes: HashSet<String> = trusted
         .iter()
         .map(|device| hex_bytes(&device.device_id.as_bytes()[..8]))
         .collect();
-    let mut rows: Vec<PeerRow> = peers
+    peers
         .iter()
-        .filter(|peer| !pending_prefixes.contains(&hex_bytes(&peer.device_id_prefix)))
-        .map(|peer| {
+        .filter(|peer| {
             let prefix = hex_bytes(&peer.device_id_prefix);
-            let is_trusted = trusted_prefixes.contains(&prefix);
-            let is_connected =
-                connected.is_some_and(|device| hex_bytes(&device.as_bytes()[..8]) == prefix);
-            PeerRow {
-                prefix: prefix.clone().into(),
-                title: peer_display_name(&peer.instance).to_owned().into(),
-                host: peer.host.trim_end_matches('.').to_owned().into(),
-                addresses: peer
-                    .addresses
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("  ")
-                    .into(),
-                trusted: is_trusted,
-                online: true,
-                action: if is_connected {
-                    "已连接".into()
-                } else if is_trusted {
-                    "连接".into()
-                } else {
-                    "配对".into()
-                },
-                state: if is_connected {
-                    "已连接".into()
-                } else if is_trusted {
-                    "已配对".into()
-                } else {
-                    "可配对".into()
-                },
-            }
+            !pending_prefixes.contains(&prefix) && !paired_prefixes.contains(&prefix)
         })
-        .collect();
-
-    let discovered: HashSet<String> = rows.iter().map(|row| row.prefix.to_string()).collect();
-    for device in trusted {
-        let prefix = hex_bytes(&device.device_id.as_bytes()[..8]);
-        if discovered.contains(&prefix) {
-            continue;
-        }
-        rows.push(PeerRow {
-            prefix: prefix.into(),
-            title: device.name.clone().into(),
-            host: "".into(),
-            addresses: device
-                .last_addr
-                .clone()
-                .unwrap_or_else(|| "最近地址不可用".to_owned())
+        .map(|peer| PeerRow {
+            prefix: hex_bytes(&peer.device_id_prefix).into(),
+            title: peer_display_name(&peer.instance).to_owned().into(),
+            host: peer.host.trim_end_matches('.').to_owned().into(),
+            addresses: peer
+                .addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("  ")
                 .into(),
-            trusted: true,
-            online: false,
-            action: "连接".into(),
-            state: "离线".into(),
-        });
-    }
-    rows
+        })
+        .collect()
 }
 
 /// 信任库设备行：离线也保留；在线状态同时参考发现列表与当前会话。
@@ -4212,7 +4147,8 @@ mod tests {
         let discovered = displayed_peer(0xab, "peer", "192.168.1.20:47001");
         harness.apply(HostEvent::Peers(vec![discovered.clone()]));
         assert_eq!(harness.models.peers.row_count(), 1);
-        assert!(!harness.models.peers.row_data(0).unwrap().trusted);
+        assert_eq!(harness.models.peers.row_data(0).unwrap().title, "peer");
+        assert_eq!(harness.window.get_nearby_count(), 1);
 
         // 短码到达：浮层打开，界面按 3 + 3 分组显示。
         harness.apply(HostEvent::PairCode {
@@ -4237,7 +4173,7 @@ mod tests {
         assert!(!harness.window.get_pairing());
         assert_eq!(harness.window.get_status(), "已配对：peer");
 
-        // 信任列表到达后，发现行出现「已配对」标记。
+        // 信任列表到达后，该设备从「附近设备」移出（已配对设备在设备页管理）。
         harness.apply(HostEvent::Trusted(vec![TrustedDeviceView {
             device_id: peer_id,
             name: "peer".to_owned(),
@@ -4246,7 +4182,8 @@ mod tests {
             last_addr: None,
         }]));
         assert_eq!(harness.models.trusted.row_count(), 1);
-        assert!(harness.models.peers.row_data(0).unwrap().trusted);
+        assert_eq!(harness.models.peers.row_count(), 0);
+        assert_eq!(harness.window.get_nearby_count(), 1);
 
         // 连接 / 断开复位按钮状态。
         harness.apply(connected_event(0xab, "peer"));
@@ -4507,7 +4444,8 @@ mod tests {
         }
     }
 
-    /// 「添加设备」子窗口按内容取高，并保证最小窗口下请求行与按钮不被裁切。
+    /// 「添加设备」子窗口不超出可见区域；正文整块共享滚动条，
+    /// 小窗口下把溢出的内容交给滚动条，而不是压扁或裁掉请求行与按钮。
     #[test]
     fn pair_request_dialog_fits_minimum_windows() {
         init_headless_backend();
@@ -4536,18 +4474,121 @@ mod tests {
             let _ = harness.window.window().take_snapshot();
             let panel = harness.window.get_discovery_panel_height();
             let content = harness.window.get_discovery_content_height();
+            let viewport = harness.window.get_discovery_viewport_height();
             let available = height - 40.0;
             assert!(panel > 0.0, "{width}x{height} 子窗口没有渲染");
-            assert!(content > 0.0, "{width}x{height} 子窗口内容高度未结算");
-            assert!(
-                content + 2.0 <= available + 1.0,
-                "{width}x{height} 子窗口内容被裁切：content={content} available={available}"
-            );
+            assert!(content > 0.0, "{width}x{height} 子窗口正文高度未结算");
+            assert!(viewport > 0.0, "{width}x{height} 子窗口正文可视区未结算");
             assert!(
                 panel <= available + 1.0,
                 "{width}x{height} 子窗口超出窗口：panel={panel} available={available}"
             );
+            assert!(
+                viewport <= panel + 0.5,
+                "{width}x{height} 正文可视区超出面板：viewport={viewport} panel={panel}"
+            );
+            // 正文自然高度不低于可视区：内容不被压缩，溢出时改由滚动条承载。
+            assert!(
+                content + 0.5 >= viewport,
+                "{width}x{height} 正文被压到可视区以下：content={content} viewport={viewport}"
+            );
+            if height < SHORT_HEIGHT {
+                assert!(
+                    content > viewport + 0.5,
+                    "{width}x{height} 溢出正文没有进入共享滚动条：content={content} viewport={viewport}"
+                );
+            }
         }
+    }
+
+    /// 「添加设备」子窗口放大到 800 宽并提供上限高度；附近设备多时整块正文
+    /// 共用一个滚动条，不再把设备列表挤进三行的小列表。
+    #[test]
+    fn discovery_dialog_grows_and_shares_one_scrollbar() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Peers(
+            (0..8)
+                .map(|index| {
+                    displayed_peer(
+                        0x10 + index,
+                        &format!("peer-{index}"),
+                        &format!("192.168.1.{}:47001", 20 + index),
+                    )
+                })
+                .collect(),
+        ));
+        harness.window.set_discovery_open(true);
+        show_sized(&harness.window, 900.0, 600.0);
+        let _ = harness.window.window().take_snapshot();
+
+        let width = harness.window.get_discovery_panel_width();
+        let panel = harness.window.get_discovery_panel_height();
+        let content = harness.window.get_discovery_content_height();
+        let viewport = harness.window.get_discovery_viewport_height();
+        assert!(
+            (width - 800.0).abs() < 0.5,
+            "900 宽窗口下子窗口应放大到 800 宽：{width}"
+        );
+        assert!(
+            (panel - 560.0).abs() < 0.5,
+            "900×600 下子窗口应取可用高度上限 560：{panel}"
+        );
+        assert!(
+            viewport > 0.0 && viewport < panel,
+            "正文可视区应小于面板：viewport={viewport} panel={panel}"
+        );
+        assert!(
+            content > viewport,
+            "八个附近设备应超出可视区并由共享滚动条承载：content={content} viewport={viewport}"
+        );
+    }
+
+    /// 已配对设备只留在设备页：「添加设备」不再列它，连接入口转到设备详情。
+    #[test]
+    fn paired_device_connects_from_detail_after_leaving_discovery() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Peers(vec![displayed_peer(
+            0xab,
+            "laptop",
+            "192.168.1.20:47001",
+        )]));
+        h.apply(HostEvent::Trusted(vec![TrustedDeviceView {
+            device_id: DeviceId::from_bytes([0xab; 32]),
+            name: "laptop".to_owned(),
+            paired_at: Some(1_000_000),
+            last_seen_at: None,
+            last_addr: Some("192.168.1.20:47001".to_owned()),
+        }]));
+        assert_eq!(
+            h.models.peers.row_count(),
+            0,
+            "已配对设备不应出现在「添加设备」的附近设备里"
+        );
+        assert_eq!(h.window.get_nearby_count(), 1);
+
+        h.window.set_tab(0);
+        h.open_device(DeviceId::from_bytes([0xab; 32]));
+        let image = h.render(900.0, 600.0);
+        // 详情左栏地址行右侧的连接按钮：主色填充，点击必须带上设备前缀与最近地址。
+        let hits = teal_pixels(&image, 300, 480, 50, 120);
+        assert!(!hits.is_empty(), "设备详情缺少连接按钮");
+        let (x, y) = hits[hits.len() / 2];
+
+        let fired = Rc::new(RefCell::new(None::<(String, String)>));
+        let sink = Rc::clone(&fired);
+        h.window.on_connect_trusted(move |prefix, addr, _title| {
+            *sink.borrow_mut() = Some((prefix.to_string(), addr.to_string()));
+        });
+        click_at(&h.window, x as f32, y as f32);
+        assert_eq!(
+            fired.borrow().clone(),
+            Some(("ab".repeat(8), "192.168.1.20:47001".to_owned())),
+            "详情页连接按钮必须发出连接请求"
+        );
     }
 
     #[test]
@@ -5906,7 +5947,6 @@ mod tests {
                 peer(0x01, "10.0.0.2:47001"),
             ],
             &[],
-            None,
             &HashSet::new(),
         );
         assert_eq!(rows.len(), 2);
@@ -5914,23 +5954,21 @@ mod tests {
         assert_eq!(rows[0].host, "host-171.local");
         assert!(rows[0].addresses.contains("192.168.1.10:47001"));
         assert!(rows[1].addresses.contains("10.0.0.2:47001"));
-        assert!(!rows[0].trusted);
         assert_eq!(rows[0].prefix, "ab".repeat(8));
     }
 
     #[test]
-    fn peer_rows_mark_trusted_prefix() {
+    fn peer_rows_hide_paired_devices() {
         let rows = peer_rows(
             &[
                 peer(0xab, "192.168.1.10:47001"),
                 peer(0x01, "10.0.0.2:47001"),
             ],
             &[trusted(0x01, "laptop")],
-            None,
             &HashSet::new(),
         );
-        assert!(!rows[0].trusted);
-        assert!(rows[1].trusted);
+        assert_eq!(rows.len(), 1, "已配对设备不应留在「附近设备」里");
+        assert_eq!(rows[0].prefix, "ab".repeat(8));
     }
 
     #[test]
@@ -6093,6 +6131,7 @@ mod tests {
         h.apply(HostEvent::Peers(vec![
             displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
             displayed_peer(0x01, "phone", "192.168.1.21:47001"),
+            displayed_peer(0x02, "tablet", "192.168.1.22:47001"),
         ]));
         h.apply(HostEvent::Trusted(vec![
             trusted(0xab, "laptop"),
@@ -6276,10 +6315,8 @@ mod tests {
             displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
             displayed_peer(0x01, "phone", "192.168.1.21:47001"),
         ]));
-        discovered.apply(HostEvent::Trusted(vec![
-            trusted(0x01, "phone"),
-            trusted(0xab, "laptop"),
-        ]));
+        // phone 已配对，不再出现在「附近设备」；laptop 仍可添加。
+        discovered.apply(HostEvent::Trusted(vec![trusted(0x01, "phone")]));
         discovered.window.set_discovery_open(true);
         discovered.snapshot(&out.join("m7c-discovered-900x600.png"), 900.0, 600.0);
         discovered.snapshot(&out.join("m7c-discovered-min-640x420.png"), 640.0, 420.0);
