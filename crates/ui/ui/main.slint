@@ -406,6 +406,85 @@ component Sidebar inherits Rectangle {
     }
 }
 
+// 入站配对请求提示条：只占一行，整行可点进入「添加设备」核对短码。
+// 请求详情与接受 / 拒绝在子窗口内完成，这里不重复长说明。
+component PairRequestBar inherits Rectangle {
+    in property <int> count;
+    in property <length> page-pad: Theme.page-padding;
+    callback open;
+
+    height: Theme.pair-hint-height;
+    background: Theme.warning-soft;
+    forward-focus: focus;
+
+    accessible-role: button;
+    accessible-label: "有 \{root.count} 个配对请求，打开添加设备核对短码";
+    accessible-action-default => { root.open(); }
+
+    states [
+        pressed when touch.pressed : {
+            opacity: 0.8;
+        }
+    ]
+
+    HorizontalBox {
+        width: min(parent.width, Theme.content-max-width);
+        x: (parent.width - self.width) / 2;
+        height: 100%;
+        cross-axis-alignment: center;
+        padding-left: root.page-pad;
+        padding-right: root.page-pad;
+        spacing: Theme.space-2;
+
+        Icon {
+            name: "alert";
+            size: 14px;
+            color: Theme.warning;
+        }
+        Text {
+            text: "配对请求";
+            font-size: Theme.font-small;
+            font-weight: 600;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        Badge {
+            text: "\{root.count}";
+            tone: 3;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Icon {
+            name: "chevron-right";
+            size: 14px;
+            color: Theme.text-secondary;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.open();
+        }
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.open();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if focus.has-focus : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        background: transparent;
+    }
+}
+
 export component MainWindow inherits Window {
     title: "LocalSync";
     preferred-width: root.mobile ? 360px : 960px;
@@ -422,7 +501,6 @@ export component MainWindow inherits Window {
     in property <string> device-id-full: "";
     in property <string> listen: "—";
     in property <string> protection: "—";
-    in property <string> home-summary: "";
     in property <int> pending-count: 0;
     in property <int> mapping-count: 0;
     in property <string> status: "正在启动……";
@@ -455,7 +533,6 @@ export component MainWindow inherits Window {
     // 发现改为设备页的子窗口，由“添加设备 / 去配对”打开。
     in-out property <bool> discovery-open: false;
     out property <length> create-button-height: Theme.control-height;
-    in property <string> trash-notice: "";
 
     property <bool> actions-enabled: !root.pairing && !root.connected && !root.connecting;
     // 本地映射 / 回收站操作只受本机同步状态限制，与会话方向无关。
@@ -476,7 +553,6 @@ export component MainWindow inherits Window {
     in property <string> peer-prefix: "";
     in property <string> peer-last-addr: "";
     in property <bool> peer-outbound: false;
-    in property <string> peer-hint: "";
     in property <int> peer-mapping-count: 0;
     in property <[MappingRow]> mappings;
     in property <[MappingRow]> published;
@@ -485,7 +561,6 @@ export component MainWindow inherits Window {
     in property <string> selected-title: "";
     in property <string> selected-role: "";
     in property <string> selected-root: "";
-    in property <string> selected-peer-dir: "";
     in property <string> selected-meta: "";
     in property <string> selected-tech: "";
     in property <string> selected-state: "";
@@ -494,7 +569,6 @@ export component MainWindow inherits Window {
     in property <bool> selected-created: false;
     in property <bool> selected-revoked: false;
     in property <bool> selected-can-preview: false;
-    in property <string> selected-hint: "";
     in-out property <int> sync-mode-index: 0;
     in property <bool> previewing: false;
     out property <bool> dark-theme: Palette.color-scheme == ColorScheme.dark;
@@ -542,6 +616,11 @@ export component MainWindow inherits Window {
     out property <length> local-content-height: 0px;
     // 设备列表页整页滚动的内容高度（布局回归）。
     out property <length> device-content-height: 0px;
+    // 入站配对请求提示条高度（布局回归）：必须保持单行紧凑。
+    out property <length> pair-hint-height: root.pair-request-count > 0 && !root.discovery-open ? Theme.pair-hint-height : 0px;
+    // 「添加设备」子窗口的面板高度与内容首选高度（布局回归）。
+    out property <length> discovery-panel-height: 0px;
+    out property <length> discovery-content-height: 0px;
     property <bool> preview-danger: root.needs-delete-confirm;
     in property <bool> tech-open: false;
 
@@ -796,25 +875,12 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // 入站配对请求只提示，不弹配对浮层；分类与接受动作在「添加设备」内。
-            if root.pair-request-count > 0 : Rectangle {
-                background: Theme.background;
-                HorizontalBox {
-                    width: min(parent.width, Theme.content-max-width);
-                    x: (parent.width - self.width) / 2;
-                    padding-left: root.page-pad;
-                    padding-right: root.page-pad;
-                    padding-top: Theme.space-2;
-                    padding-bottom: 0px;
-
-                    Notice {
-                        text: "有 \{root.pair-request-count} 个配对请求；打开「添加设备」核对短码后接受。";
-                        tone: 2;
-                        action-text: "查看";
-                        horizontal-stretch: 1;
-                        action => { root.open-pair-requests(); }
-                    }
-                }
+            // 入站配对请求只提示，不弹配对浮层；详情与接受动作在「添加设备」内。
+            // 子窗口已打开时不再占一行，关闭后若请求仍在会自动恢复。
+            if root.pair-request-count > 0 && !root.discovery-open : PairRequestBar {
+                count: root.pair-request-count;
+                page-pad: root.page-pad;
+                open => { root.open-pair-requests(); }
             }
 
             // --------------------------------------------------------------
@@ -861,8 +927,6 @@ export component MainWindow inherits Window {
 
                         PageHeader {
                             title: "设备";
-                            subtitle: root.home-summary;
-                            dense: root.short;
                             large: root.mobile;
                             action-text: "添加设备";
                             action-primary: root.trusted.length == 0;
@@ -912,12 +976,6 @@ export component MainWindow inherits Window {
                             }
                             Badge { text: "\{root.trusted.length}"; tone: 0; }
                             Rectangle { horizontal-stretch: 1; }
-                            if root.connected : Text {
-                                text: "当前会话已置顶";
-                                font-size: Theme.font-caption;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
                         }
 
                         // 首次使用：沿用其他页的空列表提示，主入口只保留页头的「添加设备」。
@@ -925,7 +983,6 @@ export component MainWindow inherits Window {
                             vertical-stretch: 1;
                             icon-name: "device";
                             title: "还没有配对设备";
-                            body: "同一 WiFi 下点「添加设备」即可发现对方；配对一次后免配对直接连接并同步共享目录。";
                         }
 
                         // 持久设备列表：离线也保留，已连接卡片直接承担“当前会话”的角色。
@@ -1097,14 +1154,6 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        if root.peer-hint != "" : Notice {
-                            vertical-stretch: 0;
-                            text: root.peer-hint;
-                            tone: root.peer-connected ? 2 : root.peer-online ? 0 : 2;
-                            action-text: !root.peer-connected && !root.connecting && root.actions-enabled && !root.syncing && !root.previewing && (root.peer-online || root.peer-last-addr != "") ? (root.peer-online ? "连接" : "尝试连接") : "";
-                            action => { root.connect-trusted(root.peer-prefix, root.peer-last-addr, root.peer-title); }
-                        }
-
                         Divider { }
 
                         HorizontalBox {
@@ -1123,14 +1172,6 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if root.mappings.length == 0 : Text {
-                            text: "还没有共享目录。对方共享目录后，会在这里出现「待接受」项。";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-small;
-                            wrap: word-wrap;
-                            vertical-stretch: 1;
-                            vertical-alignment: top;
-                        }
 
                         if root.mappings.length > 0 : Rectangle {
                             vertical-stretch: 1;
@@ -1437,13 +1478,6 @@ export component MainWindow inherits Window {
                                 changed height => { root.preview-list-space = self.height; }
                             }
 
-                            if root.preview-items.length == 0 && !root.summary-open : Text {
-                                text: "当前筛选下没有需要处理的差异。";
-                                color: Theme.text-secondary;
-                                horizontal-alignment: center;
-                                vertical-stretch: 1;
-                            }
-
                             if root.syncing : Rectangle {
                                 background: Theme.surface;
                                 border-width: 1px;
@@ -1565,13 +1599,6 @@ export component MainWindow inherits Window {
                                 color: Theme.text;
                                 horizontal-alignment: center;
                             }
-                            Text {
-                                text: "查看双方状态、检查变化并开始同步。";
-                                font-size: Theme.font-small;
-                                color: Theme.text-secondary;
-                                horizontal-alignment: center;
-                                wrap: word-wrap;
-                            }
                         }
 
                         if !root.preview-open && root.selected-mapping != "" : ScrollView {
@@ -1645,12 +1672,6 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        Text {
-                                            text: root.selected-peer-dir;
-                                            color: Theme.text-secondary;
-                                            wrap: word-wrap;
-                                            font-size: Theme.font-caption;
-                                        }
                                     }
                                 }
 
@@ -1659,11 +1680,6 @@ export component MainWindow inherits Window {
                                         padding: Theme.space-3;
                                         alignment: start;
                                         spacing: Theme.space-2;
-                                        Text {
-                                            text: "对方共享了这个目录。选择本机目录以接受：";
-                                            color: Theme.text;
-                                            font-size: Theme.font-small;
-                                        }
                                         HorizontalBox {
                                             spacing: Theme.space-2;
                                             FieldLabel { text: "本机目录"; vertical-alignment: center; }
@@ -1683,12 +1699,6 @@ export component MainWindow inherits Window {
                                             options: ["合并（只增不删）", "镜像（与对方一致）"];
                                             current-index: root.sync-mode-index;
                                             changed(index) => { root.sync-mode-index = index; }
-                                        }
-                                        Text {
-                                            text: "同步方式由本机决定，对端不会看到。";
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text-muted;
-                                            wrap: word-wrap;
                                         }
                                         HorizontalBox {
                                             alignment: end;
@@ -1722,27 +1732,9 @@ export component MainWindow inherits Window {
                                             current-index: root.sync-mode-index;
                                             changed(index) => { root.sync-mode-index = index; }
                                         }
-                                        Text {
-                                            text: root.sync-mode-index == 1
-                                                ? "镜像：同步后与对方一致；删除先移入回收站，执行前会确认。"
-                                                : "合并：只增不删；本机独有的文件会保留。";
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text-secondary;
-                                            wrap: word-wrap;
-                                        }
                                     }
                                 }
 
-                                if root.selected-hint != "" : Notice {
-                                    vertical-stretch: 0;
-                                    text: root.selected-hint;
-                                    tone: 2;
-                                }
-                                if root.selected-revoked : Notice {
-                                    vertical-stretch: 0;
-                                    text: "该目录已暂停共享，不能检查或同步。";
-                                    tone: 2;
-                                }
 
                                 if root.selected-ready : HorizontalBox {
                                     spacing: Theme.space-2;
@@ -1751,13 +1743,6 @@ export component MainWindow inherits Window {
                                         primary: true;
                                         enabled: root.selected-can-preview;
                                         clicked => { root.preview-mapping(); }
-                                    }
-                                    Text {
-                                        text: "检查只读：不会写入任何用户文件。";
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text-muted;
-                                        wrap: word-wrap;
-                                        horizontal-stretch: 1;
                                     }
                                 }
 
@@ -1792,11 +1777,6 @@ export component MainWindow inherits Window {
                                         ghost: true;
                                         enabled: root.mapping-actions-enabled;
                                         clicked => { root.remove-mapping(root.selected-mapping); }
-                                    }
-                                    if !root.selected-created : Text {
-                                        text: "对方创建的共享目录由对方删除。";
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text-muted;
                                     }
                                 }
 
@@ -1842,8 +1822,6 @@ export component MainWindow inherits Window {
 
                     PageHeader {
                         title: "本机";
-                        subtitle: "设备身份与本机共享的目录。";
-                        dense: root.short;
                         large: root.mobile;
                     }
 
@@ -1883,7 +1861,7 @@ export component MainWindow inherits Window {
                             clicked => {
                                 root.dialog = "create";
                                 root.dialog-title = "共享目录";
-                                root.dialog-hint = "选择一个本机目录共享给所有已配对设备；新配对的设备也会自动可见。";
+                                root.dialog-hint = "";
                                 root.mapping-root = "";
                                 root.mapping-name = "";
                                 root.dialog-error = "";
@@ -1892,27 +1870,12 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !root.short : Text {
-                        vertical-stretch: 0;
-                        text: "共享目录是只读源：对方只能读取；写入与删除永远只发生在本机。";
-                        font-size: Theme.font-small;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-
-                    if root.connected && !root.outbound : Notice {
-                        vertical-stretch: 0;
-                        text: "本次会话由对方发起：本机仍可管理共享目录；同步由对方发起。";
-                        tone: 0;
-                    }
-
                     if root.published.length == 0 : EmptyState {
                         vertical-stretch: 1;
                         padding: Theme.space-3;
                         spacing: Theme.space-2;
                         icon-name: "folder";
                         title: "还没有共享目录";
-                        body: "添加一个本机目录；当前对所有已配对设备可见，没有设备时设置也会保存在本机。";
                     }
 
                     // 共享目录行按内容取高：卡片不再固定 108px，多行时不会互相覆盖。
@@ -2025,8 +1988,6 @@ export component MainWindow inherits Window {
 
                 PageHeader {
                     title: "回收站";
-                    subtitle: "删除与替换前的旧版本保存在这里。恢复会放回原路径，目标已存在时拒绝覆盖。";
-                    dense: root.short;
                     large: root.mobile;
                     action-text: "刷新";
                     action-primary: false;
@@ -2040,17 +2001,10 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.trash-notice != "" : Notice {
-                    vertical-stretch: 0;
-                    text: root.trash-notice;
-                    tone: 2;
-                }
-
                 if root.trash.length == 0 : EmptyState {
                     vertical-stretch: 1;
                     icon-name: "trash";
                     title: "回收站为空";
-                    body: "镜像模式删除或替换前的旧版本会出现在这里。";
                 }
 
                 if root.trash.length > 0 : Rectangle {
@@ -2159,10 +2113,11 @@ export component MainWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(parent.width - 32px, 720px);
-            height: min(parent.height - 40px,
-                360px
-                + (root.pair-requests.length > 0 ? 168px : 0px)
-                + (root.peers.length == 0 ? 0px : (root.peers.length <= 2 ? 120px : 280px)));
+            // 内容决定高度：配对请求行紧凑后不再用固定魔法值撑高子窗口。
+            // 附近设备列表有上限并可滚动，窗口过矮时只显示一行。
+            height: min(parent.height - 40px, max(240px, panel-content.preferred-height + 2px));
+            changed height => { root.discovery-panel-height = self.height; }
+            clip: true;
             background: Theme.surface;
             border-width: 1px;
             border-color: Theme.border;
@@ -2178,9 +2133,10 @@ export component MainWindow inherits Window {
                     return reject;
                 }
 
-                VerticalBox {
-                    padding: Theme.dialog-padding;
-                    spacing: Theme.space-3;
+                panel-content := VerticalBox {
+                    padding: root.short ? Theme.space-4 : Theme.dialog-padding;
+                    spacing: root.short ? Theme.space-2 : Theme.space-3;
+                    changed preferred-height => { root.discovery-content-height = self.preferred-height; }
 
                     HorizontalBox {
                         vertical-stretch: 0;
@@ -2200,16 +2156,8 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !root.short : Text {
-                        text: "同一 WiFi 下自动发现。首次连接需核对 6 位短码，之后免配对。";
-                        vertical-stretch: 0;
-                        font-size: Theme.font-small;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-
                     if root.connected : Notice {
-                        text: "当前已有会话。断开后可以添加或切换其他设备。";
+                        text: "已有会话；请先断开。";
                         vertical-stretch: 0;
                         tone: 0;
                         action-text: "断开";
@@ -2218,7 +2166,10 @@ export component MainWindow inherits Window {
 
                     if root.pair-requests.length > 0 : VerticalBox {
                         spacing: Theme.space-2;
+                        alignment: start;
+                        vertical-stretch: 0;
                         HorizontalBox {
+                            vertical-stretch: 0;
                             spacing: Theme.space-2;
                             Text {
                                 text: "配对请求";
@@ -2232,75 +2183,99 @@ export component MainWindow inherits Window {
                                 tone: 3;
                             }
                         }
-                        for request in root.pair-requests : Card {
-                            width: 100%;
-                            min-height: 104px;
-                            VerticalBox {
-                                padding: Theme.space-3;
-                                spacing: Theme.space-2;
-                                HorizontalBox {
-                                    spacing: Theme.space-3;
-                                    cross-axis-alignment: center;
-                                    Rectangle {
-                                        width: 40px;
-                                        height: 40px;
-                                        border-radius: Theme.radius-md;
-                                        background: Theme.warning-soft;
-                                        Icon {
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            name: "device";
-                                            size: 20px;
-                                            color: Theme.warning;
-                                        }
-                                    }
-                                    VerticalBox {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        Text {
-                                            text: request.title;
-                                            font-weight: 600;
-                                            color: Theme.text;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: "设备 " + request.prefix;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text-secondary;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: "短码 " + request.code;
-                                            font-size: Theme.font-small;
-                                            font-weight: 600;
-                                            color: Theme.text;
-                                            overflow: elide;
-                                        }
-                                    }
-                                }
-                                HorizontalBox {
+                        for request in root.pair-requests : VerticalBox {
+                            padding: 0px;
+                            // 重复项不按内容自动取高：显式给卡片高度，等待对端确认时多一行。
+                            height: root.pair-request-busy ? 120px : 98px;
+                            Card {
+                                width: 100%;
+                                height: 100%;
+                                VerticalBox {
+                                    padding: Theme.space-3;
                                     spacing: Theme.space-2;
-                                    alignment: end;
-                                    Rectangle { horizontal-stretch: 1; }
-                                    AppButton {
-                                        text: "拒绝";
-                                        small: true;
-                                        ghost: true;
-                                        enabled: root.actions-enabled && !root.pair-request-busy;
-                                        clicked => { root.pair-respond(false); }
+                                    alignment: start;
+                                    vertical-stretch: 0;
+                                    HorizontalBox {
+                                        height: 36px;
+                                        vertical-stretch: 0;
+                                        spacing: Theme.space-2;
+                                        cross-axis-alignment: center;
+                                        Rectangle {
+                                            width: 36px;
+                                            height: 36px;
+                                            border-radius: Theme.radius-md;
+                                            background: Theme.warning-soft;
+                                            Icon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                name: "device";
+                                                size: 18px;
+                                                color: Theme.warning;
+                                            }
+                                        }
+                                        VerticalBox {
+                                            horizontal-stretch: 1;
+                                            // 允许文本列压到 0：手机上名称与设备前缀按省略号收尾，
+                                            // 短码和操作按钮始终留在卡片内。
+                                            min-width: 0px;
+                                            spacing: 1px;
+                                            Text {
+                                                text: request.title;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: "设备 " + request.prefix;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-secondary;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        VerticalBox {
+                                            spacing: 0px;
+                                            Text {
+                                                text: "短码";
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-secondary;
+                                                horizontal-alignment: right;
+                                            }
+                                            Text {
+                                                text: request.code;
+                                                font-size: Theme.font-body;
+                                                font-weight: 600;
+                                                letter-spacing: 1px;
+                                                color: Theme.text;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
                                     }
-                                    AppButton {
-                                        text: "短码一致，接受";
-                                        small: true;
-                                        primary: true;
-                                        enabled: root.actions-enabled && !root.pair-request-busy;
-                                        clicked => { root.pair-respond(true); }
+                                    HorizontalBox {
+                                        height: 28px;
+                                        vertical-stretch: 0;
+                                        spacing: Theme.space-2;
+                                        alignment: end;
+                                        Rectangle { horizontal-stretch: 1; }
+                                        AppButton {
+                                            text: "拒绝";
+                                            small: true;
+                                            ghost: true;
+                                            enabled: root.actions-enabled && !root.pair-request-busy;
+                                            clicked => { root.pair-respond(false); }
+                                        }
+                                        AppButton {
+                                            text: "短码一致，接受";
+                                            small: true;
+                                            primary: true;
+                                            enabled: root.actions-enabled && !root.pair-request-busy;
+                                            clicked => { root.pair-respond(true); }
+                                        }
                                     }
-                                }
-                                if root.pair-request-busy : Text {
-                                    text: "正在等待对端确认……";
-                                    font-size: Theme.font-caption;
-                                    color: Theme.text-secondary;
+                                    if root.pair-request-busy : Text {
+                                        text: "正在等待对端确认……";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-secondary;
+                                    }
                                 }
                             }
                         }
@@ -2317,15 +2292,15 @@ export component MainWindow inherits Window {
                     }
 
                     if root.peers.length == 0 && root.pair-requests.length == 0 : EmptyState {
-                        vertical-stretch: 1;
                         icon-name: "search";
                         title: "正在搜索附近设备…";
-                        body: "让另一台设备在同一 WiFi 下运行 LocalSync；对方点击你的设备后，这里会出现配对请求。";
                     }
 
                     if root.peers.length > 0 : ListView {
                         width: 100%;
-                        vertical-stretch: 1;
+                        // 窗口高度不足时只留一行，其余靠列表自身滚动；
+                        // 常规窗口最多三行，避免子窗口被附近设备无限撑高。
+                        height: min(root.peers.length * 84px, root.short ? 84px : root.compact ? 168px : 252px);
                         for peer in root.peers : VerticalBox {
                             padding: 0px;
                             padding-bottom: Theme.space-2;
@@ -2408,12 +2383,6 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !root.short : Text {
-                        text: "已配对设备离线时也会保留在列表中。";
-                        vertical-stretch: 0;
-                        font-size: Theme.font-caption;
-                        color: Theme.text-muted;
-                    }
                 }
             }
         }
@@ -2488,14 +2457,6 @@ export component MainWindow inherits Window {
                         font-weight: 600;
                         color: Theme.text;
                         overflow: elide;
-                    }
-
-                    Text {
-                        text: "两端显示相同的 6 位短码后各自确认；对方需要在「添加设备」中接受请求。不一致时务必取消。";
-                        vertical-stretch: 0;
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-small;
-                        wrap: word-wrap;
                     }
 
                     if root.pair-code == "" : Text {
@@ -2600,23 +2561,6 @@ export component MainWindow inherits Window {
                     clicked => { root.browse-directory(); }
                 }
             }
-            if root.dialog == "change-root" : Text {
-                text: "修改后旧目录的哈希缓存与同步基线会清空，下次同步重新扫描；不会移动或删除任何文件。";
-                font-size: Theme.font-caption;
-                color: Theme.text-secondary;
-                wrap: word-wrap;
-            }
-            if root.dialog == "change-share" : Text {
-                text: "名称会展示给接收端；修改路径会清空该共享目录下所有设备的缓存与基线。";
-                font-size: Theme.font-caption;
-                color: Theme.text-secondary;
-                wrap: word-wrap;
-            }
-        }
-
-        if root.dialog == "accept" : Notice {
-            text: "接受后，本机目录也会作为只读源；对方可以在下一次连接时读取。";
-            tone: 0;
         }
 
         if root.dialog == "delete" || root.dialog == "revoke" : Card {
@@ -2687,14 +2631,6 @@ export component MainWindow inherits Window {
                         font-weight: 600;
                         color: Theme.text;
                     }
-                    Text {
-                        text: "逐项选择终局；全部选择后才能同步。保留本机会把该条目标为待定。";
-                        vertical-stretch: 0;
-                        font-size: Theme.font-small;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-
                     HorizontalBox {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
@@ -2724,13 +2660,6 @@ export component MainWindow inherits Window {
                             tone: root.conflict-draft-chosen == root.conflict-total ? 2 : 0;
                         }
                     }
-
-                    if root.conflicts.length == 0 : Text {
-                        text: "当前没有需要处理的冲突。";
-                        color: Theme.text-secondary;
-                        vertical-stretch: 1;
-                        horizontal-alignment: center;
-                        }
 
                     if root.conflicts.length > 0 : ListView {
                         width: 100%;
@@ -2870,17 +2799,11 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
                     Text {
-                        text: "以下本机条目将先移入回收站，再从共享目录删除。取消则不做任何写入。";
+                        text: "以下条目先移入回收站，再从共享目录删除；取消则不写入。";
                         vertical-stretch: 0;
                         font-size: Theme.font-caption;
                         color: Theme.danger;
                         wrap: word-wrap;
-                    }
-
-                    if root.delete-paths.length == 0 : Text {
-                        text: "没有待删条目。";
-                        color: Theme.text-secondary;
-                        vertical-stretch: 1;
                     }
 
                     if root.delete-paths.length > 0 : ListView {
@@ -2964,7 +2887,7 @@ export component MainWindow inherits Window {
                         color: Theme.text;
                     }
                     Text {
-                        text: "正在同步或检查变化。退出会中断当前操作；未完成的文件会保留在回收站或临时目录中。";
+                        text: "同步或检查进行中；退出会中断操作，未完成文件保留在回收站或临时目录。";
                         vertical-stretch: 0;
                         font-size: Theme.font-small;
                         color: Theme.text-secondary;
@@ -3053,12 +2976,6 @@ export component MainWindow inherits Window {
                         text: root.picker-error;
                         vertical-stretch: 0;
                         tone: 3;
-                    }
-
-                    if root.picker-entries.length == 0 : Text {
-                        text: "这个目录下没有子目录。";
-                        color: Theme.text-secondary;
-                        vertical-stretch: 1;
                     }
 
                     if root.picker-entries.length > 0 : ListView {

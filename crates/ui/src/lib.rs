@@ -468,9 +468,7 @@ fn wire_callbacks(
             window.set_pair_cancelling(false);
             window.set_pair_code("".into());
             window.set_pair_title(format!("与 {title} 配对").into());
-            window.set_pair_hint(
-                "已发起配对请求，等待对方在「添加设备」中核对并接受；短码一致后各自确认。".into(),
-            );
+            window.set_pair_hint("已发起请求；等对方在「添加设备」中接受。".into());
             window.set_status_error(false);
             window.set_status(format!("正在与 {title} 配对").into());
         } else {
@@ -564,7 +562,7 @@ fn wire_callbacks(
         }
         if shared.borrow().syncing || shared.borrow().previewing {
             window.set_status_kind(2);
-            window.set_status("请先完成当前同步或退出检查，再切换页面。".into());
+            window.set_status("同步或检查进行中；完成后再切换页面。".into());
             return;
         }
         // 再次点击当前页：回到该页根视图（设备页即设备列表），不重建会话状态。
@@ -583,7 +581,6 @@ fn wire_callbacks(
         if index == 3 && window.get_mapping_actions_enabled() {
             request_trash(&window, &handle, &mut shared.borrow_mut(), false);
         }
-        refresh_trash_notice(&window);
     });
 
     // 主界面：点击已连接设备进入详情。
@@ -697,7 +694,7 @@ fn wire_callbacks(
             HostTarget::parse(addr.as_str())
         };
         let Some(target) = target else {
-            window.set_status("该设备离线且没有可用地址；请让对端上线后重试".into());
+            window.set_status("设备离线且无可用地址；让对端上线后重试。".into());
             window.set_status_error(true);
             return;
         };
@@ -726,21 +723,20 @@ fn wire_callbacks(
         if st.syncing || st.previewing {
             return;
         }
-        let Some((peer, current, created_locally)) = st
-            .mappings
-            .iter()
-            .find(|m| m.mapping_id == mapping_id)
-            .map(|mapping| {
-                (
-                    mapping.peer,
-                    mapping
-                        .root
-                        .as_ref()
-                        .map(|root| root.display().to_string())
-                        .unwrap_or_default(),
-                    mapping.created_locally,
-                )
-            })
+        let Some((peer, current)) =
+            st.mappings
+                .iter()
+                .find(|m| m.mapping_id == mapping_id)
+                .map(|mapping| {
+                    (
+                        mapping.peer,
+                        mapping
+                            .root
+                            .as_ref()
+                            .map(|root| root.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                })
         else {
             return;
         };
@@ -750,14 +746,7 @@ fn wire_callbacks(
         window.set_mapping_root(current.into());
         window.set_dialog("change-root".into());
         window.set_dialog_title("修改本机目录".into());
-        window.set_dialog_hint(
-            if created_locally {
-                "选择新的本机目录；该共享目录会对所有已配对设备生效，旧目录不会被移动或删除。"
-            } else {
-                "选择新的本机目录；旧目录不会被移动或删除，只清空其缓存与同步基线。"
-            }
-            .into(),
-        );
+        window.set_dialog_hint("".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -795,9 +784,9 @@ fn wire_callbacks(
         window.set_dialog_title("删除共享目录".into());
         window.set_dialog_hint(
             if created_locally {
-                "将从所有已配对设备删除该共享并撤销授权；不会删除任何文件。"
+                "从所有设备删除该共享并撤销授权；不删除任何文件。"
             } else {
-                "删除该共享并撤销本机授权；不会删除任何文件。"
+                "删除该共享并撤销本机授权；不删除任何文件。"
             }
             .into(),
         );
@@ -836,9 +825,7 @@ fn wire_callbacks(
         window.set_mapping_name(name.into());
         window.set_dialog("change-share".into());
         window.set_dialog_title("修改共享目录".into());
-        window.set_dialog_hint(
-            "选择新的本机目录；会对所有已配对设备生效，旧目录不会被移动或删除。".into(),
-        );
+        window.set_dialog_hint("".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -867,7 +854,7 @@ fn wire_callbacks(
         window.set_mapping_root("".into());
         window.set_dialog("delete".into());
         window.set_dialog_title("删除共享目录".into());
-        window.set_dialog_hint("将从所有已配对设备删除该共享并撤销授权；不会删除任何文件。".into());
+        window.set_dialog_hint("从所有设备删除该共享并撤销授权；不删除任何文件。".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -983,7 +970,6 @@ fn wire_callbacks(
         };
         if !window.get_mapping_actions_enabled() {
             // 同步 / 预演进行中：提示落在回收站页内，不覆盖全局状态行。
-            refresh_trash_notice(&window);
             return;
         }
         request_trash(&window, &handle, &mut shared.borrow_mut(), true);
@@ -1647,9 +1633,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_pair_busy(false);
             window.set_pair_title(format!("与 {name} 配对").into());
             window.set_pair_code(code.clone().into());
-            window.set_pair_hint(
-                "两端显示一致后各自确认；对方在「添加设备」中接受请求后完成配对。".into(),
-            );
+            window.set_pair_hint("等待双方确认。".into());
             window.set_status_kind(0);
             window.set_status(format!("配对短码：{code}").into());
         }
@@ -1667,7 +1651,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 show_toast(
                     window,
                     state,
-                    &format!("{name} 请求配对，打开「添加设备」核对短码"),
+                    &format!("{name} 请求配对；核对短码后接受。"),
                     false,
                 );
             }
@@ -1754,7 +1738,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             if state.accept_pending {
                 state.accept_pending = false;
                 window.set_status_kind(1);
-                window.set_status("已接受共享目录；现在可以检查变化。".into());
+                window.set_status("已接受共享目录，可以检查变化。".into());
                 show_toast(window, state, "已接受共享目录", false);
             }
             if state.dialog_pending {
@@ -1765,9 +1749,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_dialog_error("".into());
                 // 接受 / 创建映射后，状态行不能停在「正在提交映射操作……」。
                 let status = match dialog.as_str() {
-                    "create" => "已共享目录；已对所有已配对设备可见".to_owned(),
+                    "create" => "已共享，所有已配对设备可见".to_owned(),
                     "change-root" => "本机目录已修改；下次同步会重新扫描".to_owned(),
-                    "change-share" => "共享目录已修改；所有已配对设备将按新名称对账".to_owned(),
+                    "change-share" => "共享目录已修改，设备将按新名称对账".to_owned(),
                     _ => default_status(state),
                 };
                 window.set_status_kind(1);
@@ -2021,14 +2005,12 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_preview_warning("".into());
             window.set_needs_delete_confirm(false);
             window.set_status_kind(3);
-            window.set_status(
-                format!("错误：{detail}。请确认对端在线、共享目录可读写后重试。").into(),
-            );
+            window.set_status(detail.clone().into());
             models.summary_stats.set_vec(Vec::new());
             window.set_summary_title("同步失败".into());
             window.set_summary_subtitle(detail.clone().into());
             window.set_summary_tone(3);
-            show_toast(window, state, &format!("操作失败：{detail}"), true);
+            show_toast(window, state, &detail, true);
             refresh_views(window, state, models);
         }
         HostEvent::Shutdown => {
@@ -2076,7 +2058,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
     }
 
     // 页内提示随状态事件重算：状态行只由会话事件驱动，页面级提示不得滞留在其他页签。
-    refresh_trash_notice(window);
 }
 
 /// 清空待处理请求及其忙碌标记；调用方负责刷新派生视图。
@@ -2096,7 +2077,7 @@ fn summary_subtitle(summary: &SyncSummaryView) -> String {
     match summary.terminal {
         SyncTerminalView::Consistent => {
             if summary.pulled_files == 0 {
-                "所有条目已一致，没有需要传输的文件。".to_owned()
+                "所有条目已一致，无需传输。".to_owned()
             } else {
                 format!(
                     "所有条目已一致；本次传输 {} 个文件 / {}。",
@@ -2109,10 +2090,9 @@ fn summary_subtitle(summary: &SyncSummaryView) -> String {
             "有 {} 项暂不处理，下次连接后可以继续；本次传输 {} 个文件。",
             summary.pending, summary.pulled_files
         ),
-        SyncTerminalView::Inconsistent => format!(
-            "校验发现 {} 处差异；请重新检查变化，必要时查看日志。",
-            summary.verify_diff
-        ),
+        SyncTerminalView::Inconsistent => {
+            format!("校验有 {} 处差异；请重新检查。", summary.verify_diff)
+        }
     }
 }
 
@@ -2412,24 +2392,8 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
         )
         .unwrap_or(i32::MAX),
     );
-    window.set_home_summary(home_summary(state).into());
     update_selected(window, state);
     refresh_can_execute(window, state);
-    refresh_trash_notice(window);
-}
-
-/// 主页副标题：只由连接与信任数据驱动，不在 Slint 里拼业务状态。
-fn home_summary(state: &UiState) -> String {
-    if let Some(name) = state.connected_name.as_deref() {
-        format!("已连接到 {name}。选择共享目录，检查后同步。")
-    } else if state.trusted.is_empty() {
-        "同一 WiFi 下自动发现；配对只需一次，之后打开应用即可连接。".to_owned()
-    } else {
-        format!(
-            "{} 台设备已配对。选择一台连接后即可同步。",
-            state.trusted.len()
-        )
-    }
 }
 
 /// 设备详情的头部信息：已连接、已发现、离线是三个不同状态。
@@ -2476,19 +2440,6 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
         .iter()
         .filter(|mapping| mapping.peer == peer)
         .count();
-    let hint = if connected {
-        if state.outbound {
-            ""
-        } else {
-            "对端发起会话中：本机可继续管理共享目录；同步操作在会话结束后可用。"
-        }
-    } else if state.connected_peer.is_some() {
-        "已有会话。断开当前连接后可以连接该设备。"
-    } else if online {
-        "设备在线：连接后可以检查并同步共享目录。"
-    } else {
-        "设备离线：让对方打开 LocalSync 后重试。"
-    };
     window.set_selected_device(peer.to_hex().into());
     window.set_peer_title(title.into());
     window.set_peer_id(short_hex(&peer.to_hex()).into());
@@ -2499,7 +2450,6 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
     window.set_peer_prefix(prefix.into());
     window.set_peer_last_addr(last_addr.unwrap_or_default().into());
     window.set_peer_outbound(state.outbound && connected);
-    window.set_peer_hint(hint.into());
     window.set_peer_mapping_count(i32::try_from(mapping_count).unwrap_or(i32::MAX));
 }
 
@@ -2514,7 +2464,6 @@ fn clear_device_header(window: &MainWindow) {
     window.set_peer_prefix("".into());
     window.set_peer_last_addr("".into());
     window.set_peer_outbound(false);
-    window.set_peer_hint("".into());
     window.set_peer_mapping_count(0);
 }
 
@@ -2545,11 +2494,9 @@ fn clear_mapping_selection(window: &MainWindow, state: &mut UiState, models: &Mo
 
 fn clear_selected(window: &MainWindow) {
     window.set_selected_mapping("".into());
-    window.set_selected_hint("".into());
     window.set_selected_title("".into());
     window.set_selected_role("".into());
     window.set_selected_root("".into());
-    window.set_selected_peer_dir("".into());
     window.set_selected_meta("".into());
     window.set_selected_tech("".into());
     window.set_selected_state("".into());
@@ -2577,16 +2524,6 @@ fn update_selected(window: &MainWindow, state: &UiState) {
             .into(),
         );
         window.set_selected_root(share.root.display().to_string().into());
-        window.set_selected_peer_dir(
-            if share.paused {
-                "共享已暂停；不会向任何设备提供清单或文件。"
-            } else if share.peer_count == 0 {
-                "尚未共享给任何设备；配对后会自动对所有设备可见。"
-            } else {
-                "所有已配对设备都可以只读获取这个目录。"
-            }
-            .into(),
-        );
         window.set_selected_meta(share_meta(share).into());
         window.set_selected_tech(
             format!(
@@ -2601,7 +2538,6 @@ fn update_selected(window: &MainWindow, state: &UiState) {
         window.set_selected_created(false);
         window.set_selected_revoked(share.paused);
         window.set_selected_can_preview(false);
-        window.set_selected_hint(String::new().into());
         return;
     }
 
@@ -2627,14 +2563,6 @@ fn update_selected(window: &MainWindow, state: &UiState) {
             )
             .into(),
     );
-    window.set_selected_peer_dir(
-        if mapping.created_locally {
-            "对方只能读取这个目录，不会修改或删除本机文件。"
-        } else {
-            "只会把对方的更新拉取到本机，不会写回对方目录。"
-        }
-        .into(),
-    );
     window.set_selected_meta(mapping_meta(mapping).into());
     window.set_selected_tech(mapping_tech(mapping).into());
     window.set_selected_state(state_label(mapping).into());
@@ -2644,16 +2572,6 @@ fn update_selected(window: &MainWindow, state: &UiState) {
     window.set_selected_revoked(mapping.grant_revoked);
     let can_preview_now = can_preview(state, mapping);
     window.set_selected_can_preview(can_preview_now);
-    let hint = if mapping.accepted && !mapping.grant_revoked && !can_preview_now {
-        if state.connected_peer == Some(mapping.peer) && !state.outbound {
-            "本次会话由对方发起；同步操作在会话结束后可用。"
-        } else {
-            "设备离线；连接后才能检查变化。"
-        }
-    } else {
-        ""
-    };
-    window.set_selected_hint(hint.into());
 }
 
 fn refresh_can_execute(window: &MainWindow, state: &UiState) {
@@ -2685,17 +2603,6 @@ fn refresh_can_execute(window: &MainWindow, state: &UiState) {
     );
 }
 
-/// 回收站页内提示：只在本页且本机正处于同步 / 预演时出现。
-/// 全局状态行只由连接 / 同步等会话事件驱动，页面级提示不得覆盖它。
-fn refresh_trash_notice(window: &MainWindow) {
-    let notice = if window.get_tab() == 3 && !window.get_mapping_actions_enabled() {
-        "同步或预演进行中，回收站刷新将在结束后可用"
-    } else {
-        ""
-    };
-    window.set_trash_notice(notice.into());
-}
-
 /// 预演结果可执行：冲突已全部选择、映射仍有效、会话是本端主动拨号。
 /// G3 删除确认不在这里拦截，由执行前的删除确认对话框负责。
 fn can_execute(state: &UiState) -> bool {
@@ -2724,7 +2631,7 @@ fn execute_with_choices(
     models: &Models,
 ) -> bool {
     if !can_execute(state) {
-        window.set_status("当前不能同步：请确认连接与冲突选择".into());
+        window.set_status("当前不能同步；请确认连接与冲突选择。".into());
         window.set_status_error(true);
         return false;
     }
@@ -4279,7 +4186,7 @@ mod tests {
 
         // 输入框纵向位置随字体 / 卡片高度 / 页头密度变化：在详情面板中部扫描，命中即输入。
         let mut focused = false;
-        for y in (200..=340).step_by(3) {
+        for y in (120..=360).step_by(3) {
             h.window.set_mapping_root("".into());
             click_at(&h.window, 600.0, f64::from(y) as f32);
             h.window
@@ -4377,7 +4284,6 @@ mod tests {
             harness.window.get_status(),
             "对端已连接：peer（192.168.1.20:47001）"
         );
-        assert_eq!(harness.window.get_trash_notice(), "");
 
         // 离开「回收站」页签：页内提示为空，状态行仍然不变。
         harness.window.set_tab(0);
@@ -4386,7 +4292,6 @@ mod tests {
             "peer",
             "192.168.1.20:47001",
         )]));
-        assert_eq!(harness.window.get_trash_notice(), "");
         assert_eq!(
             harness.window.get_status(),
             "对端已连接：peer（192.168.1.20:47001）"
@@ -4569,6 +4474,91 @@ mod tests {
             .set_size(slint::LogicalSize::new(360.0, 760.0));
         let buffer = harness.window.window().take_snapshot().unwrap();
         assert!(buffer.width() > 0 && buffer.height() > 0);
+    }
+
+    /// 入站请求的常驻提示必须保持单行：手机上曾用多行 Notice，提示条本身
+    /// 会换行占掉一大块原本属于列表的纵向空间。打开「添加设备」后提示条让位。
+    #[test]
+    fn pair_request_hint_stays_compact_and_steps_aside_for_dialog() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::PairRequest {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+
+        for (mobile, width, height) in [(false, 900.0, 600.0), (true, 360.0, 760.0)] {
+            harness.window.set_mobile(mobile);
+            show_sized(&harness.window, width, height);
+            let _ = harness.window.window().take_snapshot();
+            let hint = harness.window.get_pair_hint_height();
+            assert!(
+                (hint - 32.0).abs() < 0.5,
+                "{width}x{height} 配对提示条没有保持单行紧凑高度：{hint}"
+            );
+            let viewport_with_hint = harness.window.get_detail_viewport_height();
+
+            // 子窗口已经展示请求行，提示条不再重复占位，把空间还给列表。
+            harness.window.set_discovery_open(true);
+            let _ = harness.window.window().take_snapshot();
+            let viewport_with_dialog = harness.window.get_detail_viewport_height();
+            assert!(
+                viewport_with_dialog >= viewport_with_hint + 31.0,
+                "{width}x{height} 打开添加设备后提示条仍占位：{viewport_with_hint} -> {viewport_with_dialog}"
+            );
+
+            harness.window.set_discovery_open(false);
+            let _ = harness.window.window().take_snapshot();
+            assert!(
+                (harness.window.get_detail_viewport_height() - viewport_with_hint).abs() < 0.5,
+                "{width}x{height} 关闭添加设备后提示条没有恢复"
+            );
+        }
+    }
+
+    /// 「添加设备」子窗口按内容取高，并保证最小窗口下请求行与按钮不被裁切。
+    #[test]
+    fn pair_request_dialog_fits_minimum_windows() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Peers(vec![
+            displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
+            displayed_peer(0x01, "phone", "192.168.1.21:47001"),
+            displayed_peer(0x02, "tablet", "192.168.1.22:47001"),
+        ]));
+        harness.apply(HostEvent::PairRequest {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+        harness.window.set_discovery_open(true);
+
+        for (mobile, width, height) in [
+            (false, 900.0, 600.0),
+            (false, 640.0, 420.0),
+            (true, 360.0, 760.0),
+            (true, 320.0, 640.0),
+        ] {
+            harness.window.set_mobile(mobile);
+            show_sized(&harness.window, width, height);
+            let _ = harness.window.window().take_snapshot();
+            let panel = harness.window.get_discovery_panel_height();
+            let content = harness.window.get_discovery_content_height();
+            let available = height - 40.0;
+            assert!(panel > 0.0, "{width}x{height} 子窗口没有渲染");
+            assert!(content > 0.0, "{width}x{height} 子窗口内容高度未结算");
+            assert!(
+                content + 2.0 <= available + 1.0,
+                "{width}x{height} 子窗口内容被裁切：content={content} available={available}"
+            );
+            assert!(
+                panel <= available + 1.0,
+                "{width}x{height} 子窗口超出窗口：panel={panel} available={available}"
+            );
+        }
     }
 
     #[test]
@@ -4765,7 +4755,6 @@ mod tests {
         assert!(row.online);
         assert_eq!(row.direction, "本机发起");
         assert_eq!(row.summary, "1 个共享目录");
-        assert!(h.window.get_home_summary().contains("laptop"));
         let offline = h.models.trusted.row_data(1).unwrap();
         assert_eq!(offline.title, "phone");
         assert!(!offline.connected);
@@ -4782,7 +4771,6 @@ mod tests {
             local.mapping_id.to_hex()
         );
         assert_eq!(h.models.published.row_count(), 1);
-        assert!(!h.window.get_selected_hint().contains("设备离线"));
 
         // 断开后设备仍在列表中，详情保留离线状态与目录。
         h.apply(HostEvent::Disconnected {
@@ -4795,9 +4783,7 @@ mod tests {
         assert!(!laptop.connected);
         assert!(!h.window.get_peer_online());
         assert!(!h.window.get_peer_connected());
-        assert!(h.window.get_peer_hint().contains("设备离线"));
         assert_eq!(h.models.mappings.row_count(), 1);
-        assert!(h.window.get_home_summary().contains("2 台设备已配对"));
     }
 
     #[test]
@@ -4979,7 +4965,6 @@ mod tests {
         assert_eq!(row.summary, "1 个共享目录");
         assert_eq!(h.window.get_mapping_count(), 1);
         assert_eq!(h.window.get_pending_count(), 0);
-        assert!(h.window.get_home_summary().contains("1 台设备已配对"));
         assert!(!h.window.get_connected());
     }
 
@@ -5515,29 +5500,6 @@ mod tests {
 
     /// 入站服务期间不能提示「去连接」：同步命令仍属于出站方向。
     #[test]
-    fn connect_hint_is_hidden_during_inbound_service() {
-        init_headless_backend();
-        let mut harness = Harness::new();
-        harness.apply(ready_event());
-        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
-        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
-        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
-        harness.select(ready.mapping_id);
-        assert!(harness.window.get_selected_hint().contains("设备离线"));
-
-        harness.apply(connection_event(0xab, "laptop", false));
-        assert!(
-            harness
-                .window
-                .get_selected_hint()
-                .contains("本次会话由对方发起")
-        );
-
-        harness.apply(connection_event(0xab, "laptop", true));
-        assert_eq!(harness.window.get_selected_hint(), "");
-    }
-
-    #[test]
     fn progress_and_finish_update_sync_state() {
         init_headless_backend();
         let mut harness = Harness::new();
@@ -5595,6 +5557,22 @@ mod tests {
         assert_eq!(harness.window.get_summary_tone(), 1);
         assert!(harness.models.summary_stats.row_count() >= 1);
         assert!(!harness.window.get_can_execute());
+    }
+
+    /// 错误状态行只展示可执行原因；红色提示条本身已表达“错误”，
+    /// 不再拼接前缀和泛化建议，避免手机上多占两行。
+    #[test]
+    fn error_status_keeps_detail_without_verbose_suffix() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Error {
+            detail: "剩余空间不足：需要 1 KB".to_owned(),
+        });
+        assert_eq!(harness.window.get_status(), "剩余空间不足：需要 1 KB");
+        assert_eq!(harness.window.get_status_kind(), 3);
+        assert!(harness.window.get_status_error());
+        assert_eq!(harness.window.get_toast(), "剩余空间不足：需要 1 KB");
     }
 
     #[test]
@@ -6012,7 +5990,6 @@ mod tests {
         assert!(rows[1].online);
         assert!(!rows[1].connected);
         assert_eq!(rows[1].state, "在线");
-        assert!(home_summary(&state).contains("已连接到 laptop"));
     }
 
     #[test]
@@ -6236,9 +6213,7 @@ mod tests {
         h.window.set_mapping_name("".into());
         h.window.set_dialog("create".into());
         h.window.set_dialog_title("共享目录".into());
-        h.window.set_dialog_hint(
-            "选择一个本机目录共享给所有已配对设备；新配对的设备也会自动可见。".into(),
-        );
+        h.window.set_dialog_hint("".into());
         h.snapshot(
             &out.join("m8-mobile-create-dialog-360x760.png"),
             360.0,
@@ -6254,6 +6229,24 @@ mod tests {
         open_directory_picker(&h.window, &mut h.state, &h.models);
         h.snapshot(&out.join("m8-mobile-picker-360x760.png"), 360.0, 760.0);
         std::fs::remove_dir_all(&demo).unwrap();
+
+        // 入站配对请求：单行常驻提示条与「添加设备」里的紧凑请求行。
+        let mut pair = Harness::new();
+        pair.window.set_mobile(true);
+        pair.apply(ready_event());
+        pair.apply(HostEvent::Peers(vec![
+            displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
+            displayed_peer(0x01, "phone", "192.168.1.21:47001"),
+        ]));
+        pair.apply(HostEvent::PairRequest {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+        pair.snapshot(&out.join("m8-mobile-pair-hint-360x760.png"), 360.0, 760.0);
+        pair.window.set_discovery_open(true);
+        pair.snapshot(&out.join("m8-mobile-pair-dialog-360x760.png"), 360.0, 760.0);
+        pair.snapshot(&out.join("m8-mobile-pair-dialog-320x640.png"), 320.0, 640.0);
     }
 
     /// 生成 M7c / M7d 布局截图（人工视觉验收用）：
@@ -6316,9 +6309,7 @@ mod tests {
         mappings
             .window
             .set_dialog_title("接受共享目录：phone".into());
-        mappings
-            .window
-            .set_dialog_hint("为对端创建的映射选择本机目录；接受后双方都可作为源端被拉取。".into());
+        mappings.window.set_dialog_hint("".into());
         mappings.snapshot(&out.join("m7d-accept-dialog-900x600.png"), 900.0, 600.0);
         mappings.window.set_dialog("".into());
 
@@ -6428,9 +6419,7 @@ mod tests {
         self_no_peer.snapshot(&out.join("m7d-self-no-peer-900x600.png"), 900.0, 600.0);
         mappings.window.set_dialog("create".into());
         mappings.window.set_dialog_title("共享目录".into());
-        mappings.window.set_dialog_hint(
-            "选择一个本机目录共享给所有已配对设备；接收端接受时自行选择本地目录与同步方式。".into(),
-        );
+        mappings.window.set_dialog_hint("".into());
         mappings.window.set_mapping_root("D:/sync/docs".into());
         mappings.snapshot(&out.join("m7d-create-dialog-900x600.png"), 900.0, 600.0);
 
@@ -6615,5 +6604,23 @@ mod tests {
         open_directory_picker(&picker.window, &mut picker.state, &picker.models);
         picker.snapshot(&out.join("m7f-picker-900x600.png"), 900.0, 600.0);
         std::fs::remove_dir_all(&demo).unwrap();
+
+        // 入站配对请求：单行常驻提示条与内容驱动的子窗口。
+        let mut pair = Harness::new();
+        pair.apply(ready_event());
+        pair.apply(HostEvent::Peers(vec![
+            displayed_peer(0xab, "laptop", "192.168.1.20:47001"),
+            displayed_peer(0x01, "phone", "192.168.1.21:47001"),
+        ]));
+        pair.apply(HostEvent::PairRequest {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            name: "laptop".to_owned(),
+            code: "042817".to_owned(),
+        });
+        pair.snapshot(&out.join("m7n-pair-hint-900x600.png"), 900.0, 600.0);
+        pair.snapshot(&out.join("m7n-pair-hint-min-640x420.png"), 640.0, 420.0);
+        pair.window.set_discovery_open(true);
+        pair.snapshot(&out.join("m7n-pair-dialog-900x600.png"), 900.0, 600.0);
+        pair.snapshot(&out.join("m7n-pair-dialog-min-640x420.png"), 640.0, 420.0);
     }
 }

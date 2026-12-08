@@ -413,12 +413,9 @@ export component SideNavItem inherits Rectangle {
     }
 }
 
-// 页面标题区：大标题 + 徽标位（子元素）+ 副标题 + 右侧操作，三页共用同一套排版。
+// 页面标题区：大标题 + 徽标位（子元素）+ 右侧操作，三页共用同一套排版。
 export component PageHeader inherits HorizontalBox {
     in property <string> title;
-    in property <string> subtitle;
-    /// 短窗口隐藏副标题，把纵向空间留给内容。
-    in property <bool> dense: false;
     /// 移动端标题降一级字号。
     in property <bool> large: false;
     in property <string> action-text;
@@ -452,12 +449,6 @@ export component PageHeader inherits HorizontalBox {
             @children
         }
 
-        if !root.dense && root.subtitle != "" : Text {
-            text: root.subtitle;
-            font-size: Theme.font-small;
-            color: Theme.text-secondary;
-            wrap: word-wrap;
-        }
     }
 
     if root.action-text != "" : action-button := AppButton {
@@ -720,7 +711,6 @@ export component FieldLabel inherits Text {
 export component EmptyState inherits VerticalBox {
     in property <string> icon-name: "device";
     in property <string> title;
-    in property <string> body;
     in property <string> action-text;
     callback action;
 
@@ -750,14 +740,6 @@ export component EmptyState inherits VerticalBox {
         font-size: Theme.font-heading;
         font-weight: 600;
         color: Theme.text;
-        horizontal-alignment: center;
-    }
-
-    Text {
-        text: root.body;
-        font-size: Theme.font-small;
-        color: Theme.text-secondary;
-        wrap: word-wrap;
         horizontal-alignment: center;
     }
 

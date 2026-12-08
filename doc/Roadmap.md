@@ -141,7 +141,7 @@
 
 **当前状态（2026-12-07）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接。未完成项见阻塞项。
 
-**M7n 证据**：`cargo test --workspace --offline` 384 passed / 0 failed / 4 ignored；`cargo test -p localsync-engine --test m7_host --offline` 16 passed；`cargo test -p localsync-ui --offline` 57 passed / 3 ignored。关键用例：`m7_host::simultaneous_pair_attempts_converge_on_one_connection`、`m7_host::active_pair_reuses_pending_request_from_same_peer`、`ui::pair_request_only_hints_and_groups_into_add_device_list`、`ui::server_side_of_simultaneous_pairing_does_not_auto_connect`；历史证据见提交说明。
+**M7n 证据**：`cargo test --workspace --offline` 391 passed / 0 failed / 4 ignored；`cargo test -p localsync-engine --test m7_host --offline` 16 passed；`cargo test -p localsync-ui --offline` 64 passed / 3 ignored。关键用例：`m7_host::simultaneous_pair_attempts_converge_on_one_connection`、`m7_host::active_pair_reuses_pending_request_from_same_peer`、`ui::pair_request_only_hints_and_groups_into_add_device_list`、`ui::server_side_of_simultaneous_pairing_does_not_auto_connect`、`ui::pair_request_hint_stays_compact_and_steps_aside_for_dialog`、`ui::pair_request_dialog_fits_minimum_windows`、`ui::error_status_keeps_detail_without_verbose_suffix`；历史证据见提交说明。
 
 **契约**：命令 / 事件通道见 `doc/Design.md` 第五节，`Prepared` 会话态见 `doc/StateMachine.md` 第六节，修改映射本机目录的清缓存与迁移见 `doc/Database.md`。
 
