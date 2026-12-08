@@ -540,6 +540,8 @@ export component MainWindow inherits Window {
     out property <length> preview-row-pitch: Theme.preview-row-height + Theme.space-2xs;
     // 本机页整页滚动的内容高度（布局回归）。
     out property <length> local-content-height: 0px;
+    // 设备列表页整页滚动的内容高度（布局回归）。
+    out property <length> device-content-height: 0px;
     property <bool> preview-danger: root.needs-delete-confirm;
     in property <bool> tech-open: false;
 
@@ -840,97 +842,103 @@ export component MainWindow inherits Window {
                 spacing: 0px;
                 alignment: stretch;
 
-                if root.selected-device == "" : VerticalBox {
-                    vertical-stretch: 1;
+                // 设备页整页共享一个滚动条：页头、概览与设备列表一起滚动，
+                // 不再把设备列表嵌进独立滚动的 ListView。
+                if root.selected-device == "" : ScrollView {
                     horizontal-stretch: 1;
-                    alignment: stretch;
-                    padding-left: root.page-pad;
-                    padding-right: root.page-pad;
-                    padding-top: root.short ? Theme.space-3 : Theme.space-5;
-                    padding-bottom: Theme.space-4;
-                    spacing: root.short ? Theme.space-2 : Theme.space-3;
+                    vertical-stretch: 1;
+                    content-width: self.width;
 
-                    PageHeader {
-                        title: "设备";
-                        subtitle: root.home-summary;
-                        dense: root.short;
-                        large: root.mobile;
-                        action-text: "添加设备";
-                        action-primary: root.trusted.length == 0;
-                        action-enabled: !root.syncing && !root.previewing;
-                        action => { root.discovery-open = true; }
+                    device-content := VerticalBox {
+                        width: 100%;
+                        alignment: start;
+                        padding-left: root.page-pad;
+                        padding-right: root.page-pad;
+                        padding-top: root.short ? Theme.space-3 : Theme.space-5;
+                        padding-bottom: Theme.space-4;
+                        spacing: root.short ? Theme.space-2 : Theme.space-3;
+                        changed height => { root.device-content-height = self.height; }
 
-                        Badge {
-                            text: root.connected ? "已连接" : root.trusted.length > 0 ? "未连接" : "开始使用";
-                            tone: root.connected ? 2 : root.trusted.length > 0 ? 0 : 1;
-                            cross-axis-self-alignment: center;
-                        }
-                    }
+                        PageHeader {
+                            title: "设备";
+                            subtitle: root.home-summary;
+                            dense: root.short;
+                            large: root.mobile;
+                            action-text: "添加设备";
+                            action-primary: root.trusted.length == 0;
+                            action-enabled: !root.syncing && !root.previewing;
+                            action => { root.discovery-open = true; }
 
-                    // 概览：已配对 / 共享目录 / 待接受；移动端与短窗口收起，把空间留给设备列表。
-                    if root.trusted.length > 0 && !root.short && !root.mobile : HorizontalBox {
-                        vertical-stretch: 0;
-                        spacing: Theme.space-2;
-                        StatChip {
-                            value: "\{root.trusted.length}";
-                            label: "已配对设备";
-                            horizontal-stretch: 1;
-                            min-width: 0px;
+                            Badge {
+                                text: root.connected ? "已连接" : root.trusted.length > 0 ? "未连接" : "开始使用";
+                                tone: root.connected ? 2 : root.trusted.length > 0 ? 0 : 1;
+                                cross-axis-self-alignment: center;
+                            }
                         }
-                        StatChip {
-                            value: "\{root.mapping-count}";
-                            label: "共享目录";
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                        }
-                        StatChip {
-                            value: "\{root.pending-count}";
-                            label: "待接受";
-                            tone: root.pending-count > 0 ? 2 : 0;
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                        }
-                    }
 
-                    if root.trusted.length > 0 && !root.short : HorizontalBox {
-                        vertical-stretch: 0;
-                        spacing: Theme.space-2;
-                        Text {
-                            text: "我的设备";
-                            font-size: Theme.font-title;
-                            font-weight: 600;
-                            color: Theme.text;
+                        // 概览：已配对 / 共享目录 / 待接受；移动端与短窗口收起，把空间留给设备列表。
+                        if root.trusted.length > 0 && !root.short && !root.mobile : HorizontalBox {
+                            vertical-stretch: 0;
+                            spacing: Theme.space-2;
+                            StatChip {
+                                value: "\{root.trusted.length}";
+                                label: "已配对设备";
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
+                            StatChip {
+                                value: "\{root.mapping-count}";
+                                label: "共享目录";
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
+                            StatChip {
+                                value: "\{root.pending-count}";
+                                label: "待接受";
+                                tone: root.pending-count > 0 ? 2 : 0;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
                         }
-                        Badge { text: "\{root.trusted.length}"; tone: 0; }
-                        Rectangle { horizontal-stretch: 1; }
-                        if root.connected : Text {
-                            text: "当前会话已置顶";
-                            font-size: Theme.font-caption;
-                            color: Theme.text-muted;
-                            vertical-alignment: center;
+
+                        if root.trusted.length > 0 && !root.short : HorizontalBox {
+                            vertical-stretch: 0;
+                            spacing: Theme.space-2;
+                            Text {
+                                text: "我的设备";
+                                font-size: Theme.font-title;
+                                font-weight: 600;
+                                color: Theme.text;
+                            }
+                            Badge { text: "\{root.trusted.length}"; tone: 0; }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.connected : Text {
+                                text: "当前会话已置顶";
+                                font-size: Theme.font-caption;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
                         }
-                    }
 
-                    // 首次使用：沿用其他页的空列表提示，主入口只保留页头的「添加设备」。
-                    if root.trusted.length == 0 : EmptyState {
-                        vertical-stretch: 1;
-                        icon-name: "device";
-                        title: "还没有配对设备";
-                        body: "同一 WiFi 下点「添加设备」即可发现对方；配对一次后免配对直接连接并同步共享目录。";
-                    }
+                        // 首次使用：沿用其他页的空列表提示，主入口只保留页头的「添加设备」。
+                        if root.trusted.length == 0 : EmptyState {
+                            vertical-stretch: 1;
+                            icon-name: "device";
+                            title: "还没有配对设备";
+                            body: "同一 WiFi 下点「添加设备」即可发现对方；配对一次后免配对直接连接并同步共享目录。";
+                        }
 
-                    // 持久设备列表：离线也保留，已连接卡片直接承担“当前会话”的角色。
-                    // 列表虚拟化滚动，设备多时不再把页面撑出窗口。
-                    if root.trusted.length > 0 : Rectangle {
-                        vertical-stretch: 1;
-                        ListView {
-                            width: 100%;
-                            height: 100%;
+                        // 持久设备列表：离线也保留，已连接卡片直接承担“当前会话”的角色。
+                        // 行按内容取高，随页头与概览一起由整页滚动承载。
+                        if root.trusted.length > 0 : VerticalBox {
+                            padding: 0px;
+                            spacing: Theme.space-2;
+                            alignment: start;
+                            vertical-stretch: 0;
 
                             for device in root.trusted : VerticalBox {
                                 padding: 0px;
-                                height: (root.short ? 88px : 100px) + Theme.space-2;
-                                padding-bottom: Theme.space-2;
+                                vertical-stretch: 0;
                                 ClickableCard {
                                     width: 100%;
                                     min-height: root.short ? 88px : 100px;

@@ -5044,6 +5044,37 @@ mod tests {
         );
     }
 
+    /// 设备列表页整页一个滚动条：设备行计入页面内容高度，不再嵌独立列表滚动。
+    #[test]
+    fn device_page_scrolls_all_devices_as_one_page() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_tab(0);
+        show_sized(&h.window, 900.0, 600.0);
+        // 与 local_page_scrolls_all_shares_as_one_page 相同：先渲染空页，再下发列表，
+        // 让 change tracker 上报内容高度。
+        let _ = h.window.window().take_snapshot();
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let _ = h.window.window().take_snapshot();
+
+        h.apply(HostEvent::Trusted(vec![
+            trusted(0xab, "laptop"),
+            trusted(0xac, "phone"),
+            trusted(0xad, "tablet"),
+            trusted(0xae, "desktop"),
+            trusted(0xaf, "nas"),
+        ]));
+        let _ = h.window.window().take_snapshot();
+        let content = h.window.get_device_content_height();
+
+        // 900×600 窗口下五行设备超过窗口高度：滚动条属于整页，而不是列表内部。
+        assert!(
+            content > 600.0,
+            "多个设备应由整页滚动承载：content={content}"
+        );
+    }
+
     #[test]
     fn selecting_pending_mapping_shows_accept_state() {
         init_headless_backend();
