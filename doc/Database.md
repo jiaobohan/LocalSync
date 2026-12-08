@@ -8,20 +8,20 @@
 | --- | --- |
 | 引擎 | SQLite 3（`rusqlite` bundled） |
 | PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
-| schema 版本 | `PRAGMA user_version`（当前 `4`；映射对账引入 `2`，本地共享目录引入 `3`，名称与接收端模式引入 `4`，见第四节） |
+| schema 版本 | `PRAGMA user_version`（当前 `5`；目录与关系模型引入 `5`，见第四节） |
 | 表选项 | `STRICT`（列类型受检）+ 主键单列的普通表；`WITHOUT ROWID` 用于纯键值缓存表 |
 | 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
 | 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
-| 归一化键 | `BLOB`，由 `proto::path::PathBytes::key(PathStyle)` 产生，是去重与比对的唯一依据 |
+| 归一化键 | 协议相对路径由 `proto::path::PathBytes::key(PathStyle)` 产生；本机目录由 `platform::root_key` 在 `engine` 侧比较，`store` 只保留字节精确唯一索引作为二道防线 |
 | 哈希 | `BLOB(32)`，BLAKE3 |
 | 布尔 | `INTEGER`，`CHECK (col IN (0,1))` |
-| 外键 | 开启 `foreign_keys=ON`；映射删除级联清理缓存与基线 |
+| 外键 | 开启 `foreign_keys=ON`；目录删除级联清理缓存 / 回收站，授权置空保留审计 |
 
 命名：
 
-- `path_key` 列永远是由 `path` 派生的归一化键，不手工填写；
+- `path_key` 列永远是由路径派生的归一化键，不手工填写；
 - 时间列以 `_at` 结尾；
-- 区分"源端 / 本机"的镜像字段以 `peer_` 前缀标记。
+- 本机侧字段与远端侧字段分别由 `directories.local_path` 与 `directories.peer_device_id / mapping_id` 表达。
 
 ## 二、表结构
 
@@ -50,131 +50,133 @@ CREATE TABLE devices (
 
 **私钥绝不入本表**：私钥只存系统安全存储；短码不落库。
 
-### 2. `grants` — 读授权（不镜像）
+### 2. `directories` — 目录（本地 / 远端）
+
+```sql
+CREATE TABLE directories (
+    directory_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    local_path      BLOB,
+    peer_device_id  BLOB    REFERENCES devices(device_id) ON DELETE CASCADE,
+    mapping_id      BLOB,
+    name            TEXT    NOT NULL DEFAULT '' CHECK (length(name) <= 128),
+    generation      INTEGER NOT NULL DEFAULT 0,
+    manifest_digest BLOB    CHECK (manifest_digest IS NULL OR length(manifest_digest) = 32),
+    published       INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0,1)),
+    paused          INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    CHECK (mapping_id IS NULL OR length(mapping_id) = 16),
+    CHECK ((local_path IS NULL) <> (mapping_id IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX directories_local_path ON directories(local_path) WHERE local_path IS NOT NULL;
+CREATE UNIQUE INDEX directories_remote ON directories(peer_device_id, mapping_id) WHERE mapping_id IS NOT NULL;
+CREATE INDEX directories_published ON directories(created_at) WHERE published = 1;
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `local_path` | 本机目录的平台编码绝对路径；远端目录为 `NULL`，不跨设备传输 |
+| `peer_device_id` / `mapping_id` | 远端共享目录的标识 `(设备, mapping_id)`；本机目录为 `NULL` |
+| `name` | 本地目录是发布名；远端目录是对端共享名 |
+| `generation` / `manifest_digest` | **本地目录**的扫描代数 / 摘要；远端目录保存对端最近报告的代数 / 摘要 |
+| `published` | 本地目录是否作为共享发布；远端目录恒为 `0` |
+| `paused` | 本地共享是否已暂停：撤销全部出向关系授权，关系保留供对端看到 `GrantRevoked` |
+
+**一个目录只有一份状态**：扫描结果、哈希缓存、监听、代数 / 摘要都按 `directory_id` 共享；同一目录可以同时被本机共享、被某台设备共享目录镜像。
+
+**远端目录**没有本机路径和文件属性，只保存对端给的名称与代数 / 摘要；它的身份是 `(peer_device_id, mapping_id)`，改名不换身份。
+
+### 3. `grants` — 读授权（不镜像）
 
 ```sql
 CREATE TABLE grants (
     grant_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     peer_device_id  BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
-    root_path       BLOB    NOT NULL,
+    directory_id    INTEGER REFERENCES directories(directory_id) ON DELETE SET NULL,
     revoked_at      INTEGER,
-    created_at      INTEGER NOT NULL,
-    UNIQUE (peer_device_id, root_path)
+    created_at      INTEGER NOT NULL
 ) STRICT;
+
+CREATE INDEX grants_by_peer_dir ON grants(peer_device_id, directory_id);
 ```
 
 | 列 | 语义 |
 | --- | --- |
-| `root_path` | 本机暴露给对端的目录绝对路径（也可指向文件，单文件共享）；平台编码字节，由 `platform::encode_path` / `decode_path` 无损互转，`store` 不假设 UTF-8 |
-| `revoked_at` | 撤销时间；非 `NULL` 表示已撤销，行保留用于历史审计 |
+| `directory_id` | 本机暴露给对端的目录；目录删除后置 `NULL`，行保留用于审计 |
+| `revoked_at` | 撤销时间；非 `NULL` 表示已撤销 |
 
 授权是本地安全边界：**只在本机存在，不镜像到对端**。撤销后对端看到的映射降级为 `GrantRevoked`。
 
-**与映射的联动（M3）**：
+**与关系的联动**：
 
-- 创建映射时，同事务为本端 `local_root` 创建或复用对目标对端的 `grant`（暴露该目录）；
-- 首次为映射选择本机目录（`accepted` 0→1）时，同事务为本端所选 `local_root` 创建或复用对创建端的 `grant`，使创建端也能反向拉取；界面不单设接受步骤；
-- 复用同 `(peer_device_id, root_path)` 的现有行；若已撤销，清 `revoked_at` 重新启用（M3 不保留同一目录的多次授予 / 撤销历史）；
-- 删除映射时，同事务把对应 `grant` 置 `revoked_at`（保留行做审计），不物理删除；
-- 撤销授权不删除映射，只让对端看到 `GrantRevoked`；
-- 修改已接受映射的本机目录时，同事务撤销旧授权、为新目录创建 / 启用授权，并清空该映射的 `hash_cache` / `sync_state`、把本机 `generation` / `manifest_digest` 归零（`peer_generation` / `peer_digest` 描述对端目录，保留）；尚未选择本机目录、授权已撤销或仍有未恢复回收站条目的映射拒绝修改。
+- **一条关系一份授权**：不再按 `(对端, 目录)` 唯一；同一对端同一目录可以同时有出向共享与入向镜像两条关系，撤销一条不会误伤另一条；
+- 创建本端关系时，同事务为源目录创建 `grant`（暴露该目录）；
+- 首次为镜像选择本机目录（`accepted` 0→1）时，同事务为目标目录创建 `grant`，使创建端也能反向拉取；
+- 删除关系时把对应 `grant` 置 `revoked_at`（保留行），不物理删除；
+- 撤销授权不删除关系，只让对端看到 `GrantRevoked`；
+- 修改镜像的本机目录时，撤销旧授权、为新目录创建授权，并清空该关系的 `sync_state`；旧目录的哈希缓存属于目录，只有目录被删除时才清理。
 
-### 3. `shares` — 本地共享目录（不镜像）
+### 4. `mappings` — 目录关系（半镜像）
 
 ```sql
-CREATE TABLE shares (
-    share_id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_path    BLOB    NOT NULL,
-    name         TEXT    NOT NULL DEFAULT '' CHECK (length(name) <= 128),
-    default_mode INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
-    paused       INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
-    created_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL
+CREATE TABLE mappings (
+    mapping_id          BLOB    NOT NULL PRIMARY KEY CHECK (length(mapping_id) = 16),
+    peer_device_id      BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+    source_directory_id INTEGER NOT NULL REFERENCES directories(directory_id),
+    target_directory_id INTEGER REFERENCES directories(directory_id),
+    grant_id            INTEGER REFERENCES grants(grant_id) ON DELETE SET NULL,
+    default_mode        INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    origin              INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1)),
+    accepted            INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1)),
+    missing_listings    INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
-CREATE UNIQUE INDEX shares_root ON shares(root_path);
+CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
+CREATE INDEX mappings_by_source ON mappings(source_directory_id);
+CREATE INDEX mappings_by_target ON mappings(target_directory_id);
+CREATE UNIQUE INDEX mappings_one_mirror ON mappings(target_directory_id)
+    WHERE origin = 1 AND target_directory_id IS NOT NULL;
+CREATE UNIQUE INDEX mappings_one_outgoing ON mappings(peer_device_id, source_directory_id)
+    WHERE origin = 0;
 ```
 
 | 列 | 语义 |
 | --- | --- |
-| `root_path` | 本机共享目录的平台编码绝对路径；只在本机存在，不跨设备传输 |
-| `name` | 展示名（≤128 字节 UTF-8，不含控制字符）；默认为本机路径，接收端只看到此名称 |
-| `default_mode` | v3 历史列，不再读取或写入；共享项不再持有同步模式，保留列仅为迁移兼容 |
-| `paused` | `1 = 已暂停`：撤销全部物化映射的授权，保留映射供对端看到 `GrantRevoked` |
+| `mapping_id` | 创建端随机生成，双端同值；也是远端目录 `(peer, mapping_id)` 的身份 |
+| `source_directory_id` | 源目录：本端创建时是本机目录，镜像时是远端目录 |
+| `target_directory_id` | 目标目录：本端创建时是远端目录，镜像选择本机目录后是本机目录；待接受镜像为 `NULL` |
+| `default_mode` | `0 = 宽松`、`1 = 严格`；由接收端本地设置，列表对账不得覆盖 |
+| `origin` | `0 = 本端创建`、`1 = 对端创建`；只有 `origin = 0` 进入 `MappingsListing` |
+| `accepted` | 镜像是否已选择本机目录；待接受行为 `0` |
+| `missing_listings` | 镜像连续缺失完整列表的次数；`>= 2` 才删除 |
 
-共享目录是**本机设置**：不依赖连接，也不要求先有配对设备。当前策略是全部已配对设备可见；每个已配对设备通过 `mappings.share_id` 物化一条独立映射，新配对设备在配对成功后自动补齐。共享项的增删改与物化映射在同一事务内完成；删除共享项会撤销所有对端授权并级联删除映射、缓存与基线。
+不变量（DDL 部分表达，其余由 `store` 方法校验）：
 
-### 4. `mappings` — 映射（半镜像）
+- 同一本机目录最多一条已接受的镜像关系（`mappings_one_mirror`）；
+- 同一对端同一目录最多一条出向关系（`mappings_one_outgoing`）；
+- 同一本机目录可以被多条出向关系（共享给多台设备）和一条镜像关系共用；
+- 父 / 子目录仍是不同目录，不允许嵌套重叠（`engine` 预检）。
 
-```sql
-CREATE TABLE mappings (
-    mapping_id       BLOB    NOT NULL PRIMARY KEY CHECK (length(mapping_id) = 16),
-    peer_device_id   BLOB    NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
-    local_root       BLOB    NOT NULL,
-    grant_id         INTEGER REFERENCES grants(grant_id) ON DELETE SET NULL,
-    -- M7（schema v3）新增：共享项物化来源；镜像映射为 NULL
-    share_id         INTEGER REFERENCES shares(share_id) ON DELETE CASCADE,
-    name             TEXT    NOT NULL DEFAULT '' CHECK (length(name) <= 128),
-    default_mode     INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
-    generation       INTEGER NOT NULL DEFAULT 0,
-    manifest_digest  BLOB    CHECK (manifest_digest IS NULL OR length(manifest_digest) = 32),
-    peer_generation  INTEGER NOT NULL DEFAULT 0,
-    peer_digest      BLOB    CHECK (peer_digest IS NULL OR length(peer_digest) = 32),
-    created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL,
-    -- M3（schema v2）新增：只追加，迁移见第四节
-    origin           INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1)),
-    accepted         INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1)),
-    missing_listings INTEGER NOT NULL DEFAULT 0
-) STRICT;
-
-CREATE INDEX mappings_by_peer ON mappings(peer_device_id);
-CREATE INDEX mappings_by_share ON mappings(share_id) WHERE share_id IS NOT NULL;
-```
-
-| 列 | 镜像 | 语义 |
-| --- | --- | --- |
-| `mapping_id` | 是 | 创建端随机生成，双端同值 |
-| `peer_device_id` | 是 | 对端设备 |
-| `default_mode` | 否 | `0 = 宽松`（接收端默认）、`1 = 严格`；接收端首次选择本机目录时设置，列表对账不得覆盖；单次同步可临时覆盖 |
-| `local_root` | 否 | 本机目录绝对路径（平台编码字节，由 `platform` 编解码）；`accepted = 0` 时为空字节（尚未选择）；对端看到的是它自己的本地路径 |
-| `grant_id` | 否 | 本机对创建端的授权；尚未选择本机目录时为 `NULL`；撤销写 `grants.revoked_at`，不置 `NULL`（v1 遗留的 `NULL` 视为已撤销） |
-| `share_id` | 否 | 本端共享项；同一共享项在每个已配对设备上各有一条映射，镜像映射与旧命令行映射为 `NULL` |
-| `name` | 是 | 共享目录展示名；创建端列表下发，镜像端只保存名称，不保存源端路径 |
-| `generation` | 否 | **本机目录**的代数，内容变更时递增 |
-| `manifest_digest` | 否 | **本机目录**当前代数的清单摘要 |
-| `peer_generation` | 缓存 | 对端上次报告的代数，仅用于"代数未变则跳过清单交换" |
-| `peer_digest` | 缓存 | 对端上次报告的摘要 |
-| `origin` | 否 | `0 = 本端创建`、`1 = 对端创建`；只有 `origin = 0` 的行进入 `MappingsListing` |
-| `accepted` | 否 | `0 = 本地目录未选`（对端共享的镜像，界面仍直接展示为共享目录）、`1 = 已选择`；只有已选择的行参与扫描与同步 |
-| `missing_listings` | 否 | `origin = 1` 的行连续多少次完整列表缺失；`>= 2` 才删除，见到即清零 |
-
-镜像字段的权威方是**创建端**（`origin = 0` 的那台）：
-
-- `default_mode` 只由创建端修改；对端收到列表后只读应用，不本地改写；
-- `generation` / `manifest_digest` 描述本机目录，永远属于本端，不从对端列表覆盖；
-- `peer_generation` / `peer_digest` 是缓存，来源是对端列表或 `ManifestOpen` 响应，丢弃只多走一次清单交换；
-- 不以设备时钟做 LWW。
-
-不变量（由 `store` 校验，DDL 无法表达跨列约束）：`accepted = 0 ⇒ local_root` 为空字节且 `grant_id` 为 `NULL`；`accepted = 1 ⇒ local_root` 非空。已接受行的 `grant_id` 为 `NULL` 时视为授权已撤销（仅兼容 v1 数据；新代码用 `revoked_at` 表达撤销）。
+`MappingRecord` 的读模型仍保留 `local_root` / `share_id` / `generation` / `peer_generation` 等字段，由 `directories` 联接派生：`share_id` 在本端创建的关系上等于 `source_directory_id`，镜像为 `NULL`。
 
 ### 5. `hash_cache` — 哈希缓存
 
 ```sql
 CREATE TABLE hash_cache (
-    mapping_id  BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
-    path_key    BLOB    NOT NULL,
-    size        INTEGER NOT NULL,
-    mtime_ns    INTEGER NOT NULL,
-    hash        BLOB    NOT NULL CHECK (length(hash) = 32),
-    hashed_at   INTEGER NOT NULL,
-    PRIMARY KEY (mapping_id, path_key)
+    directory_id INTEGER NOT NULL REFERENCES directories(directory_id) ON DELETE CASCADE,
+    path_key     BLOB    NOT NULL,
+    size         INTEGER NOT NULL,
+    mtime_ns     INTEGER NOT NULL,
+    hash         BLOB    NOT NULL CHECK (length(hash) = 32),
+    hashed_at    INTEGER NOT NULL,
+    PRIMARY KEY (directory_id, path_key)
 ) STRICT, WITHOUT ROWID;
 ```
 
-缓存键是 `(mapping_id, path_key)`，命中条件是 `size` 与 `mtime_ns` 与当前扫描结果 **完全相同**。任一不符即视为未命中并重算哈希（`mtime` 容差只用于跨设备 mtime 比较，不参与本表命中，也不写进本表）。
-
-扫描**完整**时删除本次未出现的键（文件已不存在），避免缓存无限增长；扫描不完整时保留，防止因暂时读不到而丢掉仍有效的缓存。
+缓存键是 `(directory_id, path_key)`；同一目录的多条关系共用一份哈希。命中条件是 `size` 与 `mtime_ns` 与当前扫描结果 **完全相同**。扫描完整时删除本次未出现的键；扫描不完整时保留。
 
 ### 6. `sync_state` — 基线
 
@@ -194,15 +196,7 @@ CREATE TABLE sync_state (
 CREATE INDEX sync_state_pending ON sync_state(mapping_id) WHERE status = 1;
 ```
 
-| 列 | 语义 |
-| --- | --- |
-| `size` / `mtime_ns` / `hash` | 上一次两侧一致时的本机快照 |
-| `status` | `0 = 一致`、`1 = 待定`（冲突选择"保留本地"后的终态） |
-| `pending_since` | 进入待定的时间；`status = 0` 时为 `NULL` |
-
-**M6 待定语义**：`status = 1` 的基线在 `diff` 里按 `Baseline.pending` 处理，一律视为 `Different(Both)`，直到用户重新选择并成功覆盖 / 归档；目录没有哈希，用全零摘要占位，占位值不参与判定。待定项不计入同步后一致性校验的 `verify_diff`。
-
-基线是判定"单方修改 / 双方修改"的 **唯一** 依据（见 `doc/StateMachine.md`）。不允许旁路本表另建状态：缺失基线行即"无基线"，等价于双方均有且不同时按冲突处理。
+基线仍然按**关系**存：同一目录的不同对端上次看到的状态不同，不能按目录共享。`status = 1` 是"保留本地"的待定终态，不计入同步后一致性校验的 `verify_diff`。
 
 ### 7. `sync_log` — 同步记录
 
@@ -229,20 +223,14 @@ CREATE UNIQUE INDEX sync_log_session ON sync_log(session_id);
 CREATE INDEX sync_log_by_mapping ON sync_log(mapping_id, started_at DESC);
 ```
 
-| 列 | 语义 |
-| --- | --- |
-| `status` | `0 = 进行中`、`1 = 一致`、`2 = 未完全一致`、`3 = 失败` |
-| `verify_diff` | 同步后一致性校验的差异条目数；`NULL` = 未执行校验 |
-| `abort_reason` | 中断原因（含强杀后重启补记的 `interrupted`） |
-
-启动时把所有 `status = 0` 的行改写为 `status = 3` 且 `abort_reason = 'interrupted'`，作为崩溃恢复的一部分。
+启动时把所有 `status = 0` 的行改写为 `status = 3` 且 `abort_reason = 'interrupted'`。
 
 ### 8. `trash_index` — 回收站索引
 
 ```sql
 CREATE TABLE trash_index (
     trash_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    mapping_id    BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    directory_id  INTEGER NOT NULL REFERENCES directories(directory_id) ON DELETE CASCADE,
     session_id    BLOB    CHECK (session_id IS NULL OR length(session_id) = 16),
     original_path BLOB    NOT NULL,
     path_key      BLOB    NOT NULL,
@@ -253,65 +241,41 @@ CREATE TABLE trash_index (
     deleted_at    INTEGER NOT NULL,
     expires_at    INTEGER NOT NULL,
     restored_at   INTEGER,
-    UNIQUE (mapping_id, trash_path)
+    UNIQUE (directory_id, trash_path)
 ) STRICT;
 
-CREATE INDEX trash_pending ON trash_index(mapping_id, expires_at) WHERE restored_at IS NULL;
+CREATE INDEX trash_pending ON trash_index(directory_id, expires_at) WHERE restored_at IS NULL;
 ```
 
-| 列 | 语义 |
-| --- | --- |
-| `original_path` / `path_key` | 被删除或覆盖前的原位置 |
-| `trash_path` | `.localsync/trash/<时间戳>[-序号>/<相对路径>` 的实际落点；同目录的 `.localsync` 文件存移动元数据（T2 崩溃恢复用，不入库） |
-| `expires_at` | `deleted_at + 30 天`；到期由清理任务删除 |
-| `restored_at` | 撤销时间；非 `NULL` 表示已恢复 |
-
-索引行与文件移动必须同事务：先移动成功再写行，移动失败不写行。行存在但 `trash_path` 不存在的记录视为已丢失，展示时标记 `missing` 并可清理。
-
-**崩溃恢复**：移动前先在时间戳目录写 `.localsync` 元数据（原相对路径 / 类型 / 大小 / 删除时间）；移动成功但索引未写时，宿主启动、CLI `trash list` 与每轮同步执行开头调用 `Engine::recover_trash_index()` 从元数据补记索引。没有元数据的旧版孤儿目录保持原状，不自动认领。
-
-**M6 落地约定**：
-
-- `original_path` / `trash_path` 存**平台编码的相对路径**（Unix 原始字节 / Windows UTF-16LE），由 `platform::encode_path` / `decode_path` 无损互转；表里没有独立编码列；
-- `record_trash` 在写索引的同一事务里删除该 `path_key` 的旧基线，并给 `sync_log.deleted_items + 1`；文件移动失败或索引写失败都必须回滚（索引失败时调用方尽力把文件移回）；
-- 同一毫秒内多次删除用时间戳目录后缀 `-1`、`-2` 区分，不覆盖已有回收站内容；
-- 过期清理先删文件 / 目录，再删索引行；有移动元数据但无索引行的孤儿由启动 / 下一轮同步补记，旧版无元数据目录不在自动清理范围；
-- 恢复要求目标路径不存在，绝不覆盖；恢复后不写基线，下一轮同步按实际内容重新判定。
+回收站按**目录**存：同一目录的镜像与共享关系看到同一份可恢复列表；恢复只依赖目录路径，不依赖是哪条关系删的。元数据文件布局与崩溃恢复规则不变。
 
 ## 三、事务边界
 
 | 场景 | 事务内容 |
 | --- | --- |
-| 扫描并更新缓存 | `hash_cache` 批量 upsert；按批次提交，不重哈希未变化文件 |
-| 代数推进 | `mappings.generation + 1` 与 `mappings.manifest_digest` 更新同事务 |
+| 扫描并更新缓存 | `hash_cache` 批量 upsert；按批次提交 |
+| 代数推进 | `directories.generation + 1` 与 `directories.manifest_digest` 更新同事务 |
 | 拉取落盘 | 文件原子替换 → `sync_state` upsert → `sync_log` 计数更新，三者同事务 |
-| 删除入回收站 | 文件移动成功 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
-| 会话开始 / 结束 | 开始写 `status = 0` 行；结束写 `finished_at` 与 `status`、`verify_diff` |
-| 映射对账 | `mappings` 的增 / 删 / 镜像字段更新与 `missing_listings` 计数同事务；一轮完整列表一次提交 |
-| 创建映射 | `mappings` 插入与 `grants` 创建 / 启用、`grant_id` 回填，同事务；本端共享映射同时写 `shares` 或复用已有共享项 |
-| 创建共享目录 | `shares` 插入与全部已配对设备的 `mappings` / `grants` 物化，同事务；共享项与映射都写入名称 |
-| 修改共享目录 | `shares.root_path` / `name` 与所有物化映射的 `local_root` / `name` / `grant_id` / 代数 / 摘要更新，并清空各映射 `hash_cache` / `sync_state`，同事务 |
-| 删除共享目录 | 所有物化映射对应 `grants.revoked_at` 置位，删除 `shares` 并级联删除映射，同事务 |
-| 首次选择镜像映射的本机目录 | 接收端写 `local_root`、`grant_id`、`default_mode` 与 `accepted = 1`，同事务；由首次预演隐式提交 |
-| 接受映射（内部） | `mappings.local_root` + `accepted = 1` + `grant_id` 与 `grants` 创建 / 启用，同事务 |
-| 删除映射 | `mappings` 删除与对应 `grants.revoked_at` 置位，同事务 |
-| 修改本机目录 | 旧 `grants.revoked_at` 置位、新授权创建 / 启用、`mappings.local_root` / `grant_id` / 本机代数 / 本机摘要更新，并清空该映射 `hash_cache` / `sync_state`，同事务 |
+| 删除入回收站 | 文件移动成功 → 解析本机目录 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
+| 映射对账 | 远端目录节点与 `mappings` 的增 / 删 / 更新同事务；一轮完整列表一次提交 |
+| 创建本端关系 | 复用 / 创建本机目录 → 创建远端目录节点 → `grants` 插入 → `mappings` 插入，同事务 |
+| 创建共享目录 | 本机目录置 `published = 1` → 为全部已配对设备建关系与授权，同事务 |
+| 修改共享目录 | 路径未变：只更新目录名与远端节点名；路径变化：移动目录节点（新路径）或把出向关系并入已存在的目录节点（旧路径保留镜像），清空受影响关系的 `sync_state`，同事务 |
+| 删除共享目录 | 删除出向关系并撤销授权；目录仍被镜像引用时保留，否则删除目录并级联清理哈希 / 回收站 |
+| 首次选择镜像的本机目录 | 解析 / 创建本机目录 → `grants` 插入 → `mappings.target_directory_id` / `accepted` / 模式更新，同事务 |
+| 删除关系 | `grants.revoked_at` 置位 → 删除 `mappings` → 清理无人引用的远端 / 本机目录节点，同事务 |
+| 修改镜像本机目录 | 旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
 
-WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖上表的补记规则与原子写，不依赖日志模式。
+WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖补记规则与原子写。
 
-**拉取落盘的实际顺序（M5）**：临时文件写完 → `sync_all` → 哈希校验 → 原子替换目标 → `sync_state` upsert 与 `sync_log.pulled_files/pulled_bytes` 更新在同一事务。
-
-- 替换前崩溃：目标保持旧内容，临时文件保留供续传；
-- 替换后、事务提交前崩溃：目标内容已是新版本，但基线仍是旧值；下一轮按哈希重新判定，不会误删；
-- 启动恢复：`sync_log.status = 0` 的行补记为 `3 / interrupted`，由 CLI 打开数据库时执行；
-- 拉取临时文件位于 `<映射根>/.localsync/tmp/<mapping_id>/`，不属于数据库；超过 30 天未更新的残留文件在下次拉取时清理。
+**拉取落盘**：临时文件位于 `<目录>/.localsync/tmp/<mapping_id>/`，不属于数据库；超过 30 天未更新的残留文件在下次拉取时清理。
 
 ## 四、迁移与演进
 
 - schema 变更递增 `user_version`，并附升级脚本；
-- 只增列 / 加表，不删列、不改列类型；删除数据用标记列为宜（如 `revoked_at`）；
-- 迁移必须在单事务内完成，失败回滚且保留原 `user_version`；
-- `hash_cache` 与 `sync_state` 是可重建数据：结构不兼容时允许直接清空重建（代价是重扫重哈希），但 `devices`、`grants`、`shares`、`mappings`、`trash_index` 必须保留。
+- v5 是**目录 / 关系重建**：迁移期间临时 `PRAGMA foreign_keys=OFF` 与 `legacy_alter_table=ON`，重建后恢复并使用 `PRAGMA foreign_key_check` 校验；
+- 迁移在单事务内完成，失败回滚并保留原 `user_version`；
+- `hash_cache` 与 `sync_state` 可重建；`devices`、`directories`、`grants`、`mappings`、`trash_index` 必须保留。
 
 ### v1 → v2（M3）
 
@@ -319,58 +283,45 @@ WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢�
 ALTER TABLE mappings ADD COLUMN origin INTEGER NOT NULL DEFAULT 0 CHECK (origin IN (0,1));
 ALTER TABLE mappings ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1 CHECK (accepted IN (0,1));
 ALTER TABLE mappings ADD COLUMN missing_listings INTEGER NOT NULL DEFAULT 0;
-PRAGMA user_version = 2;
 ```
 
-旧行按“本端创建、已接受、无缺失”回填（默认值即此意）；迁移在单事务内完成，失败回滚并保留 `user_version = 1`。
+### v2 → v3（本地共享目录）
+
+```sql
+CREATE TABLE shares (...);
+CREATE UNIQUE INDEX shares_root ON shares(root_path);
+ALTER TABLE mappings ADD COLUMN share_id INTEGER REFERENCES shares(share_id) ON DELETE CASCADE;
+INSERT INTO shares (...) SELECT local_root, ... FROM mappings WHERE origin = 0 GROUP BY local_root;
+UPDATE mappings SET share_id = (SELECT share_id FROM shares WHERE shares.root_path = mappings.local_root) WHERE origin = 0;
+```
 
 ### v3 → v4（共享目录名称与接收端模式）
 
 ```sql
 ALTER TABLE shares ADD COLUMN name TEXT NOT NULL DEFAULT '' CHECK (length(name) <= 128);
 ALTER TABLE mappings ADD COLUMN name TEXT NOT NULL DEFAULT '' CHECK (length(name) <= 128);
-PRAGMA user_version = 4;
 ```
 
-旧共享项名称为空时，界面与列表按下发的本机路径生成默认名称；接收端模式从此只由本机 `accept` 写入，不再随列表覆盖。
+### v4 → v5（目录与关系模型）
 
-### v2 → v3（本地共享目录）
+1. 新建 `directories`：从 `shares` 回填已发布本地目录；从 `mappings.local_root` 补齐未归并的本地目录；为每条映射建一个 `(peer, mapping_id)` 远端目录节点。
+2. 新建 `mappings`：`origin = 0` 的源目录是本机目录、目标是远端节点；`origin = 1` 的源是远端节点，目标在 `accepted = 1` 时是本机目录，否则为 `NULL`。
+3. 重建 `grants`：`root_path` 换成本地 `directory_id`，保留 `grant_id` 与 `revoked_at`；去掉 `(peer, root_path)` 唯一约束。
+4. 重建 `hash_cache` 为 `(directory_id, path_key)`，同目录去重。
+5. 重建 `trash_index` 为本机 `directory_id`。
+6. 删除旧 `mappings` / `grants` / `hash_cache` / `trash_index` / `shares` 并重命名新表；建立 `mappings_one_mirror` / `mappings_one_outgoing` 等索引。
 
-```sql
-CREATE TABLE shares (
-    share_id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_path    BLOB    NOT NULL,
-    default_mode INTEGER NOT NULL DEFAULT 0 CHECK (default_mode IN (0,1)),
-    paused       INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
-    created_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL
-) STRICT;
-CREATE UNIQUE INDEX shares_root ON shares(root_path);
-ALTER TABLE mappings ADD COLUMN share_id INTEGER REFERENCES shares(share_id) ON DELETE CASCADE;
-
-INSERT INTO shares (root_path, default_mode, created_at, updated_at)
-SELECT local_root, MIN(default_mode), MIN(created_at), MAX(updated_at)
-  FROM mappings WHERE origin = 0 AND length(local_root) > 0
- GROUP BY local_root;
-
-UPDATE mappings
-   SET share_id = (SELECT share_id FROM shares WHERE shares.root_path = mappings.local_root)
- WHERE origin = 0;
-
-CREATE INDEX mappings_by_share ON mappings(share_id) WHERE share_id IS NOT NULL;
-PRAGMA user_version = 3;
-```
-
-旧版本端创建的映射按 `local_root` 归并为共享项；同一目录原先对多台设备的映射会共享同一个 `share_id`。
+迁移只按路径原始字节归并；`engine` 启动后以 `platform::root_key` 做归一化查找，必要时合并大小写 / 尾随分隔符变体。
 
 ## 五、归属与边界
 
 | 内容 | 归属 |
 | --- | --- |
 | DDL、升级脚本、行映射 | `store` |
-| 归一化键生成 | `proto::path`（`store` 只存储，不自行折叠） |
+| 协议路径归一化键 | `proto::path`（`store` 只存储） |
+| 本机目录归一化键 | `platform::root_key`（`engine` 调用，`store` 只存原始路径） |
 | 哈希计算 | `fs`（`store` 只存结果） |
 | 会话状态、冲突终局 | `engine`（`store` 不判定业务状态） |
 | 跨 FFI | 禁止传入 `Connection`、文件句柄；只传 DTO |
 
-持久化类型只属于 `store`：`engine` 与边界层使用 DTO，由 `store` 显式映射，不把 SQL 行结构泄漏出去。
+持久化类型只属于 `store`：`engine` 与边界层使用 DTO，由 `store` 显式映射。

@@ -1442,10 +1442,18 @@ pub fn restore_trash(
             detail: format!("回收站记录 {trash_id} 已经恢复过"),
         });
     }
-    let record = store
-        .mapping(entry.mapping_id)?
-        .ok_or(EngineError::UnknownMapping(entry.mapping_id))?;
-    let root = platform::root_from_bytes(&record.local_root)?;
+    let directory =
+        store
+            .directory(entry.directory_id)?
+            .ok_or_else(|| EngineError::TransferState {
+                detail: format!("回收站记录 {trash_id} 所属目录已删除"),
+            })?;
+    let local_path = directory
+        .local_path
+        .ok_or_else(|| EngineError::TransferState {
+            detail: format!("回收站记录 {trash_id} 所属目录没有本机路径"),
+        })?;
+    let root = platform::root_from_bytes(&local_path)?;
     let original = platform::decode_path(&entry.original_path)?;
     let trash = platform::decode_path(&entry.trash_path)?;
     restore_from_trash(&root, &original, &trash)?;

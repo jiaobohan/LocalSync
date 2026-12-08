@@ -1227,3 +1227,94 @@ async fn active_pair_reuses_pending_request_from_same_peer() {
     let _ = fs::remove_dir_all(&a_data);
     let _ = fs::remove_dir_all(&b_data);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn share_can_reuse_an_accepted_mirror_directory() {
+    let a_data = temp_dir("reshare-a");
+    let b_data = temp_dir("reshare-b");
+    let a_root = temp_dir("reshare-root-a");
+    let b_root = temp_dir("reshare-root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    // A 先发布一个目录。
+    a.send(HostCommand::CreateShare {
+        root: a_root.clone(),
+        name: "docs".to_owned(),
+    });
+    wait_for(
+        &mut a,
+        "A 的共享",
+        |event| matches!(event, HostEvent::Shares(list) if list.len() == 1),
+    )
+    .await;
+
+    pair(&mut a, &mut b).await;
+    connect(&mut b, a.listen_addr()).await;
+    let event = wait_for(&mut b, "B 的待接受映射", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| !mapping.accepted))
+    })
+    .await;
+    let HostEvent::Mappings(list) = event else {
+        unreachable!();
+    };
+    let mirror = list
+        .iter()
+        .find(|mapping| !mapping.accepted)
+        .expect("B 应看到 A 的共享");
+
+    // B 选择本机目录后，再把同一个目录作为自己的共享发布。
+    b.send(HostCommand::AcceptMapping {
+        mapping_id: mirror.mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.mapping_id == mirror.mapping_id && mapping.accepted))
+    })
+    .await;
+
+    b.send(HostCommand::CreateShare {
+        root: b_root.clone(),
+        name: "再共享".to_owned(),
+    });
+    // emit 顺序是 Mappings → Shares，先等 Mappings 再等 Shares。
+    let event = wait_for(&mut b, "B 的两条关系", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().filter(|mapping| mapping.root.as_deref() == Some(b_root.as_path())).count() == 2)
+    })
+    .await;
+    let HostEvent::Mappings(list) = event else {
+        unreachable!();
+    };
+    assert!(
+        list.iter()
+            .any(|mapping| mapping.mapping_id == mirror.mapping_id)
+    );
+    assert!(list.iter().any(|mapping| mapping.created_locally));
+
+    let event = wait_for(&mut b, "B 在镜像目录上共享", |event| {
+        matches!(event, HostEvent::Shares(list) if list.iter().any(|share| share.root == b_root))
+    })
+    .await;
+    let HostEvent::Shares(list) = event else {
+        unreachable!();
+    };
+    let share = list.iter().find(|share| share.root == b_root).unwrap();
+    assert_eq!(share.mapping_count, 1, "B 只需为 A 建一条出向关系");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}

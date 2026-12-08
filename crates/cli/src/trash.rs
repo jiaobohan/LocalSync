@@ -47,7 +47,13 @@ fn list(args: &mut Arguments) -> Result<(), CliError> {
     };
 
     let mut total = 0;
+    let mut seen_directories = std::collections::HashSet::new();
     for record in mappings {
+        if let Some(directory_id) = record.local_directory_id
+            && !seen_directories.insert(directory_id)
+        {
+            continue;
+        }
         let entries = store.trash_entries(record.mapping_id, include_restored)?;
         if entries.is_empty() {
             continue;
@@ -131,10 +137,13 @@ fn restore(args: &mut Arguments) -> Result<(), CliError> {
 
     let entry = localsync_engine::restore_trash(&mut store, trash_id, crate::now_ms())
         .map_err(|error| CliError::Message(error.to_string()))?;
-    let record = store
-        .mapping(entry.mapping_id)?
-        .ok_or_else(|| CliError::Message(format!("映射 {} 已删除", entry.mapping_id)))?;
-    let root = platform::root_from_bytes(&record.local_root)?;
+    let directory = store
+        .directory(entry.directory_id)?
+        .ok_or_else(|| CliError::Message(format!("目录 {} 已删除", entry.directory_id)))?;
+    let local_path = directory
+        .local_path
+        .ok_or_else(|| CliError::Message("目录没有本机路径".to_owned()))?;
+    let root = platform::root_from_bytes(&local_path)?;
     let original = platform::decode_path(&entry.original_path)?;
     println!(
         "已恢复 #{} → {}",

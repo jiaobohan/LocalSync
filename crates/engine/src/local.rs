@@ -15,7 +15,7 @@ use std::{
 };
 
 use localsync_fs::{CachedHash, FsError, HashCache};
-use localsync_proto::{Digest, ManifestEntry, MappingId, PathKey};
+use localsync_proto::{Digest, ManifestEntry, PathKey};
 use localsync_store::{MappingRecord, Store};
 
 use crate::{ManifestHeader, ManifestSource, ManifestStream, manifest::SnapshotStream};
@@ -23,8 +23,8 @@ use crate::{ManifestHeader, ManifestSource, ManifestStream, manifest::SnapshotSt
 /// 一次扫描后发布的本地清单快照。
 #[derive(Debug, Clone)]
 pub struct LocalSnapshot {
-    /// 映射。
-    pub mapping_id: MappingId,
+    /// 本机目录节点。
+    pub directory_id: i64,
     /// 推进后的代数。
     pub generation: u64,
     /// 规范摘要。
@@ -73,7 +73,7 @@ impl LocalSnapshot {
 /// 本地快照仓库。线程安全：清单流可以在持有读锁的独立线程里消费。
 #[derive(Debug, Default)]
 pub struct LocalManifestSource {
-    snapshots: RwLock<HashMap<MappingId, Arc<LocalSnapshot>>>,
+    snapshots: RwLock<HashMap<i64, Arc<LocalSnapshot>>>,
 }
 
 impl LocalManifestSource {
@@ -85,42 +85,42 @@ impl LocalManifestSource {
 
     /// 发布（替换）一份快照。
     pub fn publish(&self, snapshot: LocalSnapshot) {
-        let mapping_id = snapshot.mapping_id;
+        let directory_id = snapshot.directory_id;
         let mut snapshots = match self.snapshots.write() {
             Ok(snapshots) => snapshots,
             Err(poisoned) => poisoned.into_inner(),
         };
-        snapshots.insert(mapping_id, Arc::new(snapshot));
+        snapshots.insert(directory_id, Arc::new(snapshot));
     }
 
     /// 取一份快照。
     #[must_use]
-    pub fn snapshot(&self, mapping_id: MappingId) -> Option<Arc<LocalSnapshot>> {
+    pub fn snapshot(&self, directory_id: i64) -> Option<Arc<LocalSnapshot>> {
         let snapshots = match self.snapshots.read() {
             Ok(snapshots) => snapshots,
             Err(poisoned) => poisoned.into_inner(),
         };
-        snapshots.get(&mapping_id).cloned()
+        snapshots.get(&directory_id).cloned()
     }
 
     /// 丢弃一份快照（映射删除 / 授权撤销）。
-    pub fn remove(&self, mapping_id: MappingId) {
+    pub fn remove(&self, directory_id: i64) {
         let mut snapshots = match self.snapshots.write() {
             Ok(snapshots) => snapshots,
             Err(poisoned) => poisoned.into_inner(),
         };
-        snapshots.remove(&mapping_id);
+        snapshots.remove(&directory_id);
     }
 }
 
 impl ManifestSource for LocalManifestSource {
     fn header(&self, mapping: &MappingRecord) -> Option<ManifestHeader> {
-        self.snapshot(mapping.mapping_id)
+        self.snapshot(mapping.local_directory_id?)
             .map(|snapshot| snapshot.header())
     }
 
     fn stream(&self, mapping: &MappingRecord) -> Option<Box<dyn ManifestStream + Send>> {
-        let snapshot = self.snapshot(mapping.mapping_id)?;
+        let snapshot = self.snapshot(mapping.local_directory_id?)?;
         Some(Box::new(SnapshotStream::new(
             Arc::clone(&snapshot.entries),
             snapshot.header(),
@@ -135,14 +135,17 @@ impl ManifestSource for LocalManifestSource {
 #[derive(Debug)]
 pub struct StoreHashCache<'a> {
     store: &'a Store,
-    mapping_id: MappingId,
+    directory_id: i64,
 }
 
 impl<'a> StoreHashCache<'a> {
-    /// 绑定到一条映射。
+    /// 绑定到一个本机目录。
     #[must_use]
-    pub fn new(store: &'a Store, mapping_id: MappingId) -> Self {
-        Self { store, mapping_id }
+    pub fn new(store: &'a Store, directory_id: i64) -> Self {
+        Self {
+            store,
+            directory_id,
+        }
     }
 }
 
@@ -150,7 +153,7 @@ impl HashCache for StoreHashCache<'_> {
     fn lookup(&self, key: &PathKey) -> Result<Option<CachedHash>, FsError> {
         let entry = self
             .store
-            .hash_cache_get(self.mapping_id, key.as_bytes())
+            .hash_cache_get(self.directory_id, key.as_bytes())
             .map_err(|error| FsError::Cache {
                 detail: error.to_string(),
             })?;

@@ -18,7 +18,7 @@ mod trash;
 pub use cache::HashCacheEntry;
 pub use devices::{DeviceRecord, NewDevice, TrustState};
 pub use log::{SyncLogId, SyncLogRecord, SyncStatus};
-pub use mappings::{ListingChange, MappingOrigin, MappingRecord, ShareRecord};
+pub use mappings::{DirectoryRecord, ListingChange, MappingOrigin, MappingRecord, ShareRecord};
 pub use schema::SCHEMA_VERSION;
 pub use stage::{ManifestStage, StageError};
 pub use state::{BaselineRecord, BaselineStatus};
@@ -51,6 +51,15 @@ pub enum StoreError {
 
     #[error("共享目录不存在：{share_id}")]
     ShareNotFound { share_id: i64 },
+
+    #[error("共享目录已存在：{share_id}")]
+    ShareExists { share_id: i64 },
+
+    #[error("目录不存在：{directory_id}")]
+    DirectoryNotFound { directory_id: i64 },
+
+    #[error("数据库迁移失败：{detail}")]
+    MigrationFailed { detail: String },
 
     #[error("共享目录字段 `{field}` 非法：{detail}")]
     InvalidShareField { field: &'static str, detail: String },

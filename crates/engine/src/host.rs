@@ -1113,7 +1113,15 @@ impl Host {
             HostCommand::TrashRestore { trash_id } => {
                 let now = self.engine.now_ms();
                 match restore_trash(self.engine.store_mut(), trash_id, now) {
-                    Ok(entry) => self.emit_trash(Some(entry.mapping_id)),
+                    Ok(entry) => {
+                        let mapping_id = self
+                            .engine
+                            .store()
+                            .first_mapping_on_directory(entry.directory_id)
+                            .ok()
+                            .flatten();
+                        self.emit_trash(mapping_id);
+                    }
                     Err(error) => self.error(&error),
                 }
             }
@@ -2134,13 +2142,18 @@ impl Host {
                 .map(|record| record.mapping_id)
                 .collect(),
         };
+        let mut seen_directories = std::collections::HashSet::new();
         for mapping_id in targets {
-            let root = self
-                .engine
-                .mapping(mapping_id)
-                .ok()
-                .flatten()
-                .and_then(|record| platform::root_from_bytes(&record.local_root).ok());
+            let Some(record) = self.engine.mapping(mapping_id).ok().flatten() else {
+                continue;
+            };
+            let Some(directory_id) = record.local_directory_id else {
+                continue;
+            };
+            if !seen_directories.insert(directory_id) {
+                continue;
+            }
+            let root = platform::root_from_bytes(&record.local_root).ok();
             let entries = match self.engine.store().trash_entries(mapping_id, false) {
                 Ok(entries) => entries,
                 Err(error) => {
@@ -2161,7 +2174,7 @@ impl Host {
                         });
                     TrashView {
                         trash_id: entry.trash_id,
-                        mapping_id: entry.mapping_id,
+                        mapping_id,
                         original: decode_or_bytes(&entry.original_path),
                         kind: entry.kind,
                         size: entry.size,

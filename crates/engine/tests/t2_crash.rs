@@ -119,6 +119,14 @@ async fn crash_before_hash_cache_write_recomputes_on_retry() {
     fixture.a.engine.refresh_local(mapping).unwrap_err();
     assert_eq!(script.failures(), 1);
 
+    let directory = fixture
+        .a
+        .engine
+        .mapping(mapping)
+        .unwrap()
+        .unwrap()
+        .local_directory_id
+        .unwrap();
     let key = localsync_proto::PathBytes::from_utf8("hash.txt")
         .unwrap()
         .key(localsync_platform::path_style());
@@ -127,7 +135,7 @@ async fn crash_before_hash_cache_write_recomputes_on_retry() {
             .a
             .engine
             .store()
-            .hash_cache_get(mapping, key.as_bytes())
+            .hash_cache_get(directory, key.as_bytes())
             .unwrap()
             .is_none(),
         "注入点之前不得写缓存"
@@ -139,7 +147,7 @@ async fn crash_before_hash_cache_write_recomputes_on_retry() {
             .a
             .engine
             .store()
-            .hash_cache_get(mapping, key.as_bytes())
+            .hash_cache_get(directory, key.as_bytes())
             .unwrap()
             .is_some(),
         "重跑必须写回哈希缓存"

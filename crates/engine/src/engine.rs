@@ -83,6 +83,7 @@ pub(crate) enum StrictPhase {
 /// 一条映射上的严格方向租约。
 #[derive(Debug, Clone, Copy)]
 struct StrictLease {
+    directory_id: i64,
     local: DeviceId,
     peer: DeviceId,
     phase: StrictPhase,
@@ -100,8 +101,8 @@ pub struct Engine {
     received_manifests: HashMap<MappingId, Digest>,
     /// 扫描配置（`None` 表示只用夹具 / 不扫描）。
     scanning: Option<ScanConfig>,
-    /// 已启动的文件监听（映射 → watcher）。
-    watchers: HashMap<MappingId, Watcher>,
+    /// 已启动的文件监听（本机目录 → watcher）。
+    watchers: HashMap<i64, Watcher>,
     /// 严格同步的方向租约（映射 → 租约）。宽松模式不仲裁。
     strict_leases: HashMap<MappingId, StrictLease>,
     /// 时间源；测试可注入确定性时钟。
@@ -184,12 +185,20 @@ impl Engine {
 
     /// 抢占某映射的严格方向。已有活动严格会话时返回 [`EngineError::StrictBusy`]。
     pub(crate) fn begin_strict(&mut self, session: &Session, mapping_id: MappingId) -> Result<()> {
-        if self.strict_leases.contains_key(&mapping_id) {
+        let directory_id = self
+            .local_directory_of(mapping_id)?
+            .ok_or(EngineError::MappingNotAccepted(mapping_id))?;
+        if self
+            .strict_leases
+            .values()
+            .any(|lease| lease.directory_id == directory_id)
+        {
             return Err(EngineError::StrictBusy { mapping_id });
         }
         self.strict_leases.insert(
             mapping_id,
             StrictLease {
+                directory_id,
                 local: session.local_device_id(),
                 peer: session.peer_device_id(),
                 phase: StrictPhase::Fetching,
@@ -217,15 +226,25 @@ impl Engine {
     /// - 本机仍在取清单 / 计划：本机较小时拒绝对端（本机胜），较大时先服务对端
     ///   （对端小者胜，本机稍后会收到对端的 `Busy` 并退让）。
     pub(crate) fn strict_rejects_inbound(&self, mapping_id: MappingId, peer: DeviceId) -> bool {
-        match self.strict_leases.get(&mapping_id) {
-            None => false,
-            Some(lease) => match lease.phase {
+        let Ok(Some(directory_id)) = self.local_directory_of(mapping_id) else {
+            return false;
+        };
+        self.strict_leases
+            .values()
+            .filter(|lease| lease.directory_id == directory_id)
+            .any(|lease| match lease.phase {
                 StrictPhase::Executing | StrictPhase::Verifying => true,
                 StrictPhase::Fetching | StrictPhase::Planning => {
                     lease.local < lease.peer && peer == lease.peer
                 }
-            },
-        }
+            })
+    }
+
+    fn local_directory_of(&self, mapping_id: MappingId) -> Result<Option<i64>> {
+        Ok(self
+            .store
+            .mapping(mapping_id)?
+            .and_then(|record| record.local_directory_id))
     }
 
     /// 是否启用真实扫描。
@@ -256,7 +275,13 @@ impl Engine {
     /// 本地快照（最近一次扫描结果）。
     #[must_use]
     pub fn local_snapshot(&self, mapping_id: MappingId) -> Option<Arc<LocalSnapshot>> {
-        self.local.as_ref()?.snapshot(mapping_id)
+        let directory_id = self
+            .store
+            .mapping(mapping_id)
+            .ok()
+            .flatten()
+            .and_then(|record| record.local_directory_id)?;
+        self.local.as_ref()?.snapshot(directory_id)
     }
 
     /// 只读存储句柄。
@@ -278,10 +303,11 @@ impl Engine {
         peer: localsync_proto::DeviceId,
         local_root: Vec<u8>,
     ) -> Result<MappingRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
         let mapping_id = generate_mapping_id()?;
         if let Some(share) = self.share_for_root(&local_root)? {
             self.ensure_share_root_available(&local_root, Some(share.share_id))?;
-            if let Some(existing) = self.mapping_for_peer_root(peer, &local_root)? {
+            if let Some(existing) = self.outgoing_for_peer_root(peer, &local_root)? {
                 return Err(EngineError::MappingRootConflict { existing });
             }
             let record =
@@ -314,6 +340,7 @@ impl Engine {
 
     /// 创建本地共享项目；当前策略是对全部已配对设备可见。
     pub fn create_share(&mut self, local_root: Vec<u8>, name: String) -> Result<ShareRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
         self.ensure_share_root_available(&local_root, None)?;
         let name = self.normalize_share_name(&local_root, &name)?;
         let peers = self.trusted_peers()?;
@@ -389,20 +416,26 @@ impl Engine {
         local_root: Vec<u8>,
         name: String,
     ) -> Result<ShareRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
         let current = self
             .store
             .share(share_id)?
             .ok_or(EngineError::UnknownShare { share_id })?;
         self.ensure_share_root_available(&local_root, Some(share_id))?;
         let name = self.normalize_share_name(&local_root, &name)?;
-        if current.root_path != local_root {
+        let root_changed = current.root_path != local_root;
+        if root_changed {
             for mapping_id in self.store.mapping_ids_for_share(share_id)? {
                 self.clear_mapping_state(mapping_id);
             }
         }
-        Ok(self
+        let share = self
             .store
-            .update_share(share_id, &local_root, &name, self.now_ms())?)
+            .update_share(share_id, &local_root, &name, self.now_ms())?;
+        if root_changed {
+            self.clear_directory_state(share_id);
+        }
+        Ok(share)
     }
 
     /// 删除共享项目及其全部物化映射。
@@ -411,7 +444,9 @@ impl Engine {
         for mapping_id in &mapping_ids {
             self.clear_mapping_state(*mapping_id);
         }
-        Ok(self.store.delete_share(share_id, self.now_ms())?)
+        self.store.delete_share(share_id, self.now_ms())?;
+        self.clear_directory_state(share_id);
+        Ok(())
     }
 
     /// 暂停共享：撤销全部对端授权，保留映射供对端看到降级状态。
@@ -426,6 +461,7 @@ impl Engine {
         local_root: Vec<u8>,
         mode: SyncMode,
     ) -> Result<MappingRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
         self.ensure_mapping_root_available(&local_root, Some(mapping_id))?;
         Ok(self
             .store
@@ -443,6 +479,7 @@ impl Engine {
         mapping_id: MappingId,
         local_root: Vec<u8>,
     ) -> Result<MappingRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
         let record = self
             .store
             .mapping(mapping_id)?
@@ -456,10 +493,15 @@ impl Engine {
         }
 
         self.ensure_mapping_root_available(&local_root, Some(mapping_id))?;
+        let old_directory = record.local_directory_id;
         self.clear_mapping_state(mapping_id);
-        Ok(self
+        let changed = self
             .store
-            .change_mapping_root(mapping_id, &local_root, self.now_ms())?)
+            .change_mapping_root(mapping_id, &local_root, self.now_ms())?;
+        if let Some(old_directory) = old_directory {
+            self.clear_directory_state(old_directory);
+        }
+        Ok(changed)
     }
 
     /// 删除映射（同事务撤销本端授权），并丢弃快照与监听。
@@ -472,8 +514,13 @@ impl Engine {
         if let Some(share_id) = record.share_id {
             return self.delete_share(share_id);
         }
+        let directory = record.local_directory_id;
         self.clear_mapping_state(mapping_id);
-        Ok(self.store.delete_mapping(mapping_id, self.now_ms())?)
+        self.store.delete_mapping(mapping_id, self.now_ms())?;
+        if let Some(directory) = directory {
+            self.clear_directory_state(directory);
+        }
+        Ok(())
     }
 
     /// 只撤销本端授权，保留映射；对端下次对账会看到 `GrantRevoked`。
@@ -490,11 +537,30 @@ impl Engine {
     }
 
     fn clear_mapping_state(&mut self, mapping_id: MappingId) {
-        self.watchers.remove(&mapping_id);
-        if let Some(local) = &self.local {
-            local.remove(mapping_id);
-        }
+        let directory_id = self
+            .store
+            .mapping(mapping_id)
+            .ok()
+            .flatten()
+            .and_then(|record| record.local_directory_id);
         self.received_manifests.remove(&mapping_id);
+        let Some(directory_id) = directory_id else {
+            return;
+        };
+        // 目录仍被其它关系引用时保留快照与监听；目录删除后才清理。
+        if self.store.directory(directory_id).ok().flatten().is_none() {
+            self.watchers.remove(&directory_id);
+            if let Some(local) = &self.local {
+                local.remove(directory_id);
+            }
+        }
+    }
+
+    fn clear_directory_state(&mut self, directory_id: i64) {
+        self.watchers.remove(&directory_id);
+        if let Some(local) = &self.local {
+            local.remove(directory_id);
+        }
     }
 
     fn trusted_peers(&self) -> Result<Vec<localsync_proto::DeviceId>> {
@@ -513,6 +579,40 @@ impl Engine {
             let other = platform::root_key(&platform::root_from_bytes(&share.root_path)?)?;
             if other == key {
                 return Ok(Some(share));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 把用户输入的路径对齐到已有目录节点，避免大小写 / 尾随分隔符变体
+    /// 在 `store` 里建出第二个同目录节点。
+    fn resolve_local_root(&self, local_root: &[u8]) -> Result<Vec<u8>> {
+        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for directory in self.store.local_directories()? {
+            let Some(path) = directory.local_path else {
+                continue;
+            };
+            let other = platform::root_key(&platform::root_from_bytes(&path)?)?;
+            if other == key {
+                return Ok(path);
+            }
+        }
+        Ok(local_root.to_vec())
+    }
+
+    fn outgoing_for_peer_root(
+        &self,
+        peer: localsync_proto::DeviceId,
+        local_root: &[u8],
+    ) -> Result<Option<MappingId>> {
+        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        for record in self.store.mappings_for_peer(peer)? {
+            if !record.is_created() || record.local_root.is_empty() {
+                continue;
+            }
+            let other = platform::root_key(&platform::root_from_bytes(&record.local_root)?)?;
+            if other == key {
+                return Ok(Some(record.mapping_id));
             }
         }
         Ok(None)
@@ -557,24 +657,6 @@ impl Engine {
         Ok(text)
     }
 
-    fn mapping_for_peer_root(
-        &self,
-        peer: localsync_proto::DeviceId,
-        local_root: &[u8],
-    ) -> Result<Option<MappingId>> {
-        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
-        for record in self.store.mappings_for_peer(peer)? {
-            if record.local_root.is_empty() {
-                continue;
-            }
-            let other = platform::root_key(&platform::root_from_bytes(&record.local_root)?)?;
-            if other == key {
-                return Ok(Some(record.mapping_id));
-            }
-        }
-        Ok(None)
-    }
-
     /// 全部映射（CLI 展示）。
     pub fn mappings(&self) -> Result<Vec<MappingRecord>> {
         Ok(self.store.mappings()?)
@@ -598,9 +680,6 @@ impl Engine {
     ///   本机文件，因此宁可让服务端返回 `Fault`，也不能发出残缺清单；
     /// - 哈希缓存按批写回；只在完整扫描时清理失效行。
     pub fn refresh_local(&mut self, mapping_id: MappingId) -> Result<LocalSnapshot> {
-        let Some(config) = self.scanning else {
-            return Err(EngineError::ScanningDisabled);
-        };
         let mapping = self
             .store
             .mapping(mapping_id)?
@@ -611,34 +690,51 @@ impl Engine {
         if mapping.grant_revoked {
             return Err(EngineError::UnauthorizedMapping(mapping_id));
         }
+        let directory_id = mapping
+            .local_directory_id
+            .ok_or(EngineError::MappingNotAccepted(mapping_id))?;
+        self.refresh_directory(directory_id, mapping_id)
+    }
 
-        let root = platform::root_from_bytes(&mapping.local_root)?;
+    /// 扫描一个本机目录并发布清单快照；同目录的多条关系共用一份结果。
+    fn refresh_directory(&mut self, directory_id: i64, label: MappingId) -> Result<LocalSnapshot> {
+        let Some(config) = self.scanning else {
+            return Err(EngineError::ScanningDisabled);
+        };
+        let directory = self
+            .store
+            .directory(directory_id)?
+            .ok_or(EngineError::UnknownMapping(label))?;
+        let Some(local_path) = directory.local_path.clone() else {
+            return Err(EngineError::MappingNotAccepted(label));
+        };
+        let root = platform::root_from_bytes(&local_path)?;
         let mut options = ScanOptions::new(config.style);
         options.force_rehash = config.force_rehash;
 
         let report = {
-            let cache = StoreHashCache::new(&self.store, mapping_id);
+            let cache = StoreHashCache::new(&self.store, directory_id);
             scan(&root, &options, Some(&cache))?
         };
 
         self.hit(HookPoint::ScanBeforeHashPersist)?;
-        self.persist_hashes(mapping_id, &report, config.style)?;
+        self.persist_hashes(directory_id, &report, config.style)?;
         self.hit(HookPoint::ScanBeforeGeneration)?;
 
         if !report.complete {
             return Err(EngineError::ScanIncomplete {
-                mapping_id,
+                mapping_id: label,
                 issues: u64::try_from(report.issues.len()).unwrap_or(u64::MAX),
             });
         }
 
-        let generation = if mapping.manifest_digest == Some(report.digest) {
-            mapping.generation
+        let generation = if directory.manifest_digest == Some(report.digest) {
+            directory.generation
         } else {
-            mapping.generation.saturating_add(1)
+            directory.generation.saturating_add(1)
         };
         self.store
-            .set_local_manifest(mapping_id, generation, report.digest, self.now_ms())?;
+            .set_local_manifest(label, generation, report.digest, self.now_ms())?;
         self.hit(HookPoint::ScanBeforePublish)?;
 
         let index = report
@@ -648,7 +744,7 @@ impl Engine {
             .map(|(position, entry)| (entry.path.key(config.style), position))
             .collect();
         let snapshot = LocalSnapshot {
-            mapping_id,
+            directory_id,
             generation,
             digest: report.digest,
             entries: Arc::new(report.entries),
@@ -676,17 +772,24 @@ impl Engine {
         let Ok(records) = self.store.mappings_for_peer(peer) else {
             return;
         };
+        let mut seen = HashSet::new();
         for record in records
             .iter()
             .filter(|record| record.is_created() && record.accepted && !record.grant_revoked)
         {
-            let _ = self.refresh_local(record.mapping_id);
+            let Some(directory_id) = record.local_directory_id else {
+                continue;
+            };
+            if !seen.insert(directory_id) {
+                continue;
+            }
+            let _ = self.refresh_directory(directory_id, record.mapping_id);
         }
     }
 
     fn persist_hashes(
         &mut self,
-        mapping_id: MappingId,
+        directory_id: i64,
         report: &ScanReport,
         style: PathStyle,
     ) -> Result<()> {
@@ -707,7 +810,7 @@ impl Engine {
                 })
                 .collect();
             self.store
-                .hash_cache_put_batch(mapping_id, &rows, self.now_ms())?;
+                .hash_cache_put_batch(directory_id, &rows, self.now_ms())?;
         }
 
         if report.complete {
@@ -719,82 +822,93 @@ impl Engine {
             for collision in &report.collisions {
                 keep.insert(collision.key.as_bytes().to_vec());
             }
-            self.store.hash_cache_prune(mapping_id, &keep)?;
+            self.store.hash_cache_prune(directory_id, &keep)?;
         }
         Ok(())
     }
 
-    /// 拒绝与已有映射根相等或嵌套的本地目录。
+    /// 共享目录与已有本机目录的预检。
     ///
-    /// 重叠的映射会重复扫描同一批文件，严格模式下两次同步还会互相删除对方的条目。
-    /// 判定用平台归一化键（Windows / Android 折叠大小写与尾随点空格），
-    /// `store` 只保留字节精确去重作为二道防线。
-    /// 共享项目的根目录只允许出现一次；物化到多个对端的映射共享同一目录。
+    /// - 完全相同的目录：直接复用（同一目录可以同时是共享源和镜像目标）；
+    ///   只有它已经是另一条共享的发布目录时才拒绝。
+    /// - 祖先 / 后代：仍拒绝，避免嵌套 `.localsync` 被外层扫描、严格删除误伤。
     fn ensure_share_root_available(
         &self,
         local_root: &[u8],
         except_share: Option<i64>,
     ) -> Result<()> {
         let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
-        for share in self.store.shares()? {
-            if Some(share.share_id) == except_share {
+        for directory in self.store.local_directories()? {
+            if Some(directory.directory_id) == except_share {
                 continue;
             }
-            let other = platform::root_key(&platform::root_from_bytes(&share.root_path)?)?;
+            let Some(path) = directory.local_path.as_ref() else {
+                continue;
+            };
+            let other = platform::root_key(&platform::root_from_bytes(path)?)?;
+            if other == key {
+                if directory.published {
+                    return Err(EngineError::ShareExists {
+                        share_id: directory.directory_id,
+                    });
+                }
+                continue;
+            }
             if platform::roots_overlap(&key, &other) {
-                return if other == key {
-                    Err(EngineError::ShareExists {
-                        share_id: share.share_id,
-                    })
-                } else {
-                    Err(EngineError::ShareRootConflict {
-                        share_id: share.share_id,
-                    })
-                };
+                return Err(self.directory_conflict(&directory));
             }
         }
-        self.ensure_no_foreign_mapping_root(&key, None)
+        Ok(())
     }
 
-    /// 镜像映射的本机目录不能与共享项目或其它镜像重叠。
+    /// 镜像选择本机目录的预检。
+    ///
+    /// 完全相同的目录允许复用（同一目录可以同时被共享与镜像）；同一目录
+    /// 只允许一条已接受的镜像关系。祖先 / 后代仍拒绝。
     fn ensure_mapping_root_available(
         &self,
         local_root: &[u8],
         except: Option<MappingId>,
     ) -> Result<()> {
         let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
-        for share in self.store.shares()? {
-            let other = platform::root_key(&platform::root_from_bytes(&share.root_path)?)?;
-            if platform::roots_overlap(&key, &other) {
-                return Err(EngineError::ShareRootConflict {
-                    share_id: share.share_id,
-                });
-            }
-        }
-        self.ensure_no_foreign_mapping_root(&key, except)
-    }
-
-    fn ensure_no_foreign_mapping_root(
-        &self,
-        key: &platform::RootKey,
-        except: Option<MappingId>,
-    ) -> Result<()> {
-        for record in self.store.mappings()? {
-            if Some(record.mapping_id) == except
-                || record.share_id.is_some()
-                || !record.accepted
-                || record.local_root.is_empty()
-            {
+        for directory in self.store.local_directories()? {
+            let Some(path) = directory.local_path.as_ref() else {
+                continue;
+            };
+            let other = platform::root_key(&platform::root_from_bytes(path)?)?;
+            if other == key {
+                if let Some(existing) = self
+                    .store
+                    .mirror_on_directory(directory.directory_id, except)?
+                {
+                    return Err(EngineError::MappingRootConflict { existing });
+                }
                 continue;
             }
-            let other = platform::root_key(&platform::root_from_bytes(&record.local_root)?)?;
-            if platform::roots_overlap(key, &other) {
-                return Err(EngineError::MappingRootConflict {
-                    existing: record.mapping_id,
-                });
+            if platform::roots_overlap(&key, &other) {
+                return Err(self.directory_conflict(&directory));
             }
         }
         Ok(())
+    }
+
+    fn directory_conflict(&self, directory: &localsync_store::DirectoryRecord) -> EngineError {
+        if directory.published {
+            return EngineError::ShareRootConflict {
+                share_id: directory.directory_id,
+            };
+        }
+        match self
+            .store
+            .first_mapping_on_directory(directory.directory_id)
+        {
+            Ok(Some(mapping_id)) => EngineError::MappingRootConflict {
+                existing: mapping_id,
+            },
+            _ => EngineError::ShareRootConflict {
+                share_id: directory.directory_id,
+            },
+        }
     }
 
     /// 读取某映射的全部基线（`sync_state`）。
@@ -842,11 +956,7 @@ impl Engine {
         let Some(config) = self.scanning else {
             return Err(EngineError::ScanningDisabled);
         };
-        let Some(snapshot) = self
-            .local
-            .as_ref()
-            .and_then(|local| local.snapshot(mapping_id))
-        else {
+        let Some(snapshot) = self.local_snapshot(mapping_id) else {
             return Err(EngineError::ManifestUnavailable(format!(
                 "映射 {mapping_id} 尚未扫描"
             )));
@@ -900,14 +1010,17 @@ impl Engine {
             .iter()
             .filter(|record| record.accepted && !record.local_root.is_empty())
         {
-            if self.watchers.contains_key(&record.mapping_id) {
+            let Some(directory_id) = record.local_directory_id else {
+                continue;
+            };
+            if self.watchers.contains_key(&directory_id) {
                 continue;
             }
             let Ok(root) = platform::root_from_bytes(&record.local_root) else {
                 continue;
             };
             if let Ok(watcher) = platform::watch(&root) {
-                self.watchers.insert(record.mapping_id, watcher);
+                self.watchers.insert(directory_id, watcher);
                 started += 1;
             }
         }
@@ -920,15 +1033,15 @@ impl Engine {
         self.watchers.len()
     }
 
-    /// 取走监听到的脏路径（按映射分组）。
+    /// 取走监听到的脏路径（按本机目录分组）。
     ///
     /// 事件只用于触发刷新与给对端 `ChangesHint`；**漏报由全扫兜底**。
-    pub fn take_dirty(&mut self) -> Vec<(MappingId, Vec<PathBuf>)> {
+    pub fn take_dirty(&mut self) -> Vec<(i64, Vec<PathBuf>)> {
         let mut dirty = Vec::new();
-        for (mapping_id, watcher) in &self.watchers {
+        for (directory_id, watcher) in &self.watchers {
             let paths = watcher.drain();
             if !paths.is_empty() {
-                dirty.push((*mapping_id, paths));
+                dirty.push((*directory_id, paths));
             }
         }
         dirty
@@ -941,8 +1054,11 @@ impl Engine {
     pub fn refresh_dirty(&mut self) -> Result<Vec<LocalSnapshot>> {
         let dirty = self.take_dirty();
         let mut snapshots = Vec::new();
-        for (mapping_id, _paths) in dirty {
-            if let Ok(snapshot) = self.refresh_local(mapping_id) {
+        for (directory_id, _paths) in dirty {
+            let Some(label) = self.store.first_mapping_on_directory(directory_id)? else {
+                continue;
+            };
+            if let Ok(snapshot) = self.refresh_directory(directory_id, label) {
                 snapshots.push(snapshot);
             }
         }

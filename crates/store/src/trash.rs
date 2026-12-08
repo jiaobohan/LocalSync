@@ -43,8 +43,8 @@ pub struct NewTrashEntry<'a> {
 pub struct TrashEntry {
     /// 行 ID（撤销时使用）。
     pub trash_id: i64,
-    /// 所属映射。
-    pub mapping_id: MappingId,
+    /// 所属目录。
+    pub directory_id: i64,
     /// 产生该记录的会话。
     pub session_id: Option<SessionId>,
     /// 原位置（平台编码的相对路径字节）。
@@ -101,13 +101,25 @@ impl Store {
             None => None,
         };
 
+        let directory_id: i64 = tx
+            .query_row(
+                "SELECT CASE WHEN origin = 0 THEN source_directory_id ELSE target_directory_id END
+                   FROM mappings WHERE mapping_id = ?1",
+                [entry.mapping_id.as_bytes().to_vec()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::MappingNotFound {
+                mapping_id: entry.mapping_id.to_hex(),
+            })?;
+
         tx.execute(
             "INSERT INTO trash_index
-                 (mapping_id, session_id, original_path, path_key, kind, size, hash,
+                 (directory_id, session_id, original_path, path_key, kind, size, hash,
                   trash_path, deleted_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                entry.mapping_id.as_bytes().to_vec(),
+                directory_id,
                 session_id,
                 entry.original_path,
                 entry.path_key,
@@ -145,24 +157,27 @@ impl Store {
         Ok(trash_id)
     }
 
-    /// 某映射的回收站记录；默认不包含已恢复的行。
+    /// 某映射所在目录的回收站记录；默认不包含已恢复的行。
     pub fn trash_entries(
         &self,
         mapping_id: MappingId,
         include_restored: bool,
     ) -> Result<Vec<TrashEntry>> {
+        let Some(directory_id) = self.local_directory_for_mapping(mapping_id)? else {
+            return Ok(Vec::new());
+        };
         let sql = if include_restored {
-            "SELECT trash_id, mapping_id, session_id, original_path, path_key, kind,
+            "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
                     size, hash, trash_path, deleted_at, expires_at, restored_at
-               FROM trash_index WHERE mapping_id = ?1 ORDER BY deleted_at, trash_id"
+               FROM trash_index WHERE directory_id = ?1 ORDER BY deleted_at, trash_id"
         } else {
-            "SELECT trash_id, mapping_id, session_id, original_path, path_key, kind,
+            "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
                     size, hash, trash_path, deleted_at, expires_at, restored_at
-               FROM trash_index WHERE mapping_id = ?1 AND restored_at IS NULL
+               FROM trash_index WHERE directory_id = ?1 AND restored_at IS NULL
                ORDER BY deleted_at, trash_id"
         };
         let mut statement = self.connection.prepare(sql)?;
-        let rows = statement.query_map([mapping_id.as_bytes().to_vec()], map_entry)?;
+        let rows = statement.query_map([directory_id], map_entry)?;
         let mut entries = Vec::new();
         for row in rows {
             entries.push(row?);
@@ -175,7 +190,7 @@ impl Store {
         let entry = self
             .connection
             .query_row(
-                "SELECT trash_id, mapping_id, session_id, original_path, path_key, kind,
+                "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
                         size, hash, trash_path, deleted_at, expires_at, restored_at
                    FROM trash_index WHERE trash_id = ?1",
                 [trash_id],
@@ -204,15 +219,17 @@ impl Store {
 
     /// 到期记录（`expires_at <= now`，未恢复），按过期时间排序。
     pub fn expired_trash(&self, mapping_id: MappingId, now_ms: i64) -> Result<Vec<TrashEntry>> {
+        let Some(directory_id) = self.local_directory_for_mapping(mapping_id)? else {
+            return Ok(Vec::new());
+        };
         let mut statement = self.connection.prepare(
-            "SELECT trash_id, mapping_id, session_id, original_path, path_key, kind,
+            "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
                     size, hash, trash_path, deleted_at, expires_at, restored_at
                FROM trash_index
-              WHERE mapping_id = ?1 AND restored_at IS NULL AND expires_at <= ?2
+              WHERE directory_id = ?1 AND restored_at IS NULL AND expires_at <= ?2
               ORDER BY expires_at, trash_id",
         )?;
-        let rows =
-            statement.query_map(params![mapping_id.as_bytes().to_vec(), now_ms], map_entry)?;
+        let rows = statement.query_map(params![directory_id, now_ms], map_entry)?;
         let mut entries = Vec::new();
         for row in rows {
             entries.push(row?);
@@ -226,6 +243,25 @@ impl Store {
             .connection
             .execute("DELETE FROM trash_index WHERE trash_id = ?1", [trash_id])?;
         Ok(changed > 0)
+    }
+
+    /// 映射对应的本机目录 ID。
+    fn local_directory_for_mapping(&self, mapping_id: MappingId) -> Result<Option<i64>> {
+        let directory_id: Option<Option<i64>> = self
+            .connection
+            .query_row(
+                "SELECT CASE WHEN origin = 0 THEN source_directory_id ELSE target_directory_id END
+                   FROM mappings WHERE mapping_id = ?1",
+                [mapping_id.as_bytes().to_vec()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match directory_id {
+            None => Err(StoreError::MappingNotFound {
+                mapping_id: mapping_id.to_hex(),
+            }),
+            Some(value) => Ok(value),
+        }
     }
 
     /// 待定（`sync_state.status = 1`）的归一化键。
@@ -258,8 +294,7 @@ impl Store {
 }
 
 fn map_entry(row: &Row<'_>) -> rusqlite::Result<TrashEntry> {
-    let mapping_id = MappingId::try_from(row.get::<_, Vec<u8>>(1)?.as_slice())
-        .map_err(|error| corrupt("mapping_id", error.to_string()))?;
+    let directory_id: i64 = row.get(1)?;
     let session_id = row
         .get::<_, Option<Vec<u8>>>(2)?
         .map(|bytes| {
@@ -283,7 +318,7 @@ fn map_entry(row: &Row<'_>) -> rusqlite::Result<TrashEntry> {
 
     Ok(TrashEntry {
         trash_id: row.get(0)?,
-        mapping_id,
+        directory_id,
         session_id,
         original_path: row.get(3)?,
         path_key: row.get(4)?,

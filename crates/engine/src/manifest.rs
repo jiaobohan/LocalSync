@@ -209,6 +209,8 @@ mod tests {
             mapping_id: id,
             peer_device_id: localsync_proto::DeviceId::from_bytes([9; 32]),
             local_root: b"fixture/root".to_vec(),
+            local_directory_id: None,
+            remote_directory_id: 0,
             grant_id: None,
             share_id: None,
             name: "docs".to_owned(),

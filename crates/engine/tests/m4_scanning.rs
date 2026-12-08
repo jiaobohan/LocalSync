@@ -465,3 +465,110 @@ async fn incomplete_scan_refuses_to_serve_manifest() {
     close_sessions(&a_session, &b_session).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
 }
+
+#[test]
+fn share_and_mirror_can_use_the_same_directory() {
+    use localsync_proto::{MappingId, MappingInfo, MappingState, MappingsListing, ShareName};
+
+    let dir = TempDir::new("share-over-mirror");
+    dir.write("a.txt", b"one");
+    let peer = DeviceId::from_bytes([2; 32]);
+    let mut engine = engine_for(peer);
+
+    // 对端共享目录 → 本机选择同一个目录作为镜像目标。
+    let mirror = MappingId::from_bytes([9; 16]);
+    let listing = MappingsListing {
+        mappings: vec![MappingInfo {
+            mapping_id: mirror,
+            name: ShareName::new("docs").unwrap(),
+            generation: 1,
+            digest: None,
+            state: MappingState::Active,
+        }],
+    };
+    engine
+        .store_mut()
+        .apply_listing(peer, &listing, 10)
+        .unwrap();
+    engine
+        .accept_mapping(mirror, dir.encoded(), SyncMode::Loose)
+        .unwrap();
+
+    // 同一目录再作为本机共享发布：允许，两条关系共用一份目录状态。
+    let share = engine
+        .create_share(dir.encoded(), "再共享".to_owned())
+        .unwrap();
+    assert_eq!(share.root_path, dir.encoded());
+    let mappings = engine.mappings().unwrap();
+    assert_eq!(mappings.len(), 2, "镜像 + 本端共享关系");
+    assert_eq!(
+        mappings
+            .iter()
+            .find(|mapping| mapping.mapping_id == mirror)
+            .unwrap()
+            .local_directory_id,
+        Some(share.share_id)
+    );
+
+    // 同一目录只有一份扫描：两条关系拿到同一个代数 / 摘要。
+    let from_mirror = engine.refresh_local(mirror).unwrap();
+    let outgoing = mappings
+        .iter()
+        .find(|mapping| mapping.is_created())
+        .unwrap()
+        .mapping_id;
+    let from_share = engine.refresh_local(outgoing).unwrap();
+    assert_eq!(from_mirror.directory_id, from_share.directory_id);
+    assert_eq!(from_mirror.generation, from_share.generation);
+    assert_eq!(from_mirror.digest, from_share.digest);
+
+    // 父 / 子目录仍然拒绝。
+    let nested = dir.path.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let error = engine
+        .create_share(encoded(&nested), "nested".to_owned())
+        .unwrap_err();
+    assert!(matches!(error, EngineError::ShareRootConflict { .. }));
+}
+
+#[test]
+fn normalized_path_variant_reuses_the_same_directory() {
+    use localsync_proto::{MappingId, MappingInfo, MappingState, MappingsListing, ShareName};
+
+    let dir = TempDir::new("normalized-root");
+    let peer = DeviceId::from_bytes([2; 32]);
+    let mut engine = engine_for(peer);
+
+    let mirror = MappingId::from_bytes([8; 16]);
+    engine
+        .store_mut()
+        .apply_listing(
+            peer,
+            &MappingsListing {
+                mappings: vec![MappingInfo {
+                    mapping_id: mirror,
+                    name: ShareName::new("docs").unwrap(),
+                    generation: 0,
+                    digest: None,
+                    state: MappingState::Active,
+                }],
+            },
+            10,
+        )
+        .unwrap();
+    engine
+        .accept_mapping(mirror, dir.encoded(), SyncMode::Loose)
+        .unwrap();
+    assert_eq!(engine.store().local_directories().unwrap().len(), 1);
+
+    // 尾随分隔符变体：归一化后是同一个目录，必须复用同一行。
+    let variant = format!("{}{}", dir.path.display(), std::path::MAIN_SEPARATOR);
+    let share = engine
+        .create_share(
+            platform::encode_path(Path::new(&variant)).unwrap(),
+            "再共享".to_owned(),
+        )
+        .unwrap();
+    assert_eq!(engine.store().local_directories().unwrap().len(), 1);
+    assert_eq!(share.root_path, dir.encoded());
+}

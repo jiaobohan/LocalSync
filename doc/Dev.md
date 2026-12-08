@@ -17,8 +17,8 @@ crates/
 │                       路径编解码、根路径归一化、mtime 容差、文件监听
 │                       （inotify / ReadDirectoryChangesW）、原子替换 / mtime / 剩余空间、
 │                       原生标题栏深浅色（DWM）（M2–M5、M7）
-├── store/              SQLite schema、迁移、信任库、映射 / 授权、清单暂存、
-│                       哈希缓存与基线、同步记录（M2–M5）
+├── store/              SQLite schema、迁移、信任库、目录 / 关系 / 授权、清单暂存、
+│                       哈希缓存与基线、同步记录（M2–M5、M7p）
 ├── fs/                 全量扫描、BLAKE3 哈希缓存、规范清单摘要、折叠碰撞、
 │                       拉取临时文件 / 原子落盘 / 落盘前校验（M4/M5）
 ├── diff/               四类差异分类、动作矩阵、计划合并与稳定排序（M4）
@@ -231,7 +231,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-08 | workspace | 通过 | 通过 | 392 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-08 | workspace | 通过 | 通过 | 396 passed / 0 failed / 4 ignored | 通过 |
 
 - UI 包单独计数：65 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；

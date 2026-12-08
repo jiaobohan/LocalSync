@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use localsync_proto::{Digest, MappingId};
+use localsync_proto::Digest;
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::{Result, Store, StoreError};
@@ -27,15 +27,15 @@ impl Store {
     /// 读取单条缓存。
     pub fn hash_cache_get(
         &self,
-        mapping_id: MappingId,
+        directory_id: i64,
         path_key: &[u8],
     ) -> Result<Option<HashCacheEntry>> {
         let entry = self
             .connection
             .query_row(
                 "SELECT size, mtime_ns, hash FROM hash_cache
-                  WHERE mapping_id = ?1 AND path_key = ?2",
-                params![mapping_id.as_bytes().to_vec(), path_key],
+                  WHERE directory_id = ?1 AND path_key = ?2",
+                params![directory_id, path_key],
                 map_entry,
             )
             .optional()?;
@@ -45,7 +45,7 @@ impl Store {
     /// 批量 upsert（单个事务）。返回写入条数。
     pub fn hash_cache_put_batch(
         &mut self,
-        mapping_id: MappingId,
+        directory_id: i64,
         entries: &[(Vec<u8>, HashCacheEntry)],
         now_ms: i64,
     ) -> Result<usize> {
@@ -55,9 +55,9 @@ impl Store {
         let tx = self.connection.transaction()?;
         {
             let mut statement = tx.prepare(
-                "INSERT INTO hash_cache (mapping_id, path_key, size, mtime_ns, hash, hashed_at)
+                "INSERT INTO hash_cache (directory_id, path_key, size, mtime_ns, hash, hashed_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (mapping_id, path_key) DO UPDATE SET
+                 ON CONFLICT (directory_id, path_key) DO UPDATE SET
                      size = excluded.size,
                      mtime_ns = excluded.mtime_ns,
                      hash = excluded.hash,
@@ -65,7 +65,7 @@ impl Store {
             )?;
             for (path_key, entry) in entries {
                 statement.execute(params![
-                    mapping_id.as_bytes().to_vec(),
+                    directory_id,
                     path_key,
                     i64::try_from(entry.size).map_err(|_| size_out_of_range())?,
                     entry.mtime_ns,
@@ -83,17 +83,15 @@ impl Store {
     /// 分批删除，避免一次 `DELETE` 携带过多参数。
     pub fn hash_cache_prune(
         &mut self,
-        mapping_id: MappingId,
+        directory_id: i64,
         keep: &HashSet<Vec<u8>>,
     ) -> Result<usize> {
         let mut stale: Vec<Vec<u8>> = Vec::new();
         {
             let mut statement = self
                 .connection
-                .prepare("SELECT path_key FROM hash_cache WHERE mapping_id = ?1")?;
-            let rows = statement.query_map([mapping_id.as_bytes().to_vec()], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })?;
+                .prepare("SELECT path_key FROM hash_cache WHERE directory_id = ?1")?;
+            let rows = statement.query_map([directory_id], |row| row.get::<_, Vec<u8>>(0))?;
             for row in rows {
                 let key = row?;
                 if !keep.contains(&key) {
@@ -108,9 +106,9 @@ impl Store {
         let tx = self.connection.transaction()?;
         {
             let mut statement =
-                tx.prepare("DELETE FROM hash_cache WHERE mapping_id = ?1 AND path_key = ?2")?;
+                tx.prepare("DELETE FROM hash_cache WHERE directory_id = ?1 AND path_key = ?2")?;
             for key in &stale {
-                statement.execute(params![mapping_id.as_bytes().to_vec(), key])?;
+                statement.execute(params![directory_id, key])?;
             }
         }
         tx.commit()?;
@@ -118,10 +116,10 @@ impl Store {
     }
 
     /// 清空某映射的全部缓存（强制重哈希 / 结构不兼容时）。
-    pub fn hash_cache_clear(&mut self, mapping_id: MappingId) -> Result<usize> {
+    pub fn hash_cache_clear(&mut self, directory_id: i64) -> Result<usize> {
         Ok(self.connection.execute(
-            "DELETE FROM hash_cache WHERE mapping_id = ?1",
-            [mapping_id.as_bytes().to_vec()],
+            "DELETE FROM hash_cache WHERE directory_id = ?1",
+            [directory_id],
         )?)
     }
 }
@@ -167,11 +165,11 @@ struct CorruptEntry {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use localsync_proto::{DeviceId, SyncMode};
+    use localsync_proto::{DeviceId, MappingId, SyncMode};
 
     use crate::{NewDevice, TrustState};
 
-    fn store() -> (Store, MappingId) {
+    fn store() -> (Store, i64) {
         let mut store = Store::open_in_memory().unwrap();
         let peer = DeviceId::from_bytes([7; 32]);
         store
@@ -192,27 +190,30 @@ mod tests {
                 0,
             )
             .unwrap();
-        (store, mapping.mapping_id)
+        (store, mapping.local_directory_id.unwrap())
     }
 
     #[test]
     fn put_get_roundtrip() {
-        let (mut store, mapping) = store();
+        let (mut store, directory) = store();
         let entry = HashCacheEntry {
             size: 42,
             mtime_ns: 123,
             hash: Digest::from_bytes([9; 32]),
         };
         store
-            .hash_cache_put_batch(mapping, &[(b"a/b".to_vec(), entry)], 5)
+            .hash_cache_put_batch(directory, &[(b"a/b".to_vec(), entry)], 5)
             .unwrap();
-        assert_eq!(store.hash_cache_get(mapping, b"a/b").unwrap(), Some(entry));
-        assert!(store.hash_cache_get(mapping, b"a/c").unwrap().is_none());
+        assert_eq!(
+            store.hash_cache_get(directory, b"a/b").unwrap(),
+            Some(entry)
+        );
+        assert!(store.hash_cache_get(directory, b"a/c").unwrap().is_none());
     }
 
     #[test]
     fn prune_removes_only_missing_keys() {
-        let (mut store, mapping) = store();
+        let (mut store, directory) = store();
         let entry = HashCacheEntry {
             size: 1,
             mtime_ns: 0,
@@ -220,14 +221,14 @@ mod tests {
         };
         store
             .hash_cache_put_batch(
-                mapping,
+                directory,
                 &[(b"keep".to_vec(), entry), (b"drop".to_vec(), entry)],
                 0,
             )
             .unwrap();
         let keep: HashSet<Vec<u8>> = [b"keep".to_vec()].into_iter().collect();
-        assert_eq!(store.hash_cache_prune(mapping, &keep).unwrap(), 1);
-        assert!(store.hash_cache_get(mapping, b"keep").unwrap().is_some());
-        assert!(store.hash_cache_get(mapping, b"drop").unwrap().is_none());
+        assert_eq!(store.hash_cache_prune(directory, &keep).unwrap(), 1);
+        assert!(store.hash_cache_get(directory, b"keep").unwrap().is_some());
+        assert!(store.hash_cache_get(directory, b"drop").unwrap().is_none());
     }
 }
