@@ -151,7 +151,7 @@ Idle
 | `InconsistentPending(n)` | 存在 `n` 个 `KeepLocal` 待定项 | 2 |
 | `Failed(reason)` | 扫描失败、方向被占、用户取消、执行中断、校验不过 | 3 |
 
-**M7 预演 / 执行拆分**：`Prepare`（全扫 → 取清单 → 分类 → 计划）与 `Execute`（G3 确认后执行 → 校验）拆成两次调用，中间的状态是 `Prepared`。预演结果（待删清单、冲突清单、动作统计）通过事件交给 UI；G3 确认与逐路径冲突选择通过命令回来，等待期间不做任何用户数据写入。CLI 的 `sync_mapping` 仍是一次调用，内部等价于 `Prepare` → 同步确认回调 → `Execute`；`pull_mapping` 跳过 G3，只供测试与已自行确认的调用方。预演占用的严格方向（G2）在取消或执行结束时释放。
+**M7 预演 / 执行拆分**：`Prepare`（全扫 → 取清单 → 分类 → 计划）与 `Execute`（G3 确认后执行 → 校验）拆成两次调用，中间的状态是 `Prepared`。预演结果（待删清单、冲突清单、动作统计）通过事件交给 UI；G3 确认与逐路径冲突选择通过命令回来，等待期间不做任何用户数据写入。预演取清单时若本进程缓存过同一代 / 摘要的条目，发送 `known_*` 走 `MANIFEST_SKIP`，对端回 `ManifestNotModified` 时直接复用缓存（不重传未变化条目）；缓存不持久化，进程重启后首轮检查仍是完整交换。CLI 的 `sync_mapping` 仍是一次调用，内部等价于 `Prepare` → 同步确认回调 → `Execute`；`pull_mapping` 跳过 G3，只供测试与已自行确认的调用方。预演占用的严格方向（G2）在取消或执行结束时释放。
 
 **M6 校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
 

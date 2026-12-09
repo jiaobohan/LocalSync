@@ -613,7 +613,7 @@ fn hash_file(path: &Path) -> Result<(Digest, u64), FsError> {
     Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), total))
 }
 
-fn mtime_ns(path: &Path, metadata: &fs::Metadata) -> Result<i64, FsError> {
+pub(crate) fn mtime_ns(path: &Path, metadata: &fs::Metadata) -> Result<i64, FsError> {
     let modified = metadata
         .modified()
         .map_err(|source| io_error(path, source))?;

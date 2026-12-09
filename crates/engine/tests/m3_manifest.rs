@@ -200,6 +200,101 @@ async fn fetch_manifest_streams_and_second_fetch_skips() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fetch_manifest_with_entries_reuses_cached_entries_when_unchanged() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let source = Arc::new(FixtureManifestSource::new(10, 7));
+    let mut engine_a = Engine::new(store_with_peer(b_id), source.clone(), capabilities());
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id);
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    let serve_session = Arc::clone(&a_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_a.serve(&serve_session).await;
+    });
+
+    let (first, first_entries) = engine_b
+        .fetch_manifest_with_entries(&b_session, mapping)
+        .await
+        .unwrap();
+    assert_eq!(first.entry_count, 10);
+    assert_eq!(first_entries.len(), 10);
+
+    // 代数 / 摘要未变：对端回 ManifestNotModified，条目直接复用缓存，不再重传。
+    let (second, second_entries) = engine_b
+        .fetch_manifest_with_entries(&b_session, mapping)
+        .await
+        .unwrap();
+    assert_eq!(second.generation, first.generation);
+    assert_eq!(second.digest, first.digest);
+    assert_eq!(second.entry_count, first.entry_count);
+    assert_eq!(second.total_bytes, first.total_bytes);
+    assert!(
+        Arc::ptr_eq(&first_entries, &second_entries),
+        "未变化时必须复用缓存的清单条目"
+    );
+
+    close_sessions(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn metadata_only_fetch_does_not_poison_the_entry_cache() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let source = Arc::new(FixtureManifestSource::new(3, 1));
+    let mut engine_a = Engine::new(store_with_peer(b_id), source.clone(), capabilities());
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id);
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    let serve_session = Arc::clone(&a_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_a.serve(&serve_session).await;
+    });
+
+    // 只拿摘要：缓存里没有条目，后续需要条目时不得发 known_* 跳过。
+    let outcome = engine_b.fetch_manifest(&b_session, mapping).await.unwrap();
+    assert!(matches!(outcome, ManifestOutcome::Received(_)));
+
+    let (_, entries) = engine_b
+        .fetch_manifest_with_entries(&b_session, mapping)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 3, "必须重新拿到完整条目");
+
+    close_sessions(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn both_directions_can_pull_from_accepted_mapping() {
     let a_endpoint = endpoint("a");
     let b_endpoint = endpoint("b");

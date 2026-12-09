@@ -156,8 +156,8 @@ pub struct PreparedSync {
     pub first_strict_sync: bool,
     /// 预演时固定的本机快照（执行时不再重扫）。
     local: Arc<LocalSnapshot>,
-    /// 预演时固定的源端清单。
-    remote: Vec<ManifestEntry>,
+    /// 预演时固定的源端清单（与引擎的清单缓存共享，未变化时无需重传）。
+    remote: Arc<Vec<ManifestEntry>>,
 }
 
 impl PreparedSync {
@@ -457,7 +457,9 @@ impl Engine {
         self.hit(HookPoint::FileAfterReplace)?;
         let baseline = BaselineRecord {
             size: receipt.bytes,
-            mtime_ns: accept.mtime_ns,
+            // 用落盘后的真实 mtime：源端纳秒在目标文件系统上可能被截断，
+            // 写 `accept.mtime_ns` 会让哈希缓存永远无法命中。
+            mtime_ns: receipt.mtime_ns,
             hash: receipt.digest,
             synced_at: self.now_ms(),
             status: BaselineStatus::Synced,
@@ -557,7 +559,7 @@ impl Engine {
         let plan = self.plan_from_entries(
             mapping_id,
             &snapshot.entries,
-            &remote,
+            remote.as_slice(),
             mode,
             &HashMap::<PathKey, ConflictChoice>::new(),
             None,
@@ -663,7 +665,7 @@ impl Engine {
         let plan = self.plan_from_entries(
             mapping_id,
             &prepared.local.entries,
-            &prepared.remote,
+            prepared.remote.as_slice(),
             mode,
             choices,
             default_choice,
@@ -1000,7 +1002,7 @@ impl Engine {
         let (_, entries) = self
             .fetch_manifest_with_entries(session, mapping_id)
             .await?;
-        let plan = self.plan(mapping_id, &entries, mode, &HashMap::new())?;
+        let plan = self.plan(mapping_id, entries.as_slice(), mode, &HashMap::new())?;
         let pending: std::collections::HashSet<Vec<u8>> =
             self.store().pending_keys(mapping_id)?.into_iter().collect();
 

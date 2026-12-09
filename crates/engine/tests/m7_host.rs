@@ -226,6 +226,29 @@ async fn hosts_pair_and_sync_over_the_channel() {
     assert_eq!(fs::read(b_root.join("remote.txt")).unwrap(), b"from source");
     assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
 
+    // 再检查一次变化：内容已一致的 remote.txt 计入 same，但不得出现在差异列表里。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+    });
+    let event = wait_for(&mut b, "B 的第二次预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert_eq!(preview.counts.same, 1, "remote.txt 应计入无变化");
+    assert!(
+        preview
+            .items
+            .iter()
+            .all(|item| item.class != PreviewClass::Same),
+        "未变化文件不得进入预演差异列表"
+    );
+    assert_eq!(preview.items.len(), 1, "只剩本机独有项：{preview:?}");
+    assert_eq!(preview.items[0].class, PreviewClass::LocalOnly);
+
     // 断开后两端都应收到会话结束；主动断开方的文案要能区分“本机主动”与“对端结束”。
     b.send(HostCommand::Disconnect);
     let event = wait_for(&mut b, "B 断开", |event| {

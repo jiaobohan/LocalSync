@@ -24,7 +24,7 @@ use localsync_proto::{Digest, MAX_MANIFEST_BYTES, MappingId, PathBytes};
 
 use crate::{
     FsError,
-    scan::{EXCLUDED_DIR, HASH_CHUNK_BYTES},
+    scan::{EXCLUDED_DIR, HASH_CHUNK_BYTES, mtime_ns},
 };
 
 /// 拉取临时文件后缀。
@@ -155,6 +155,11 @@ pub struct PullReceipt {
     pub resumed_from: u64,
     /// 实际内容哈希（已与声明值核对）。
     pub digest: Digest,
+    /// 落盘后的**实际** mtime（已按文件系统精度截断）。
+    ///
+    /// 源端纳秒在目标文件系统上可能无法原样表示（如 NTFS 只到 100ns），
+    /// 哈希缓存必须写这个值，否则下一轮扫描无法命中并会重新读取全部文件。
+    pub mtime_ns: i64,
 }
 
 /// 流式写入临时文件，结束时校验并原子替换。
@@ -311,11 +316,13 @@ impl FileSink {
                 actual: metadata.len(),
             });
         }
+        let mtime_ns = mtime_ns(self.target.target(), &metadata)?;
 
         Ok(PullReceipt {
             bytes: self.total_size,
             resumed_from: self.resumed_from,
             digest,
+            mtime_ns,
         })
     }
 
@@ -717,6 +724,12 @@ mod tests {
 
         assert_eq!(receipt.bytes, content.len() as u64);
         assert_eq!(receipt.resumed_from, 0);
+        let disk = fs::metadata(root.join("file.txt")).unwrap();
+        assert_eq!(
+            receipt.mtime_ns,
+            mtime_ns(Path::new("file.txt"), &disk).unwrap(),
+            "收据必须报告落盘后的真实 mtime（哈希缓存依赖它命中）"
+        );
         assert_eq!(fs::read(root.join("file.txt")).unwrap(), content);
         assert!(
             !root

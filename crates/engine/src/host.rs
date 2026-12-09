@@ -2392,9 +2392,12 @@ fn decode_or_bytes(bytes: &[u8]) -> PathBuf {
 
 fn preview_view(prepared: &PreparedSync) -> SyncPreviewView {
     let plan = &prepared.plan;
+    // 预演只展示差异：`Same` 条目保留在 `PreparedSync.plan` 里供执行阶段补写基线，
+    // 但不得进入用户面事件（否则每个未变化文件都会占一行 / 一条 IPC 负载）。
     let items = plan
         .items
         .iter()
+        .filter(|item| item.class != localsync_diff::DiffClass::Same)
         .map(|item| PreviewItemView {
             path_key: item.key.clone(),
             path: item.local.as_ref().or(item.remote.as_ref()).map_or_else(

@@ -52,6 +52,18 @@ pub enum ManifestOutcome {
     Received(ManifestSummary),
 }
 
+/// 本进程缓存的对端清单。
+///
+/// `MANIFEST_SKIP` 只允许在**真正拿到过**同一份清单后使用：`entries = None`
+/// 表示只收到过摘要（`fetch_manifest`），此时可以跳过摘要交换，但不能用于
+/// 差异计划；`fetch_manifest_with_entries` 只有在条目命中时才发 `known_*`。
+/// 缓存不持久化，进程重启后首轮检查仍是完整交换。
+#[derive(Debug, Clone)]
+struct PeerManifest {
+    summary: ManifestSummary,
+    entries: Option<Arc<Vec<ManifestEntry>>>,
+}
+
 /// 一次入站消息处理后的去向。
 pub(crate) enum ServeControl {
     /// 继续服务下一条请求。
@@ -96,9 +108,9 @@ pub struct Engine {
     /// 启用真实扫描时的快照仓库；夹具模式为 `None`。
     local: Option<Arc<LocalManifestSource>>,
     capabilities: Capabilities,
-    /// 本进程内已完成接收的清单。M3 不持久化清单内容，因此只有真正收到过
-    /// 完整清单后才允许发送 `known_*` 触发跳过；列表里的摘要不能单独作为跳过依据。
-    received_manifests: HashMap<MappingId, Digest>,
+    /// 本进程内收到的对端清单（摘要 + 可选条目）。列表里的摘要不能单独作为
+    /// 跳过依据：只有真正收到过完整清单后才允许发送 `known_*`。
+    peer_manifests: HashMap<MappingId, PeerManifest>,
     /// 扫描配置（`None` 表示只用夹具 / 不扫描）。
     scanning: Option<ScanConfig>,
     /// 已启动的文件监听（本机目录 → watcher）。
@@ -128,7 +140,7 @@ impl Engine {
             source,
             local: None,
             capabilities,
-            received_manifests: HashMap::new(),
+            peer_manifests: HashMap::new(),
             scanning: None,
             watchers: HashMap::new(),
             strict_leases: HashMap::new(),
@@ -149,7 +161,7 @@ impl Engine {
             source,
             local: Some(local),
             capabilities,
-            received_manifests: HashMap::new(),
+            peer_manifests: HashMap::new(),
             scanning: Some(ScanConfig {
                 style,
                 force_rehash: false,
@@ -543,7 +555,7 @@ impl Engine {
             .ok()
             .flatten()
             .and_then(|record| record.local_directory_id);
-        self.received_manifests.remove(&mapping_id);
+        self.peer_manifests.remove(&mapping_id);
         let Some(directory_id) = directory_id else {
             return;
         };
@@ -1216,39 +1228,47 @@ impl Engine {
         mapping_id: MappingId,
     ) -> Result<ManifestOutcome> {
         let (outcome, _) = self
-            .fetch_manifest_inner(session, mapping_id, false, false)
+            .fetch_manifest_inner(session, mapping_id, false)
             .await?;
         Ok(outcome)
     }
 
-    /// 强制拉取完整清单并保留条目，供 M5 的差异计划 / 拉取使用。
+    /// 拉取清单并保留条目，供差异计划 / 拉取使用。
     ///
-    /// 不使用 `MANIFEST_SKIP`：拉取必须拿到具体条目，不能拿上次摘要跳过。
-    /// 清单仍经磁盘暂存，条目在完整校验通过后一次性返回（`pull_mapping` 需要
-    /// 交给 `diff`；M6 会改为按批从暂存表取）。
+    /// 若本进程缓存过同一代 / 摘要的条目，发送 `known_*` 走 `MANIFEST_SKIP`，
+    /// 对端回 `ManifestNotModified` 时直接复用缓存，未变化的文件不再重传。
+    /// 首次检查或摘要不匹配时仍退回完整清单；清单经磁盘暂存并在完整校验后
+    /// 一次性返回（`pull_mapping` 需要交给 `diff`）。
     pub async fn fetch_manifest_with_entries(
         &mut self,
         session: &Session,
         mapping_id: MappingId,
-    ) -> Result<(ManifestSummary, Vec<ManifestEntry>)> {
-        let (outcome, entries) = self
-            .fetch_manifest_inner(session, mapping_id, true, true)
-            .await?;
-        match outcome {
-            ManifestOutcome::Received(summary) => Ok((summary, entries)),
-            ManifestOutcome::NotModified { .. } => Err(EngineError::Protocol(
-                "请求完整清单却收到 ManifestNotModified".to_owned(),
-            )),
-        }
+    ) -> Result<(ManifestSummary, Arc<Vec<ManifestEntry>>)> {
+        let (outcome, entries) = self.fetch_manifest_inner(session, mapping_id, true).await?;
+        let summary = match outcome {
+            ManifestOutcome::Received(summary) => summary,
+            ManifestOutcome::NotModified { generation, digest } => ManifestSummary {
+                mapping_id,
+                generation,
+                digest,
+                // NotModified 只在条目缓存命中时才会返回；计数按缓存条目回填。
+                entry_count: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                total_bytes: entries
+                    .iter()
+                    .filter(|entry| !entry.is_dir())
+                    .map(|entry| entry.size)
+                    .sum(),
+            },
+        };
+        Ok((summary, entries))
     }
 
     async fn fetch_manifest_inner(
         &mut self,
         session: &Session,
         mapping_id: MappingId,
-        force_full: bool,
         collect_entries: bool,
-    ) -> Result<(ManifestOutcome, Vec<ManifestEntry>)> {
+    ) -> Result<(ManifestOutcome, Arc<Vec<ManifestEntry>>)> {
         let mapping = self
             .store
             .mapping(mapping_id)?
@@ -1264,14 +1284,17 @@ impl Engine {
             return Err(EngineError::UnauthorizedMapping(mapping_id));
         }
 
-        let known = if force_full {
-            None
-        } else {
-            mapping
-                .peer_digest
-                .filter(|digest| self.received_manifests.get(&mapping_id) == Some(digest))
-                .map(|digest| (mapping.peer_generation, digest))
-        };
+        // 只有摘要与缓存一致、且（需要条目时）条目也在缓存里，才允许跳过交换。
+        let cached = self
+            .peer_manifests
+            .get(&mapping_id)
+            .filter(|cached| mapping.peer_digest == Some(cached.summary.digest))
+            .filter(|cached| mapping.peer_generation == cached.summary.generation)
+            .filter(|cached| !collect_entries || cached.entries.is_some())
+            .cloned();
+        let known = cached
+            .as_ref()
+            .map(|cached| (cached.summary.generation, cached.summary.digest));
         session
             .send_message(&Msg::ManifestOpen(ManifestOpen {
                 mapping_id,
@@ -1290,9 +1313,18 @@ impl Engine {
                             not_modified.mapping_id
                         )));
                     }
-                    let (_, digest) = known.ok_or_else(|| {
+                    let (known_generation, digest) = known.ok_or_else(|| {
                         EngineError::Protocol("对端回复未修改但本端没有已知摘要".to_owned())
                     })?;
+                    if not_modified.generation != known_generation {
+                        return Err(EngineError::Protocol(format!(
+                            "ManifestNotModified 代数不符：期望 {known_generation}，收到 {}",
+                            not_modified.generation
+                        )));
+                    }
+                    let entries = cached
+                        .and_then(|cached| cached.entries)
+                        .unwrap_or_else(|| Arc::new(Vec::new()));
                     self.hit(HookPoint::ManifestBeforeStore)?;
                     self.store.set_peer_manifest(
                         mapping_id,
@@ -1305,7 +1337,7 @@ impl Engine {
                             generation: not_modified.generation,
                             digest,
                         },
-                        Vec::new(),
+                        entries,
                     ));
                 }
                 Msg::ManifestBegin(begin) => {
@@ -1352,7 +1384,7 @@ impl Engine {
         mapping_id: MappingId,
         mut receiver: ManifestReceiver,
         collect_entries: bool,
-    ) -> Result<(ManifestOutcome, Vec<ManifestEntry>)> {
+    ) -> Result<(ManifestOutcome, Arc<Vec<ManifestEntry>>)> {
         loop {
             let message = session.recv_message().await?;
             match message {
@@ -1361,9 +1393,10 @@ impl Engine {
                 }
                 Msg::ManifestEnd(end) => {
                     let (summary, entries) = if collect_entries {
-                        receiver.finish_with_entries(&end)?
+                        let (summary, entries) = receiver.finish_with_entries(&end)?;
+                        (summary, Some(Arc::new(entries)))
                     } else {
-                        (receiver.finish(&end)?, Vec::new())
+                        (receiver.finish(&end)?, None)
                     };
                     self.hit(HookPoint::ManifestBeforeStore)?;
                     self.store.set_peer_manifest(
@@ -1372,8 +1405,17 @@ impl Engine {
                         summary.digest,
                         self.now_ms(),
                     )?;
-                    self.received_manifests.insert(mapping_id, summary.digest);
-                    return Ok((ManifestOutcome::Received(summary), entries));
+                    self.peer_manifests.insert(
+                        mapping_id,
+                        PeerManifest {
+                            summary,
+                            entries: entries.clone(),
+                        },
+                    );
+                    return Ok((
+                        ManifestOutcome::Received(summary),
+                        entries.unwrap_or_else(|| Arc::new(Vec::new())),
+                    ));
                 }
                 Msg::Fault(fault) => {
                     return Err(EngineError::PeerFault {
