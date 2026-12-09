@@ -10,10 +10,12 @@
 //! - **扫描必须完整**：任何读不了的目录 / 文件、无法表示的路径都记 issue 并置
 //!   `complete = false`；严格模式的删除决策只能基于 `complete = true` 的结果；
 //! - 符号链接不跟随、不进入清单；根下的 `.localsync/` 是排除区；
-//! - 折叠碰撞（同一归一化键下多条路径）整键剔除并报告，绝不静默覆盖。
+//! - 折叠碰撞（同一归一化键下多条路径）整键报告；条目**保留在清单里**，由计划
+//!   标记 `PathCollision` 并跳过。绝不能悄悄从清单里删掉——对端的镜像模式会把
+//!   "源端没有"当成"本机独有"，从而误删自己的同名文件。
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
@@ -405,14 +407,9 @@ pub fn scan(
 
     entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
 
+    // 碰撞键**保留**在清单里：接收侧要能看到两侧都存在，才能判 `PathCollision` 并跳过；
+    // 本机计划同理（`merge` 对同键多条直接判碰撞），两侧都不会静默覆盖或误删。
     let collisions = detect_collisions(&entries, options.style);
-    if !collisions.is_empty() {
-        let collided: HashSet<Vec<u8>> = collisions
-            .iter()
-            .map(|collision| collision.key.as_bytes().to_vec())
-            .collect();
-        entries.retain(|entry| !collided.contains(entry.path.key(options.style).as_bytes()));
-    }
 
     let mut digest = ManifestDigest::new();
     let mut total_bytes = 0_u64;

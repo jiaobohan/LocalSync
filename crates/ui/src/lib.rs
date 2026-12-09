@@ -2053,24 +2053,41 @@ fn show_toast(window: &MainWindow, state: &mut UiState, text: &str, error: bool)
 }
 
 fn summary_subtitle(summary: &SyncSummaryView) -> String {
+    // 按名称口径没有核对内容，结论不能写成「所有条目已一致」。
+    let name_only = summary.compare == CompareMode::NameOnly;
     match summary.terminal {
         SyncTerminalView::Consistent => {
+            let basis = if name_only {
+                "按名称判断一致（未校验内容）"
+            } else {
+                "所有条目已一致"
+            };
             if summary.pulled_files == 0 {
-                "所有条目已一致，无需传输。".to_owned()
+                format!("{basis}，无需传输。")
             } else {
                 format!(
-                    "所有条目已一致；本次传输 {} 个文件 / {}。",
+                    "{basis}；本次传输 {} 个文件 / {}。",
                     summary.pulled_files,
                     format_bytes(summary.pulled_bytes)
                 )
             }
         }
-        SyncTerminalView::Pending => format!(
-            "有 {} 项暂不处理，下次连接后可以继续；本次传输 {} 个文件。",
-            summary.pending, summary.pulled_files
-        ),
+        SyncTerminalView::Pending => {
+            let mut text = format!(
+                "有 {} 项暂不处理，下次连接后可以继续；本次传输 {} 个文件。",
+                summary.pending, summary.pulled_files
+            );
+            if name_only {
+                text.push_str(" 按名称比较，未校验内容。");
+            }
+            text
+        }
         SyncTerminalView::Inconsistent => {
-            format!("校验有 {} 处差异；请重新检查。", summary.verify_diff)
+            let mut text = format!("校验有 {} 处差异；请重新检查。", summary.verify_diff);
+            if name_only {
+                text.push_str(" 按名称比较，未校验内容。");
+            }
+            text
         }
     }
 }
@@ -3139,7 +3156,11 @@ fn preview_warning(state: &UiState) -> String {
     }
     let mut warning = String::new();
     if preview.view.compare == CompareMode::NameOnly {
-        warning.push_str("按名称比较已开启：同名同路径视为一致，不校验内容。");
+        warning.push_str("按名称比较已开启：同名同路径视为一致，不校验内容");
+        if preview.view.mode == SyncMode::Strict {
+            warning.push_str("；镜像模式仍会删除仅本机存在的条目");
+        }
+        warning.push('。');
     }
     if let Some(confirmation) = &preview.view.confirmation {
         if !warning.is_empty() {
@@ -3280,7 +3301,7 @@ fn preview_title(
 
 fn summary_text(summary: &SyncSummaryView) -> String {
     format!(
-        "终局：{}\n拉取 {} 个文件 / {}（续传 {}）\n新建目录 {}\n删除 {} 个文件 / {} 个目录 / {}\n冲突归档 {} · 冲突处理 {} · 待定 {} · 碰撞 {} · 校验差异 {}",
+        "终局：{}\n拉取 {} 个文件 / {}（续传 {}）\n新建目录 {}\n删除 {} 个文件 / {} 个目录 / {}\n冲突归档 {} · 冲突处理 {} · 待定 {} · 碰撞 {} · 校验差异 {} · 口径 {}",
         terminal_label(summary.terminal),
         summary.pulled_files,
         format_bytes(summary.pulled_bytes),
@@ -3293,8 +3314,17 @@ fn summary_text(summary: &SyncSummaryView) -> String {
         summary.conflicts_resolved,
         summary.pending,
         summary.collisions,
-        summary.verify_diff
+        summary.verify_diff,
+        compare_label(summary.compare)
     )
+}
+
+/// 判等口径的用户面文案。
+fn compare_label(compare: CompareMode) -> &'static str {
+    match compare {
+        CompareMode::Hash => "按内容（哈希）",
+        CompareMode::NameOnly => "按名称（未校验内容）",
+    }
 }
 
 fn peer_label(peer: DeviceId, trusted: &[TrustedDeviceView]) -> String {
@@ -3769,9 +3799,27 @@ mod tests {
         confirmation: Option<DeletePreviewView>,
         compare: CompareMode,
     ) -> HostEvent {
+        preview_event_full(
+            mapping_id,
+            SyncMode::Loose,
+            compare,
+            counts,
+            items,
+            confirmation,
+        )
+    }
+
+    fn preview_event_full(
+        mapping_id: MappingId,
+        mode: SyncMode,
+        compare: CompareMode,
+        counts: PreviewCounts,
+        items: Vec<PreviewItemView>,
+        confirmation: Option<DeletePreviewView>,
+    ) -> HostEvent {
         HostEvent::Preview(SyncPreviewView {
             mapping_id,
-            mode: SyncMode::Loose,
+            mode,
             compare,
             total_entries: counts.total,
             counts,
@@ -5442,6 +5490,55 @@ mod tests {
             "按名称比较必须在预演面板明确提示"
         );
         assert!(harness.window.get_can_execute());
+
+        // 镜像模式下还要说明删除仍然生效。
+        harness.apply(preview_event_full(
+            ready.mapping_id,
+            SyncMode::Strict,
+            CompareMode::NameOnly,
+            PreviewCounts {
+                total: 1,
+                same: 1,
+                ..PreviewCounts::default()
+            },
+            Vec::new(),
+            None,
+        ));
+        assert!(
+            harness.window.get_preview_warning().contains("仍会删除"),
+            "镜像模式必须说明仅本机存在的条目仍会删除"
+        );
+
+        // 终局摘要：按名称口径不能写「所有条目已一致」。
+        harness.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
+            mapping_id: ready.mapping_id,
+            terminal: SyncTerminalView::Consistent,
+            compare: CompareMode::NameOnly,
+            pulled_files: 0,
+            pulled_bytes: 0,
+            resumed_files: 0,
+            created_dirs: 0,
+            retained_local: 0,
+            deleted_files: 0,
+            deleted_dirs: 0,
+            deleted_bytes: 0,
+            archived_conflicts: 0,
+            conflicts_resolved: 0,
+            pending: 0,
+            collisions: 0,
+            verify_diff: 0,
+        }));
+        let subtitle = harness.window.get_summary_subtitle();
+        assert!(
+            subtitle.contains("未校验内容") && !subtitle.contains("所有条目已一致"),
+            "按名称口径的终局摘要必须标注未校验内容：{subtitle}"
+        );
+        assert!(
+            harness
+                .window
+                .get_summary_text()
+                .contains("口径 按名称（未校验内容）")
+        );
     }
 
     #[test]
@@ -5875,6 +5972,7 @@ mod tests {
         harness.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
             mapping_id: ready.mapping_id,
             terminal: SyncTerminalView::Pending,
+            compare: CompareMode::Hash,
             pulled_files: 2,
             pulled_bytes: 60,
             resumed_files: 0,
@@ -5934,6 +6032,7 @@ mod tests {
         harness.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
             mapping_id: ready.mapping_id,
             terminal: SyncTerminalView::Consistent,
+            compare: CompareMode::Hash,
             pulled_files: 1,
             pulled_bytes: 1024,
             resumed_files: 0,
@@ -6915,6 +7014,7 @@ mod tests {
         mappings.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
             mapping_id: accepted.mapping_id,
             terminal: SyncTerminalView::Consistent,
+            compare: CompareMode::Hash,
             pulled_files: 2,
             pulled_bytes: 4096,
             resumed_files: 1,

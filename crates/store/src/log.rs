@@ -68,6 +68,8 @@ pub struct SyncLogRecord {
     pub peer_device_id: [u8; 32],
     /// 本次同步模式。
     pub mode: SyncMode,
+    /// 本次会话是否做过内容校验（`NameOnly` 口径为 `false`）。
+    pub content_verified: bool,
     /// 开始时间（Unix 毫秒）。
     pub started_at: i64,
     /// 结束时间。
@@ -92,23 +94,27 @@ pub struct SyncLogRecord {
 
 impl Store {
     /// 开始一次同步会话，返回 `log_id`。
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_sync(
         &mut self,
         mapping_id: MappingId,
         session_id: SessionId,
         peer_device_id: [u8; 32],
         mode: SyncMode,
+        content_verified: bool,
         now_ms: i64,
     ) -> Result<SyncLogId> {
         self.connection.execute(
             "INSERT INTO sync_log
-                 (mapping_id, session_id, peer_device_id, mode, started_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (mapping_id, session_id, peer_device_id, mode, content_verified,
+                  started_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 mapping_id.as_bytes().to_vec(),
                 session_id.as_bytes().to_vec(),
                 peer_device_id.to_vec(),
                 mode as i64,
+                i64::from(content_verified),
                 now_ms,
                 SyncStatus::InProgress.as_i64(),
             ],
@@ -214,7 +220,7 @@ impl Store {
                 "SELECT log_id, mapping_id, session_id, peer_device_id, mode,
                         started_at, finished_at, status, pulled_files, pulled_bytes,
                         deleted_items, conflicted_items, pending_items, verify_diff,
-                        abort_reason
+                        abort_reason, content_verified
                    FROM sync_log WHERE log_id = ?1",
                 [log_id.get()],
                 map_record,
@@ -231,7 +237,7 @@ impl Store {
                 "SELECT log_id, mapping_id, session_id, peer_device_id, mode,
                         started_at, finished_at, status, pulled_files, pulled_bytes,
                         deleted_items, conflicted_items, pending_items, verify_diff,
-                        abort_reason
+                        abort_reason, content_verified
                    FROM sync_log
                   WHERE mapping_id = ?1
                   ORDER BY started_at DESC, log_id DESC
@@ -276,6 +282,7 @@ fn map_record(row: &Row<'_>) -> rusqlite::Result<SyncLogRecord> {
         session_id,
         peer_device_id,
         mode,
+        content_verified: row.get(15)?,
         started_at: row.get(5)?,
         finished_at: row.get(6)?,
         status,
@@ -349,7 +356,7 @@ mod tests {
         let mut store = store_with_mapping(peer, mapping);
         let session = SessionId::from_bytes([3; 16]);
         let log_id = store
-            .begin_sync(mapping, session, peer, SyncMode::Loose, 100)
+            .begin_sync(mapping, session, peer, SyncMode::Loose, true, 100)
             .unwrap();
 
         let baseline = BaselineRecord {
@@ -372,6 +379,7 @@ mod tests {
 
         let record = store.sync_log(log_id).unwrap().unwrap();
         assert_eq!(record.status, SyncStatus::InProgress);
+        assert!(record.content_verified, "Hash 口径默认记录已校验内容");
         assert_eq!(record.pulled_files, 1);
         assert_eq!(record.pulled_bytes, 11);
         assert_eq!(
@@ -395,6 +403,30 @@ mod tests {
     }
 
     #[test]
+    fn name_only_sessions_record_unverified_content() {
+        let mapping = MappingId::from_bytes([1; 16]);
+        let peer = [2; 32];
+        let mut store = store_with_mapping(peer, mapping);
+        let log_id = store
+            .begin_sync(
+                mapping,
+                SessionId::from_bytes([4; 16]),
+                peer,
+                SyncMode::Loose,
+                false,
+                10,
+            )
+            .unwrap();
+        let record = store.sync_log(log_id).unwrap().unwrap();
+        assert!(!record.content_verified, "按名称口径必须记录未校验内容");
+
+        store
+            .finish_sync(log_id, SyncStatus::Consistent, Some(0), None, 20)
+            .unwrap();
+        assert!(!store.sync_log(log_id).unwrap().unwrap().content_verified);
+    }
+
+    #[test]
     fn interrupted_sessions_are_marked_failed() {
         let mapping = MappingId::from_bytes([1; 16]);
         let peer = [2; 32];
@@ -405,6 +437,7 @@ mod tests {
                 SessionId::from_bytes([3; 16]),
                 peer,
                 SyncMode::Strict,
+                true,
                 100,
             )
             .unwrap();
@@ -461,10 +494,10 @@ mod tests {
         let mut store = store_with_mapping(peer, mapping);
         let session = SessionId::from_bytes([3; 16]);
         store
-            .begin_sync(mapping, session, peer, SyncMode::Loose, 1)
+            .begin_sync(mapping, session, peer, SyncMode::Loose, true, 1)
             .unwrap();
         let error = store
-            .begin_sync(mapping, session, peer, SyncMode::Loose, 2)
+            .begin_sync(mapping, session, peer, SyncMode::Loose, true, 2)
             .unwrap_err();
         assert!(matches!(error, StoreError::Sqlite(_)));
     }

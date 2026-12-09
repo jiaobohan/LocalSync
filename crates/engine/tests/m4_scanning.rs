@@ -286,6 +286,47 @@ fn local_plan_uses_scan_snapshot_and_baselines() {
     assert_eq!(plan.summary.remote_only, 0);
 }
 
+/// 折叠碰撞必须保留在清单里并由计划整键跳过：严格模式不能把碰撞键当成
+/// "本机独有"删除（对端镜像同理，源端清单里能看到两条）。
+#[test]
+fn case_collision_is_kept_in_manifest_and_skipped_by_plan() {
+    let dir = TempDir::new("collision");
+    #[cfg(unix)]
+    {
+        dir.write("A.txt", b"upper");
+        dir.write("a.txt", b"lower");
+    }
+    #[cfg(windows)]
+    {
+        dir.write("A.txt", b"upper");
+        let verbatim = PathBuf::from(format!("\\\\?\\{}", dir.path.join("A.txt.").display()));
+        fs::write(verbatim, b"lower").unwrap();
+    }
+
+    let peer = DeviceId::from_bytes([2; 32]);
+    let mut engine = engine_for(peer);
+    let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
+    let snapshot = engine.refresh_local(mapping.mapping_id).unwrap();
+    assert_eq!(snapshot.collisions, 1, "扫描必须报告碰撞");
+    assert_eq!(
+        snapshot.entries.len(),
+        2,
+        "碰撞条目必须保留在清单里（对端据此判碰撞）"
+    );
+
+    let plan = engine
+        .plan(
+            mapping.mapping_id,
+            &[],
+            SyncMode::Strict,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+    assert_eq!(plan.summary.collisions, 1);
+    assert_eq!(plan.summary.trashes, 0, "碰撞键不能被当成仅本机存在");
+    assert_eq!(plan.summary.pulls, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 真实 QUIC 上的清单交换（扫描来源）
 // ---------------------------------------------------------------------------

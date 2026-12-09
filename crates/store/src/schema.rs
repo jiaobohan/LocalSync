@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::{Result, StoreError};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// 建表 DDL。与 `doc/Database.md` 第二节逐表对应。
 const DDL: &str = r#"
@@ -106,6 +106,7 @@ CREATE TABLE sync_log (
     session_id       BLOB    NOT NULL CHECK (length(session_id) = 16),
     peer_device_id   BLOB    NOT NULL,
     mode             INTEGER NOT NULL CHECK (mode IN (0,1)),
+    content_verified INTEGER NOT NULL DEFAULT 1 CHECK (content_verified IN (0,1)),
     started_at       INTEGER NOT NULL,
     finished_at      INTEGER,
     status           INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0,1,2,3)),
@@ -395,6 +396,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<u32> {
                 tx.commit()?;
             }
             migrate_v4_to_v5(conn)?;
+            migrate_v5_to_v6(conn)?;
+            Ok(SCHEMA_VERSION)
+        }
+        5 => {
+            migrate_v5_to_v6(conn)?;
             Ok(SCHEMA_VERSION)
         }
         version if version > SCHEMA_VERSION => Err(StoreError::SchemaTooNew {
@@ -413,7 +419,7 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
     let result = (|| -> Result<()> {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(V4_TO_V5)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 5_u32)?;
         tx.commit()?;
         Ok(())
     })();
@@ -429,6 +435,20 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
             detail: "外键检查失败：迁移后存在悬空引用".to_owned(),
         });
     }
+    Ok(())
+}
+
+/// v5 → v6：`sync_log` 记录本次会话是否经过内容校验（按名称口径为 0）。
+const V5_TO_V6: &str = r#"
+ALTER TABLE sync_log
+    ADD COLUMN content_verified INTEGER NOT NULL DEFAULT 1 CHECK (content_verified IN (0,1));
+"#;
+
+fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(V5_TO_V6)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -534,6 +554,24 @@ mod tests {
                 expires_at    INTEGER NOT NULL,
                 restored_at   INTEGER
             ) STRICT;
+            -- v1 的 sync_log 没有 content_verified：迁移必须补列且旧行默认已校验。
+            CREATE TABLE sync_log (
+                log_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                mapping_id       BLOB    NOT NULL,
+                session_id       BLOB    NOT NULL,
+                peer_device_id   BLOB    NOT NULL,
+                mode             INTEGER NOT NULL,
+                started_at       INTEGER NOT NULL,
+                finished_at      INTEGER,
+                status           INTEGER NOT NULL DEFAULT 0,
+                pulled_files     INTEGER NOT NULL DEFAULT 0,
+                pulled_bytes     INTEGER NOT NULL DEFAULT 0,
+                deleted_items    INTEGER NOT NULL DEFAULT 0,
+                conflicted_items INTEGER NOT NULL DEFAULT 0,
+                pending_items    INTEGER NOT NULL DEFAULT 0,
+                verify_diff      INTEGER,
+                abort_reason     TEXT
+            ) STRICT;
             PRAGMA user_version = 1;
             "#,
         )
@@ -576,6 +614,25 @@ mod tests {
         assert_eq!(root, b"root".to_vec());
         assert_eq!(published, 1);
         assert_eq!(dirs, 2, "本地目录 + 远端目录各一行");
+
+        // v5 → v6：旧会话行补 content_verified，默认视为已校验内容。
+        conn.execute(
+            "INSERT INTO sync_log
+                 (mapping_id, session_id, peer_device_id, mode, started_at, status)
+             VALUES (?1, ?2, ?3, 0, 1, 1)",
+            rusqlite::params![vec![1_u8; 16], vec![3_u8; 16], vec![2_u8; 32]],
+        )
+        .unwrap();
+        let verified: i64 = conn
+            .query_row("SELECT content_verified FROM sync_log", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(verified, 1);
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

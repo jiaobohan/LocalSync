@@ -428,6 +428,8 @@ pub struct SyncSummaryView {
     pub mapping_id: MappingId,
     /// 终局。
     pub terminal: SyncTerminalView,
+    /// 本次判等口径；`NameOnly` 表示结论未校验内容。
+    pub compare: CompareMode,
     /// 拉取文件数。
     pub pulled_files: u64,
     /// 传输字节。
@@ -1484,6 +1486,7 @@ impl Host {
             },
             *session.peer_device_id().as_bytes(),
             mode,
+            prepared.compare == CompareMode::Hash,
             now,
         ) {
             Ok(log_id) => log_id,
@@ -2584,6 +2587,7 @@ fn summary_view(mapping_id: MappingId, summary: &crate::PullSummary) -> SyncSumm
             SyncTerminal::Pending => SyncTerminalView::Pending,
             SyncTerminal::Inconsistent => SyncTerminalView::Inconsistent,
         },
+        compare: summary.compare,
         pulled_files: summary.pulled_files,
         pulled_bytes: summary.pulled_bytes,
         resumed_files: summary.resumed_files,

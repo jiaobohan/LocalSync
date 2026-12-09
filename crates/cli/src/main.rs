@@ -502,6 +502,7 @@ async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
             localsync_engine::generate_session_id()?,
             *session.peer_device_id().as_bytes(),
             mode,
+            true,
             now_ms(),
         )?;
 

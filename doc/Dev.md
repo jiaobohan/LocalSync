@@ -232,7 +232,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-09 | workspace | 通过 | 通过 | 427 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-09 | workspace | 通过 | 通过 | 432 passed / 0 failed / 4 ignored | 通过 |
 
 - UI 包单独计数：78 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；

@@ -226,6 +226,7 @@ async fn preview_writes_nothing_and_execute_applies_choices() {
             generate_session_id().unwrap(),
             [0_u8; 32],
             SyncMode::Strict,
+            true,
             0,
         )
         .unwrap();
@@ -425,6 +426,7 @@ async fn name_only_preview_skips_content_and_never_writes_a_baseline() {
         .await
         .unwrap();
     assert_eq!(summary.pulled_files, 0);
+    assert_eq!(summary.compare, CompareMode::NameOnly);
     assert_eq!(summary.terminal, SyncTerminal::Consistent);
     assert_eq!(target.read("note.txt"), b"local version!");
     assert!(
@@ -443,4 +445,66 @@ async fn name_only_preview_skips_content_and_never_writes_a_baseline() {
         .unwrap();
     assert_eq!(prepared.plan_summary().conflicts, 1);
     assert_eq!(prepared.compare, CompareMode::Hash);
+}
+
+/// 按名称口径只放宽「双方同路径」的判等：镜像模式下仅本机存在的文件仍然入回收站，
+/// 会话日志记录本次未校验内容。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn name_only_strict_still_trashes_local_only_files() {
+    let (source, target, mut engine, mapping, session) = setup().await;
+    source.write("note.txt", b"source version");
+    target.write("note.txt", b"local version!");
+    target.write("local-only.txt", b"keep me");
+
+    let prepared = engine
+        .prepare_sync_with(&session, mapping, SyncMode::Strict, CompareMode::NameOnly)
+        .await
+        .unwrap();
+    let summary = prepared.plan_summary();
+    assert_eq!(summary.same, 1, "同路径文件按名称视为一致");
+    assert_eq!(summary.conflicts, 0);
+    assert_eq!(summary.trashes, 1, "仅本机存在的条目仍要删除");
+    assert!(prepared.delete_preview().is_some(), "首次严格同步仍要确认");
+
+    let log_id = engine
+        .store_mut()
+        .begin_sync(
+            mapping,
+            generate_session_id().unwrap(),
+            [0_u8; 32],
+            SyncMode::Strict,
+            false,
+            0,
+        )
+        .unwrap();
+    let mut progress = |_| {};
+    let summary = engine
+        .execute_sync(
+            &session,
+            prepared,
+            &HashMap::new(),
+            None,
+            Some(log_id),
+            &mut progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.compare, CompareMode::NameOnly);
+    assert_eq!(summary.deleted_files, 1);
+    assert_eq!(summary.terminal, SyncTerminal::Consistent);
+    assert!(!target.exists("local-only.txt"));
+    assert_eq!(target.read("note.txt"), b"local version!");
+    assert_eq!(
+        engine.store().trash_entries(mapping, false).unwrap().len(),
+        1
+    );
+    assert!(
+        !engine
+            .store()
+            .sync_log(log_id)
+            .unwrap()
+            .unwrap()
+            .content_verified,
+        "按名称会话必须在 sync_log 中标注未校验内容"
+    );
 }

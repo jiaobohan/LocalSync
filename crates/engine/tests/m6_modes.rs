@@ -288,6 +288,7 @@ async fn strict_sync_trashes_local_only_and_verifies_zero() {
             generate_session_id().unwrap(),
             *b_id.as_bytes(),
             SyncMode::Strict,
+            true,
             0,
         )
         .unwrap();
@@ -718,6 +719,7 @@ async fn g3_thresholds_use_first_sync_and_deletion_counts() {
             generate_session_id().unwrap(),
             *b_id.as_bytes(),
             SyncMode::Strict,
+            true,
             0,
         )
         .unwrap();

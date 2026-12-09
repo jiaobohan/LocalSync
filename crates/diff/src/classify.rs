@@ -62,9 +62,10 @@ pub enum DiffClass {
 /// `Hash` 是默认口径，也是唯一允许写基线的口径：[`DiffClass::Same`] 意味着内容已核对。
 /// `NameOnly` 是界面上「按名称判断变化」的按次开关：同路径且同类型即视为一致，
 /// 不比较大小与哈希；它不产生基线，因此不会把未经核对的内容当成下一轮的"一致版本"。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CompareMode {
     /// 类型、大小、哈希都要相同（默认）。
+    #[default]
     Hash,
     /// 同路径且同类型即相同，不校验内容。
     NameOnly,

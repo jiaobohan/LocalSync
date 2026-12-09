@@ -229,22 +229,35 @@ fn unreadable_directory_marks_scan_incomplete() {
 }
 
 #[test]
-fn collision_is_detected_and_removed_from_manifest() {
-    // 大小写不敏感风格 + 大小写敏感文件系统才能造出 A.txt / a.txt 共存。
+fn collision_is_reported_and_entries_are_kept() {
+    // 同键两条：unix 上大小写不同，Windows 上尾随点（必须用 verbatim 前缀才能落盘）。
     #[cfg(unix)]
-    {
+    let dir = {
         let dir = TempDir::new("collision");
         dir.write("A.txt", b"upper");
         dir.write("a.txt", b"lower");
+        dir
+    };
+    #[cfg(windows)]
+    let dir = {
+        let dir = TempDir::new("collision");
+        dir.write("A.txt", b"upper");
+        let verbatim = PathBuf::from(format!("\\\\?\\{}", dir.path().join("A.txt.").display()));
+        fs::write(verbatim, b"lower").unwrap();
+        dir
+    };
 
-        let mut options = options();
-        options.style = PathStyle::Insensitive;
-        let report = scan(dir.path(), &options, None).unwrap();
-        assert_eq!(report.collisions.len(), 1);
-        assert_eq!(report.collisions[0].paths.len(), 2);
-        assert!(report.entries.is_empty(), "碰撞键整键剔除");
-        assert!(report.complete, "碰撞是已知跳过，不算扫描失败");
-    }
+    let mut options = options();
+    options.style = PathStyle::Insensitive;
+    let report = scan(dir.path(), &options, None).unwrap();
+    assert_eq!(report.collisions.len(), 1);
+    assert_eq!(report.collisions[0].paths.len(), 2);
+    assert_eq!(
+        report.entries.len(),
+        2,
+        "碰撞条目必须保留在清单里：对端要能据此判碰撞，而不是当成缺失"
+    );
+    assert!(report.complete, "碰撞是已知跳过，不算扫描失败");
 }
 
 #[test]

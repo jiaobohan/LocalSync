@@ -755,12 +755,18 @@ impl Engine {
             .enumerate()
             .map(|(position, entry)| (entry.path.key(config.style), position))
             .collect();
+        let collision_keys = report
+            .collisions
+            .iter()
+            .map(|collision| collision.key.clone())
+            .collect();
         let snapshot = LocalSnapshot {
             directory_id,
             generation,
             digest: report.digest,
             entries: Arc::new(report.entries),
             index,
+            collision_keys,
             total_bytes: report.total_bytes,
             complete: report.complete,
             collisions: report.collisions.len(),
@@ -826,14 +832,12 @@ impl Engine {
         }
 
         if report.complete {
-            let mut keep: HashSet<Vec<u8>> = report
+            // 碰撞键条目保留在清单里，`keep` 自然覆盖它们。
+            let keep: HashSet<Vec<u8>> = report
                 .entries
                 .iter()
                 .map(|entry| entry.path.key(style).as_bytes().to_vec())
                 .collect();
-            for collision in &report.collisions {
-                keep.insert(collision.key.as_bytes().to_vec());
-            }
             self.store.hash_cache_prune(directory_id, &keep)?;
         }
         Ok(())

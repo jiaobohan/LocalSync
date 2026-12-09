@@ -467,6 +467,7 @@ mod tests {
                 SessionId::from_bytes([4; 16]),
                 [7; 32],
                 SyncMode::Strict,
+                true,
                 0,
             )
             .unwrap();

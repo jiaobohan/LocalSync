@@ -1017,6 +1017,30 @@ async fn conflict_choices_round_trip_through_the_channel() {
     );
     assert_eq!(fs::read(b_root.join("remote.txt")).unwrap(), b"from source");
 
+    // 一致后再用按名称口径预演 / 执行：结果必须标注「未校验内容」。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::NameOnly,
+    });
+    wait_for(&mut b, "按名称复查", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "按名称同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.compare, CompareMode::NameOnly);
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+
     b.send(HostCommand::Disconnect);
     wait_for(&mut b, "B 断开", |event| {
         matches!(event, HostEvent::Disconnected { .. })

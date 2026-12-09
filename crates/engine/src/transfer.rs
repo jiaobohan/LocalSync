@@ -109,6 +109,8 @@ pub enum SyncTerminal {
 /// 一次同步的汇总。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullSummary {
+    /// 本次判等口径；`NameOnly` 表示一致性结论未校验内容。
+    pub compare: CompareMode,
     /// 拉取的文件数。
     pub pulled_files: u64,
     /// 本次传输的字节数。
@@ -709,7 +711,10 @@ impl Engine {
 
         self.set_strict_phase(mapping_id, StrictPhase::Executing);
         let mut baselines = self.baselines(mapping_id)?;
-        let mut summary = PullSummary::default();
+        let mut summary = PullSummary {
+            compare: prepared.compare,
+            ..PullSummary::default()
+        };
         // 被保留 / 未决策 / 碰撞的目录，其子树不得单独执行：否则严格模式会在
         // 父目录待定的同时还把里面的文件删掉。子树在 `Verify` 里按前缀排除。
         let blocked: Vec<Vec<u8>> = plan
@@ -1222,6 +1227,17 @@ impl Engine {
         };
 
         let key = open.path.key(style);
+        if snapshot.is_collided(&key) {
+            return send_file_abort(
+                session,
+                FaultCode::PathRejected,
+                &format!(
+                    "源端存在同名折叠冲突，无法确定 {} 对应的文件",
+                    open.path.display_lossy()
+                ),
+            )
+            .await;
+        }
         let Some(entry) = snapshot.entry(&key).cloned() else {
             return send_file_abort(
                 session,

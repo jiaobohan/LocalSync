@@ -8,7 +8,7 @@
 | --- | --- |
 | 引擎 | SQLite 3（`rusqlite` bundled） |
 | PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
-| schema 版本 | `PRAGMA user_version`（当前 `5`；目录与关系模型引入 `5`，见第四节） |
+| schema 版本 | `PRAGMA user_version`（当前 `6`；目录与关系模型引入 `5`，`sync_log` 口径列引入 `6`，见第四节） |
 | 表选项 | `STRICT`（列类型受检）+ 主键单列的普通表；`WITHOUT ROWID` 用于纯键值缓存表 |
 | 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
 | 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
@@ -209,6 +209,7 @@ CREATE TABLE sync_log (
     session_id       BLOB    NOT NULL CHECK (length(session_id) = 16),
     peer_device_id   BLOB    NOT NULL,
     mode             INTEGER NOT NULL CHECK (mode IN (0,1)),
+    content_verified INTEGER NOT NULL DEFAULT 1 CHECK (content_verified IN (0,1)),
     started_at       INTEGER NOT NULL,
     finished_at      INTEGER,
     status           INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0,1,2,3)),
@@ -226,6 +227,9 @@ CREATE INDEX sync_log_by_mapping ON sync_log(mapping_id, started_at DESC);
 ```
 
 启动时把所有 `status = 0` 的行改写为 `status = 3` 且 `abort_reason = 'interrupted'`。
+
+`content_verified = 0` 表示本次会话使用「按名称比较」口径（`CompareMode::NameOnly`）：同路径条目未校验内容，
+`verify_diff` 只覆盖路径存在性。会话开始时写入，**不** 由拉取 / 删除的计数推导。
 
 ### 8. `trash_index` — 回收站索引
 
@@ -257,6 +261,7 @@ CREATE INDEX trash_pending ON trash_index(directory_id, expires_at) WHERE restor
 | --- | --- |
 | 扫描并更新缓存 | `hash_cache` 批量 upsert；按批次提交 |
 | 代数推进 | `directories.generation + 1` 与 `directories.manifest_digest` 更新同事务 |
+| 开始会话 | `sync_log` 插入 `mode` 与 `content_verified`（按名称口径为 `0`） |
 | 拉取落盘 | 文件原子替换 → `sync_state` upsert → `hash_cache` 刷新 → `sync_log` 计数更新，同一事务 |
 | 删除入回收站 | 文件移动成功 → 解析本机目录 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
 | 映射对账 | 远端目录节点与 `mappings` 的增 / 删 / 更新同事务；一轮完整列表一次提交 |
@@ -276,6 +281,7 @@ WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢�
 
 - schema 变更递增 `user_version`，并附升级脚本；
 - v5 是**目录 / 关系重建**：迁移期间临时 `PRAGMA foreign_keys=OFF` 与 `legacy_alter_table=ON`，重建后恢复并使用 `PRAGMA foreign_key_check` 校验；
+- v6 只加列，不重建表：`sync_log.content_verified` 默认 `1`，历史会话一律视为已校验内容；
 - 迁移在单事务内完成，失败回滚并保留原 `user_version`；
 - `hash_cache` 与 `sync_state` 可重建；`devices`、`directories`、`grants`、`mappings`、`trash_index` 必须保留。
 
@@ -314,6 +320,15 @@ ALTER TABLE mappings ADD COLUMN name TEXT NOT NULL DEFAULT '' CHECK (length(name
 6. 删除旧 `mappings` / `grants` / `hash_cache` / `trash_index` / `shares` 并重命名新表；建立 `mappings_one_mirror` / `mappings_one_outgoing` 等索引。
 
 迁移只按路径原始字节归并；`engine` 启动后以 `platform::root_key` 做归一化查找，必要时合并大小写 / 尾随分隔符变体。
+
+### v5 → v6（会话口径留痕）
+
+```sql
+ALTER TABLE sync_log
+    ADD COLUMN content_verified INTEGER NOT NULL DEFAULT 1 CHECK (content_verified IN (0,1));
+```
+
+单事务内执行；`ADD COLUMN` 只追加，不重写已有行。
 
 ## 五、归属与边界
 

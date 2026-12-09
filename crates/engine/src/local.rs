@@ -10,7 +10,7 @@
 //! - [`StoreHashCache`] 把 `store::hash_cache` 适配成 `fs::HashCache`，不做判定。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
 };
 
@@ -33,6 +33,9 @@ pub struct LocalSnapshot {
     pub entries: Arc<Vec<ManifestEntry>>,
     /// 归一化键 → 条目下标，服务端按 `FileOpen.path` 定位用。
     pub(crate) index: HashMap<PathKey, usize>,
+    /// 折叠碰撞键：同一键下有多条路径。清单保留这些条目（对端据此判碰撞），
+    /// 但本机不能按歧义键提供文件：`FileOpen` 请求命中时直接拒绝。
+    pub(crate) collision_keys: HashSet<PathKey>,
     /// 文件总字节数。
     pub total_bytes: u64,
     /// 本机视图是否完整。
@@ -51,11 +54,23 @@ pub struct LocalSnapshot {
 
 impl LocalSnapshot {
     /// 按归一化键查条目。
+    ///
+    /// 碰撞键返回 `None`：同一键下有多条路径，按键取任意一条都会把错误的文件
+    /// 当作另一条路径的内容发出去。
     #[must_use]
     pub fn entry(&self, key: &PathKey) -> Option<&ManifestEntry> {
+        if self.is_collided(key) {
+            return None;
+        }
         self.index
             .get(key)
             .and_then(|position| self.entries.get(*position))
+    }
+
+    /// 该归一化键是否存在折叠碰撞。
+    #[must_use]
+    pub fn is_collided(&self, key: &PathKey) -> bool {
+        self.collision_keys.contains(key)
     }
 
     /// 清单头。
@@ -162,5 +177,73 @@ impl HashCache for StoreHashCache<'_> {
             mtime_ns: entry.mtime_ns,
             hash: entry.hash,
         }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use localsync_proto::{Digest, EntryKind, ManifestEntry, PathBytes, PathStyle};
+
+    fn file(name: &str, seed: u8) -> ManifestEntry {
+        ManifestEntry {
+            path: PathBytes::from_utf8(name).unwrap(),
+            kind: EntryKind::File,
+            size: 1,
+            mtime_ns: 0,
+            hash: Some(Digest::from_bytes([seed; 32])),
+            file_id: None,
+        }
+    }
+
+    fn snapshot(entries: Vec<ManifestEntry>, collision_keys: HashSet<PathKey>) -> LocalSnapshot {
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.path.key(PathStyle::Insensitive), position))
+            .collect();
+        LocalSnapshot {
+            directory_id: 1,
+            generation: 1,
+            digest: Digest::from_bytes([0; 32]),
+            entries: Arc::new(entries),
+            index,
+            collision_keys,
+            total_bytes: 0,
+            complete: true,
+            collisions: 1,
+            hashed: 0,
+            reused: 0,
+            computed: 0,
+            issues: 0,
+        }
+    }
+
+    #[test]
+    fn collided_keys_refuse_entry_lookup() {
+        let upper = file("A.txt", 1);
+        let key = upper.path.key(PathStyle::Insensitive);
+        let dotted = file("A.txt.", 2);
+        assert_eq!(key, dotted.path.key(PathStyle::Insensitive));
+
+        let snapshot = snapshot(vec![upper, dotted], HashSet::from([key.clone()]));
+        assert!(snapshot.is_collided(&key));
+        assert!(
+            snapshot.entry(&key).is_none(),
+            "碰撞键不能按 key 取条目：无法确定该发哪一条"
+        );
+    }
+
+    #[test]
+    fn unique_keys_keep_entry_lookup() {
+        let entry = file("a.txt", 1);
+        let key = entry.path.key(PathStyle::Insensitive);
+        let snapshot = snapshot(vec![entry], HashSet::new());
+        assert!(!snapshot.is_collided(&key));
+        assert_eq!(
+            snapshot.entry(&key).map(|entry| entry.path.display_lossy()),
+            Some("a.txt".to_owned())
+        );
     }
 }
