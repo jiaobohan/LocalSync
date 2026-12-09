@@ -14,3 +14,7 @@ thiserror = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+localsync-proto = { path = "../proto" }
+mdns-sd = { workspace = true }

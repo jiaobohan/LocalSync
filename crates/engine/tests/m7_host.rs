@@ -1726,3 +1726,24 @@ async fn peer_loss_during_reconcile_reports_disconnected() {
     let _ = fs::remove_dir_all(&a_data);
     let _ = fs::remove_dir_all(&b_data);
 }
+
+/// `Shutdown` 可能在会话、对账或配对等待中被消费；收尾必须补发一次终态事件。
+#[tokio::test]
+async fn shutdown_reports_terminal_event() {
+    let data = temp_dir("shutdown");
+    let mut handle = host(&data, "a");
+    wait_for(&mut handle, "就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    assert!(handle.send(HostCommand::Shutdown));
+    let event = wait_for(&mut handle, "宿主停止", |event| {
+        matches!(event, HostEvent::Shutdown)
+    })
+    .await;
+    assert_eq!(event, HostEvent::Shutdown);
+
+    drop(handle);
+    let _ = fs::remove_dir_all(&data);
+}

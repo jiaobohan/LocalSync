@@ -24,7 +24,7 @@ use std::{
 };
 
 use localsync_diff::{CompareMode, ConflictChoice};
-use localsync_discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
+use localsync_discovery::Discovery;
 use localsync_fs::restore_available;
 use localsync_identity::Identity;
 use localsync_pairing::{
@@ -41,8 +41,8 @@ use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportErr
 use tokio::sync::mpsc;
 
 use crate::{
-    Engine, EngineError, PreparedSync, PullProgress, Result, SyncTerminal, engine::ServeControl,
-    generate_session_id, restore_trash,
+    Engine, EngineError, PreparedSync, PullProgress, Result, SyncTerminal,
+    discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id, restore_trash,
 };
 
 /// 宿主的连接目标。
@@ -763,7 +763,6 @@ impl Drop for HostHandle {
 enum Wake {
     Command(HostCommand),
     Inbound(Box<std::result::Result<Session, TransportError>>),
-    Discovery(Option<localsync_discovery::Result<DiscoveryEvent>>),
     PairClosed(Option<u64>),
     PairTimeout,
 }
@@ -800,11 +799,11 @@ struct Host {
     device_id: DeviceId,
     listen: SocketAddr,
     data_dir: PathBuf,
-    discovery: Option<Discovery>,
+    // mDNS 由常驻泵消费：宿主忙时也不会积压到 mdns-sd 的 10 槽通道。
+    discovery: Option<DiscoveryPump>,
     engine: Engine,
     events: mpsc::UnboundedSender<HostEvent>,
     commands: mpsc::UnboundedReceiver<HostCommand>,
-    peers: HashMap<String, DiscoveredPeer>,
     gate: AttemptGate,
     prepared: Option<PreparedSync>,
     pair_request_ttl: Duration,
@@ -817,6 +816,9 @@ struct Host {
     /// 最近一次发出 `Connected` 的对端。空闲时收到 `Disconnect` 用它补发
     /// `Disconnected`，避免界面永久停在「正在断开」。
     last_peer: Option<DeviceId>,
+    /// 已处理 `Shutdown` 命令；等发现泵停稳后再补发 `Shutdown` 事件。
+    /// 命令可能在会话、对账或配对等待中被消费，集中到 `run` 收尾处理。
+    announce_shutdown: bool,
     stop: bool,
 }
 
@@ -863,11 +865,10 @@ impl Host {
             device_id,
             listen,
             data_dir: config.data_dir,
-            discovery,
+            discovery: None,
             engine,
             events,
             commands,
-            peers: HashMap::new(),
             gate: AttemptGate::default(),
             prepared: None,
             pair_request_ttl,
@@ -877,6 +878,7 @@ impl Host {
             pair_closed_rx,
             deferred: VecDeque::new(),
             last_peer: None,
+            announce_shutdown: false,
             stop: false,
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
@@ -894,6 +896,11 @@ impl Host {
         host.emit_shares();
         if let Some(error) = ensure_error {
             host.error(&error);
+        }
+        // `Ready` 与启动时的列表已经发出，此时再启动发现泵，`Peers` 不会抢在
+        // 就绪事件之前到达。也是从这里开始，发现事件不再依赖宿主是否空闲。
+        if let Some(discovery) = discovery {
+            host.discovery = Some(DiscoveryPump::start(discovery, host.events.clone()));
         }
         Ok(host)
     }
@@ -913,15 +920,14 @@ impl Host {
                         None => break,
                     },
                     accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
-                    event = next_discovery(&mut self.discovery) => Wake::Discovery(event),
                     closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
                     () = wait_until(deadline) => Wake::PairTimeout,
                 }
             };
             match wake {
                 Wake::Command(HostCommand::Shutdown) => {
-                    self.emit(HostEvent::Shutdown);
                     self.stop = true;
+                    self.announce_shutdown = true;
                 }
                 Wake::Command(command) => self.handle_idle_command(command).await,
                 Wake::Inbound(result) => match *result {
@@ -933,9 +939,6 @@ impl Host {
                         break;
                     }
                 },
-                Wake::Discovery(Some(Ok(event))) => self.handle_discovery(event),
-                Wake::Discovery(Some(Err(error))) => self.error(&error),
-                Wake::Discovery(None) => {}
                 Wake::PairClosed(Some(id)) => self.pending_pair_closed(id),
                 Wake::PairClosed(None) => {}
                 Wake::PairTimeout => self.expire_pending_pair().await,
@@ -947,8 +950,12 @@ impl Host {
         if let Some(pending) = self.pending_pair.take() {
             pending.session.close();
         }
-        if let Some(discovery) = self.discovery.as_mut() {
-            discovery.stop();
+        if let Some(pump) = self.discovery.take() {
+            pump.shutdown().await;
+        }
+        // 发现泵停稳后再发 `Shutdown`，避免迟到的 `Peers` 落在它后面。
+        if self.announce_shutdown {
+            self.emit(HostEvent::Shutdown);
         }
     }
 
@@ -1401,7 +1408,7 @@ impl Host {
         match stop {
             SessionStop::Disconnect => Some("本机主动断开".to_owned()),
             SessionStop::Shutdown => {
-                self.emit(HostEvent::Shutdown);
+                self.announce_shutdown = true;
                 self.stop = true;
                 None
             }
@@ -1763,7 +1770,7 @@ impl Host {
                     Some(HostCommand::Shutdown) => {
                         close_pair(inbound.take());
                         close_pair(outbound.take());
-                        self.emit(HostEvent::Shutdown);
+                        self.announce_shutdown = true;
                         self.stop = true;
                         return;
                     }
@@ -1851,6 +1858,7 @@ impl Host {
                     Some(HostCommand::PairRespond { accept }) => break accept,
                     Some(HostCommand::CancelPair) | None => break false,
                     Some(HostCommand::Shutdown) => {
+                        self.announce_shutdown = true;
                         self.stop = true;
                         break false;
                     }
@@ -2123,17 +2131,8 @@ impl Host {
     fn resolve_target(&self, target: &HostTarget) -> Option<SocketAddr> {
         match target {
             HostTarget::Direct(addr) => Some(*addr),
-            HostTarget::DevicePrefix(prefix) => {
-                let peer = self
-                    .peers
-                    .values()
-                    .find(|peer| &peer.device_id_prefix == prefix)?;
-                let addr = peer.addresses.first().copied();
-                if addr.is_none() {
-                    self.error_detail("发现到的设备没有可用地址");
-                }
-                addr
-            }
+            // 发现泵维护的对端表不依赖宿主当前是否在会话里。
+            HostTarget::DevicePrefix(prefix) => self.discovery.as_ref()?.first_addr(*prefix),
         }
     }
 
@@ -2161,45 +2160,6 @@ impl Host {
             .ok()
             .flatten()
             .is_some_and(|record| record.trust_state == TrustState::Trusted)
-    }
-
-    fn handle_discovery(&mut self, event: DiscoveryEvent) {
-        match event {
-            DiscoveryEvent::Found(peer) => {
-                self.peers.insert(peer.fullname.clone(), peer);
-                self.emit_peers();
-            }
-            DiscoveryEvent::Removed { fullname } => {
-                self.peers.remove(&fullname);
-                self.emit_peers();
-            }
-        }
-    }
-
-    fn emit_peers(&mut self) {
-        if let Some(discovery) = self.discovery.as_mut()
-            && discovery.poll_interface_changed()
-            && let Err(error) = discovery.reregister()
-        {
-            self.error(&error);
-        }
-        let mut peers: Vec<PeerView> = self
-            .peers
-            .values()
-            .map(|peer| PeerView {
-                device_id_prefix: peer.device_id_prefix,
-                instance: peer.fullname.clone(),
-                host: peer.host.clone(),
-                addresses: peer.addresses.clone(),
-                protocol_version: peer.protocol_version,
-            })
-            .collect();
-        peers.sort_by(|a, b| {
-            a.device_id_prefix
-                .cmp(&b.device_id_prefix)
-                .then_with(|| a.instance.cmp(&b.instance))
-        });
-        self.emit(HostEvent::Peers(peers));
     }
 
     fn emit_mappings(&self) {
@@ -2318,15 +2278,6 @@ impl Host {
         self.emit(HostEvent::PairFailed {
             detail: detail.into(),
         });
-    }
-}
-
-async fn next_discovery(
-    discovery: &mut Option<Discovery>,
-) -> Option<localsync_discovery::Result<DiscoveryEvent>> {
-    match discovery {
-        Some(discovery) => Some(discovery.next().await),
-        None => std::future::pending().await,
     }
 }
 

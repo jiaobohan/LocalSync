@@ -25,7 +25,7 @@ crates/
 ├── diff/               四类差异分类、动作矩阵、计划合并与稳定排序（M4）
 ├── engine/             映射对账、清单交换与扫描编排、本地快照、差异计划、
 │                       文件拉取执行器与只读文件源（M3–M5）、
-│                       预演 / 执行拆分与命令 / 事件宿主（M7）
+│                       预演 / 执行拆分、命令 / 事件宿主与常驻发现泵（M7）
 ├── cli/                双 CLI 联调工具：discover / serve / connect / pull / pair / mapping（M1–M5）
 └── ui/                 Slint 设备中心界面：设备列表 / 设备详情 / 目录同步详情 /
                         本机公开目录 / 发现与配对 / 回收站；lib 同时产出桌面 bin 与
@@ -145,6 +145,9 @@ M7 的针对性回归：
 ```bash
 cargo test -p localsync-engine --test m7_preview --offline  # 预演零写盘 / 取消释放方向 / 执行应用选择
 cargo test -p localsync-engine --test m7_host --offline     # 命令 / 事件通道：配对、对账、同步、回收站
+cargo test -p localsync-engine --offline discovery_pump     # 发现泵：持续抽干 / 去重 / 接口变化 / 关闭
+cargo test -p localsync-discovery --offline stop_goodbye -- --ignored  # 手工验收 goodbye 时效（需多播回环）
+cargo test -p localsync-discovery --test abrupt_offline --offline -- --ignored --nocapture  # 手工验收突发离线时效（~30 秒）
 cargo build -p localsync-ui --offline                       # Slint 骨架（Windows）
 cargo test -p localsync-ui --offline                        # 视图 DTO / 标签 / 设备名
 ```
@@ -175,7 +178,7 @@ cargo test -p localsync-store --offline trash              # 索引事务 / 待�
 | `rustls-pki-types` | 1.16.0 | `transport` | 证书 / 私钥 DER 类型（rustls 的公开类型层） |
 | `socket2` | 0.6.5 | `transport` | 显式设置 UDP 收发缓冲（std 无此 API；Windows 默认 64 KB 会卡吞吐） |
 | `tokio` | 1.54.1 | `transport`、`engine`、`cli` | 异步运行时；`transport` 的控制流收件箱与 `engine` 的宿主用 `macros`，`engine` 另用 `rt-multi-thread`，`cli` 另用 `signal` |
-| `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
+| `mdns-sd` | 0.22.1 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测；0.22.1 公开 `set_host_ttl` / `set_other_ttl`，本机 SRV/A 用 30 秒 TTL 加快突发离线感知；浏览缓冲 1000 条；`shutdown` 清理阶段自动补发 goodbye |
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
 | `ring` | 0.17.14 | `pairing`、`engine` | HKDF-SHA256 短码派生；`engine` 用 `SystemRandom` 生成 `mapping_id`；与 `rustls` 的 ring 后端同版本，不新增编译树 |
@@ -232,9 +235,10 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-09 | workspace | 通过 | 通过 | 435 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-09 | workspace | 通过 | 通过 | 441 passed / 0 failed / 7 ignored | 通过 |
 
 - UI 包单独计数：81 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- ignored 另含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效验收与 2 个 mDNS 突发离线验收（后者含 1 个子进程 helper，需多播回环）；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
 

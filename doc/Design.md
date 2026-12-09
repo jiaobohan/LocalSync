@@ -15,6 +15,8 @@
 ### 发现与连接
 局域网 mDNS 自动发现为主，手动 IP / 扫码兜底。双方同时连接时按设备 ID 仲裁保留一条（设备 ID 较小者作为 QUIC client，两端计算一致）。会话双向：连接由哪一端发起只决定 QUIC 角色与界面展示，两端都可对已建立的会话发起对账、预演与执行。v1 只处理 IPv4 地址，IPv6-only 网络不支持（二期再评估）。
 
+发现事件由常驻发现泵持续消费，不随会话、对账、预演或传输暂停：`mdns-sd` 的浏览队列有界且投递会阻塞（0.13 为 10 条，0.22 为 1000 条），宿主忙碌时若停止读取，守护线程会卡在投递上，缓存不再过期、查询不再响应，设备在线状态会停在旧值。正常退出先撤销广告（TTL=0 goodbye）再关闭发现，对端约 1 秒内收到下线；未经 goodbye 的离线（断网、进程被杀）由 SRV/A 的 30 秒广告 TTL 兜底（`discovery::ADVERTISED_HOST_TTL`，PTR/TXT 保持默认 4500 秒），实测约 30.0 秒；旧版本对端仍按自己的 120 秒 TTL 广告，混跑时以离线设备实际发送的 TTL 为准。30 秒是感知速度与多播开销的折中，极端丢包下可能出现一次离线 / 上线抖动。
+
 ### 设备身份与配对
 首次启动生成永久 Ed25519 密钥对，设备 ID 取公钥指纹。首次连接双端短码确认配对，此后自动信任免打扰。
 短码由 `HKDF(TLS exporter ‖ 双方公钥)` 派生，中间人必然改变短码；配对需双端各自确认，短码本身不上线（只传其 BLAKE3 派生值），确认一致后才写信任库。
@@ -95,7 +97,7 @@
 **实现要点**
 
 - **quinn**：两端同时具备 client / server 能力；仲裁确定性（设备 ID 小者为 client）；启用 0-RTT 会话恢复；显式设置 UDP 收发缓冲（Windows 默认约 64KB 会卡吞吐）；每文件一条双向流，受控并发 + 每流背压；续传以流内 offset 协商。
-- **mdns-sd**：服务 `_localsync._udp.local.`；TXT 只放协议版本、设备 ID 指纹前缀、端口，不放路径；Android 需 `MulticastLock`；接口变化后重新注册。
+- **mdns-sd**：服务 `_localsync._udp.local.`；TXT 只放协议版本、设备 ID 指纹前缀、端口，不放路径；SRV/A 广告 TTL 30 秒（PTR/TXT 默认 4500 秒），正常退出先发 goodbye；Android 需 `MulticastLock`；接口变化后重新注册。
 - **身份**：rcgen 生成 Ed25519 自签证书，rustls 自定义校验器比对 SPKI。
 - **SQLite**：WAL、`synchronous=NORMAL`、`busy_timeout`；WAL 的收益在并发与 fsync 抖动，而非"防强杀"。
 - **安全存储**：Android Keystore / Windows DPAPI / Debian Secret Service（缺失时 0600 文件 + 告警）。

@@ -12,11 +12,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
 };
 
 use localsync_proto::{DeviceId, PROTO_VERSION};
-use mdns_sd::{DaemonEvent, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{DaemonEvent, Receiver, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 
 /// mDNS 服务类型。
 pub const SERVICE_TYPE: &str = "_localsync._udp.local.";
@@ -30,6 +31,16 @@ pub const TXT_PORT: &str = "port";
 
 /// 设备 ID 指纹前缀字节数。完整设备 ID 由证书 SPKI 在连接后确定。
 pub const DEVICE_ID_PREFIX_BYTES: usize = 8;
+
+/// 关闭时等待 goodbye / 守护进程退出的上限。mDNS 守护线程异常时不能卡住退出。
+const STOP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 本机 SRV/A 广告的 TTL。
+///
+/// 默认值 120 秒让突发离线（断网 / 进程被杀，来不及发 goodbye）最多要等
+/// 两分钟才被对端发现；这里压到 30 秒（`mdns-sd` 允许 10 秒起）。PTR/TXT
+/// 保持默认 4500 秒：它们是浏览与查询的主索引，缩短会放大全网多播。
+const ADVERTISED_HOST_TTL: u32 = 30;
 
 /// 发现层错误。
 #[derive(Debug, thiserror::Error)]
@@ -107,12 +118,17 @@ pub fn advertisement(device_id: DeviceId, port: u16) -> Result<ServiceInfo> {
     txt.insert(TXT_DEVICE_ID.to_owned(), prefix);
     txt.insert(TXT_PORT.to_owned(), port.to_string());
 
-    Ok(ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, txt)?.enable_addr_auto())
+    let mut info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, txt)?;
+    info.set_host_ttl(ADVERTISED_HOST_TTL)?;
+    Ok(info.enable_addr_auto())
 }
 
 /// 从解析后的服务信息中提取对端；TXT 不合规即拒绝（对端输入不可信）。
 pub fn parse(info: &ServiceInfo) -> Result<DiscoveredPeer> {
-    let resolved = info.clone().as_resolved_service();
+    parse_resolved(&info.clone().as_resolved_service())
+}
+
+fn parse_resolved(resolved: &ResolvedService) -> Result<DiscoveredPeer> {
     let txt = &resolved.txt_properties;
 
     let version_text = txt
@@ -144,8 +160,12 @@ pub fn parse(info: &ServiceInfo) -> Result<DiscoveredPeer> {
     let mut addresses: Vec<SocketAddr> = resolved
         .addresses
         .iter()
-        .filter(|ip| ip.is_ipv4() && !ip.is_unspecified())
-        .map(|ip| SocketAddr::new(*ip, resolved.port))
+        .filter_map(|address| match address.to_ip_addr() {
+            IpAddr::V4(v4) if !v4.is_unspecified() => {
+                Some(SocketAddr::new(IpAddr::V4(v4), resolved.port))
+            }
+            _ => None,
+        })
         .collect();
     addresses.sort();
 
@@ -155,8 +175,8 @@ pub fn parse(info: &ServiceInfo) -> Result<DiscoveredPeer> {
 
     Ok(DiscoveredPeer {
         device_id_prefix,
-        fullname: resolved.fullname,
-        host: resolved.host,
+        fullname: resolved.fullname.clone(),
+        host: resolved.host.clone(),
         protocol_version,
         addresses,
     })
@@ -275,7 +295,7 @@ impl Discovery {
 
             match event {
                 ServiceEvent::ServiceResolved(info) => {
-                    match parse(&info) {
+                    match parse_resolved(&info) {
                         // 只有 IPv6 的对端在本阶段视为"暂不可用"，继续等其他解析结果。
                         Err(DiscoveryError::NoAddress)
                         | Err(DiscoveryError::PortMismatch { .. }) => {
@@ -323,8 +343,18 @@ impl Discovery {
     }
 
     /// 撤销广告并关闭守护进程。
+    ///
+    /// 先显式 `unregister` 并等待状态，确保 TTL=0 的 goodbye 在退出前发出；
+    /// `mdns-sd` 0.22 的 `shutdown` 也会在清理阶段补发 goodbye，显式撤销让
+    /// 调用方拿到确定的发送结果。来不及发 goodbye 的离线（断网、进程被杀）
+    /// 由 SRV/A 的广告 TTL 兜底（见 [`ADVERTISED_HOST_TTL`]）。
     pub fn stop(&mut self) {
-        let _ = self.daemon.shutdown();
+        if let Ok(status) = self.daemon.unregister(self.info.get_fullname()) {
+            let _ = status.recv_timeout(STOP_TIMEOUT);
+        }
+        if let Ok(status) = self.daemon.shutdown() {
+            let _ = status.recv_timeout(STOP_TIMEOUT);
+        }
     }
 }
 
@@ -373,6 +403,21 @@ mod tests {
             info.as_resolved_service().txt_properties.len(),
             3,
             "TXT 只允许三个字段，禁止夹带路径或配置"
+        );
+    }
+
+    #[test]
+    fn advertisement_uses_short_host_ttl_for_fast_offline_detection() {
+        let info = advertisement(device(0x2a), 47821).unwrap();
+        assert_eq!(info.get_host_ttl(), ADVERTISED_HOST_TTL);
+        assert!(
+            info.get_host_ttl() < 120,
+            "突发离线不能等满 mDNS 默认的两分钟"
+        );
+        assert_eq!(
+            info.get_other_ttl(),
+            4500,
+            "PTR/TXT 保持默认，避免浏览查询被成倍放大"
         );
     }
 
@@ -529,5 +574,50 @@ mod tests {
 
         presence.seen(peer);
         assert!(presence.removed(peer, own), "重新上线后可以再次上报下线");
+    }
+
+    /// `stop` 必须先发 goodbye（TTL=0），否则对端只能等 SRV/A 的 120 秒 TTL。
+    ///
+    /// `cargo test -p localsync-discovery --offline stop_goodbye -- --ignored --nocapture`
+    #[test]
+    #[ignore = "依赖本机 mDNS 多播回环，只在手工验收 goodbye 时效时执行"]
+    fn stop_goodbye_is_observed_by_peers_within_seconds() {
+        use std::time::Instant;
+
+        let observer = ServiceDaemon::new().unwrap();
+        let events = observer.browse(SERVICE_TYPE).unwrap();
+        let mut subject = Discovery::start(device(0x5a), 47031).unwrap();
+        let fullname = subject.own_fullname().to_owned();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        let mut resolved = false;
+        while Instant::now() < deadline {
+            match events.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(ServiceEvent::ServiceResolved(info)) if info.get_fullname() == fullname => {
+                    resolved = true;
+                    break;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        assert!(resolved, "15 秒内没有解析到本机广告");
+
+        let started = Instant::now();
+        subject.stop();
+        let mut removed = false;
+        while started.elapsed() < std::time::Duration::from_secs(5) {
+            match events.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(ServiceEvent::ServiceRemoved(_, name)) if name == fullname => {
+                    removed = true;
+                    break;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        let _ = observer.shutdown();
+        assert!(
+            removed,
+            "stop() 未在 5 秒内发出 goodbye；对端只能等 120 秒 TTL"
+        );
     }
 }
