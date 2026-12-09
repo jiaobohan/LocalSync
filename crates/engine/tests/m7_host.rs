@@ -277,6 +277,114 @@ async fn hosts_pair_and_sync_over_the_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn inbound_side_can_preview_and_execute_over_the_same_session() {
+    let a_data = temp_dir("duplex-a");
+    let b_data = temp_dir("duplex-b");
+    let a_root = temp_dir("duplex-root-a");
+    let b_root = temp_dir("duplex-root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    // A 创建共享并授权给 B；随后由 A 拨号，B 是入站一侧。
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    connect(&mut a, b.listen_addr()).await;
+    wait_for(
+        &mut b,
+        "B 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
+
+    // 入站一侧在会话中接受映射：此后它可以作为拉取方。
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    fs::write(a_root.join("from-a.txt"), b"from outbound source").unwrap();
+
+    // 旧实现只允许主动拨号端同步；这里验证入站端也能在同一会话上预演并执行。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+    });
+    let event = wait_for(&mut b, "B 的入站预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert_eq!(preview.mapping_id, mapping_id);
+    assert_eq!(preview.counts.remote_only, 1);
+    assert!(!b_root.join("from-a.txt").exists(), "预演不得写盘");
+
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "B 的入站同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.mapping_id, mapping_id);
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(summary.pulled_files, 1);
+    assert_eq!(
+        fs::read(b_root.join("from-a.txt")).unwrap(),
+        b"from outbound source"
+    );
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 主动断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    wait_for(&mut a, "A 收到会话结束", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn local_mapping_commands_work_during_inbound_service() {
     let a_data = temp_dir("local-inbound-a");
     let b_data = temp_dir("local-inbound-b");

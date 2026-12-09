@@ -10,7 +10,8 @@ crates/
 ├── proto/              协议契约：消息、编解码、路径编码、版本与能力协商（M0）
 ├── identity/           设备身份：Ed25519、自签证书、SPKI 提取、设备 ID、私钥重建（M1/M2）
 ├── transport/          QUIC 双栈端点、双向 TLS + SPKI 固定、对称握手、连接仲裁、重连退避、
-│                       TLS exporter 导出、每文件数据流与帧（M1/M2/M5）
+│                       TLS exporter 导出、控制流收件箱（可取消的 recv）、每文件数据流与帧
+│                       （M1/M2/M5/M7q）
 ├── discovery/          mDNS 注册 / 浏览 / TXT 解析（M1）
 ├── pairing/            短码派生（HKDF）、失败限速与冷却（M2）
 ├── platform/           数据目录、私钥安全存储（DPAPI / Secret Service / 0600 回退）、
@@ -173,7 +174,7 @@ cargo test -p localsync-store --offline trash              # 索引事务 / 待�
 | `rustls` | 0.23.47 | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
 | `rustls-pki-types` | 1.16.0 | `transport` | 证书 / 私钥 DER 类型（rustls 的公开类型层） |
 | `socket2` | 0.6.5 | `transport` | 显式设置 UDP 收发缓冲（std 无此 API；Windows 默认 64 KB 会卡吞吐） |
-| `tokio` | 1.54.1 | `transport`、`engine`、`cli` | 异步运行时；`engine` 的宿主用 `rt-multi-thread` + `macros`，`cli` 另用 `signal` |
+| `tokio` | 1.54.1 | `transport`、`engine`、`cli` | 异步运行时；`transport` 的控制流收件箱与 `engine` 的宿主用 `macros`，`engine` 另用 `rt-multi-thread`，`cli` 另用 `signal` |
 | `mdns-sd` | 0.13.11 | `discovery` | 纯 Rust mDNS，无外部服务依赖；自带接口增删监测 |
 | `pico-args` | 0.5.0 | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | 0.32.1（`bundled`） | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖，交叉编译已验证 |
@@ -231,9 +232,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-09 | workspace | 通过 | 通过 | 408 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-09 | workspace | 通过 | 通过 | 410 passed / 0 failed / 4 ignored | 通过 |
 
-- UI 包单独计数：71 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：72 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
 

@@ -10,9 +10,9 @@
 //! - 本地映射 / 授权 / 回收站命令。
 //!
 //! 不负责：界面渲染（`ui`）、平台胶水（M8）。v1 同一时刻只处理一条会话；
-//! 出站连接期间不服务对端的反向请求（与 CLI `pull` 一致），第二条入站会话
-//! 只回 `Busy` 后关闭。配对时同时拨号与接受入站，按设备 ID 仲裁选同一条连接；
-//! 自动重连由调用方触发（UI 可重试），宿主不内置无限退避循环。
+//! 会话双向：入站与出站两侧都会服务对端请求，任一端都可以发起预演 / 执行。
+//! 第二条入站会话只回 `Busy` 后关闭。配对时同时拨号与接受入站，按设备 ID
+//! 仲裁选同一条连接；自动重连由调用方触发（UI 可重试），宿主不内置无限退避循环。
 
 use std::{
     collections::HashMap,
@@ -497,7 +497,8 @@ pub struct ConnectionView {
     pub address: SocketAddr,
     /// 是否已配对。
     pub trusted: bool,
-    /// 本端是否主动拨号。`false` 表示对端发起，本端提供只读服务；
+    /// 本端是否主动拨号。`false` 表示对端发起；仅用于展示方向，
+    /// 两种方向都可发起同步。
     /// 本地映射管理命令在两种方向下都会处理。
     pub outbound: bool,
 }
@@ -1170,7 +1171,6 @@ impl Host {
                 return;
             }
         };
-        let session = Arc::new(session);
         let info = match session.establish(None).await {
             Ok(info) => info,
             Err(error) => {
@@ -1195,61 +1195,96 @@ impl Host {
             return;
         }
         self.emit_mappings();
+        self.run_session(session).await;
+    }
+
+    /// 一条已对账的可信会话：接收对端请求，同时处理本地命令。
+    ///
+    /// 会话方向只决定 QUIC 角色与界面展示，不限制谁能发起预演 / 执行；
+    /// 控制流上的请求 / 响应按串行交换，同一时刻只有一个同步方向。
+    async fn run_session(&mut self, session: Session) {
+        let peer = session.peer_device_id();
+        let detail = self.session_loop(&session).await;
+        session.close();
+        if let Some(prepared) = self.prepared.take() {
+            self.engine.cancel_sync(&prepared);
+        }
+        if let Some(detail) = detail {
+            self.emit(HostEvent::Disconnected { peer, detail });
+        }
+    }
+
+    async fn session_loop(&mut self, session: &Session) -> Option<String> {
+        enum Wake {
+            Command(Option<HostCommand>),
+            Message(std::result::Result<Msg, TransportError>),
+            Inbound(Box<std::result::Result<Session, TransportError>>),
+        }
 
         loop {
-            let command = tokio::select! {
-                command = self.commands.recv() => command,
-                accepted = self.endpoint.accept() => {
-                    match accepted {
-                        Ok(second) => {
-                            self.reject_second_session(second).await;
-                        }
-                        Err(error) => {
-                            if !matches!(error, TransportError::EndpointClosed) {
-                                self.error(&error);
-                            }
-                        }
-                    }
-                    continue;
-                }
-            };
-            let Some(command) = command else {
-                break;
-            };
-            match command {
-                HostCommand::Shutdown => {
-                    finish_session(&session).await;
+            match tokio::select! {
+                command = self.commands.recv() => Wake::Command(command),
+                // 传输层由独立任务读控制流；这里取消 future 不会丢半条帧。
+                message = session.recv_message() => Wake::Message(message),
+                accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+            } {
+                Wake::Command(None) => return Some("宿主已停止".to_owned()),
+                Wake::Command(Some(HostCommand::Shutdown)) => {
+                    finish_session(session).await;
                     self.emit(HostEvent::Shutdown);
                     self.stop = true;
-                    break;
+                    return None;
                 }
-                HostCommand::Disconnect => {
-                    finish_session(&session).await;
-                    self.emit(HostEvent::Disconnected {
-                        peer: info.peer_device_id,
-                        // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
-                        detail: "本机主动断开".to_owned(),
-                    });
-                    break;
+                Wake::Command(Some(HostCommand::Disconnect)) => {
+                    finish_session(session).await;
+                    // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
+                    return Some("本机主动断开".to_owned());
                 }
-                HostCommand::SyncPreview { mapping_id, mode } => {
-                    self.preview(&session, mapping_id, mode).await;
+                Wake::Command(Some(HostCommand::SyncPreview { mapping_id, mode })) => {
+                    self.preview(session, mapping_id, mode).await;
                 }
-                HostCommand::SyncExecute {
+                Wake::Command(Some(HostCommand::SyncExecute {
                     choices,
                     default_choice,
-                } => self.execute(&session, choices, default_choice).await,
-                HostCommand::SyncCancel => {
+                })) => self.execute(session, choices, default_choice).await,
+                Wake::Command(Some(HostCommand::SyncCancel)) => {
                     if let Some(prepared) = self.prepared.take() {
                         self.engine.cancel_sync(&prepared);
                     }
                 }
-                HostCommand::PairRespond { .. } | HostCommand::CancelPair => {}
-                other => self.handle_local(other),
+                Wake::Command(Some(HostCommand::Connect { .. } | HostCommand::Pair { .. })) => {
+                    self.error_detail("当前已有会话；请先断开");
+                }
+                // 会话开始时已经取消待处理请求；这里只可能是界面迟到的重复回应。
+                Wake::Command(Some(HostCommand::PairRespond { .. } | HostCommand::CancelPair)) => {}
+                Wake::Command(Some(command)) => self.handle_local(command),
+                Wake::Message(result) => {
+                    let control = match result {
+                        Ok(message) => self.engine.serve_message(session, message).await,
+                        Err(error) => Err(error.into()),
+                    };
+                    match control {
+                        Ok(ServeControl::Continue) => {}
+                        Ok(ServeControl::Closed) => return Some("对端结束会话".to_owned()),
+                        Err(error) if is_connection_closed(&error) => {
+                            return Some("连接断开".to_owned());
+                        }
+                        Err(error) => {
+                            self.error(&error);
+                            return Some(error.to_string());
+                        }
+                    }
+                }
+                Wake::Inbound(result) => match *result {
+                    Ok(second) => self.reject_second_session(second).await,
+                    Err(error) => {
+                        if !matches!(error, TransportError::EndpointClosed) {
+                            self.error(&error);
+                        }
+                        return Some("端点已关闭".to_owned());
+                    }
+                },
             }
-        }
-        if let Some(prepared) = self.prepared.take() {
-            self.engine.cancel_sync(&prepared);
         }
     }
 
@@ -1371,7 +1406,6 @@ impl Host {
     // ------------------------------------------------------------------
 
     async fn serve_session(&mut self, session: Session) {
-        let peer = session.peer_device_id();
         let info = match session.establish(None).await {
             Ok(info) => info,
             Err(error) => {
@@ -1398,89 +1432,7 @@ impl Host {
             return;
         }
         self.emit_mappings();
-
-        if let Some(detail) = self.serve_inbound(&session).await {
-            self.emit(HostEvent::Disconnected { peer, detail });
-        }
-        session.close();
-    }
-
-    /// 入站服务循环：对端请求与本机命令串行处理。
-    ///
-    /// 入站方向只限制“本机发起同步”，不限制本机配置共享目录与回收站；
-    /// 本地命令只访问 `store`，不读写当前会话，因此可与对端请求安全交错。
-    /// 返回 `None` 表示宿主已关闭，不再发 `Disconnected`。
-    async fn serve_inbound(&mut self, session: &Session) -> Option<String> {
-        enum Wake {
-            Command(Option<HostCommand>),
-            Message(std::result::Result<Msg, TransportError>),
-            Inbound(Box<std::result::Result<Session, TransportError>>),
-        }
-
-        // 接收 future 跨 select 保存：命令分支获胜时不能丢弃半条帧。
-        let mut incoming = Box::pin(session.recv_message());
-        loop {
-            match tokio::select! {
-                command = self.commands.recv() => Wake::Command(command),
-                message = &mut incoming => Wake::Message(message),
-                accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
-            } {
-                Wake::Command(None) => return Some("宿主已停止".to_owned()),
-                Wake::Command(Some(HostCommand::Shutdown)) => {
-                    drop(incoming);
-                    finish_session(session).await;
-                    self.emit(HostEvent::Shutdown);
-                    self.stop = true;
-                    return None;
-                }
-                Wake::Command(Some(HostCommand::Disconnect)) => {
-                    drop(incoming);
-                    finish_session(session).await;
-                    return Some("本机主动断开".to_owned());
-                }
-                Wake::Command(Some(
-                    HostCommand::SyncPreview { .. }
-                    | HostCommand::SyncExecute { .. }
-                    | HostCommand::SyncCancel,
-                )) => {
-                    self.error_detail("本次会话由对端发起；请在本机主动连接后再同步");
-                }
-                Wake::Command(Some(HostCommand::Connect { .. } | HostCommand::Pair { .. })) => {
-                    self.error_detail("当前已有会话；请先断开");
-                }
-                // 会话开始时已经取消待处理请求；这里只可能是界面迟到的重复回应。
-                Wake::Command(Some(HostCommand::PairRespond { .. } | HostCommand::CancelPair)) => {}
-                Wake::Command(Some(command)) => self.handle_local(command),
-                Wake::Message(result) => {
-                    drop(incoming);
-                    let control = match result {
-                        Ok(message) => self.engine.serve_message(session, message).await,
-                        Err(error) => Err(error.into()),
-                    };
-                    match control {
-                        Ok(ServeControl::Continue) => {}
-                        Ok(ServeControl::Closed) => return Some("对端结束会话".to_owned()),
-                        Err(error) if is_connection_closed(&error) => {
-                            return Some("连接断开".to_owned());
-                        }
-                        Err(error) => {
-                            self.error(&error);
-                            return Some(error.to_string());
-                        }
-                    }
-                    incoming = Box::pin(session.recv_message());
-                }
-                Wake::Inbound(result) => match *result {
-                    Ok(second) => self.reject_second_session(second).await,
-                    Err(error) => {
-                        if !matches!(error, TransportError::EndpointClosed) {
-                            self.error(&error);
-                        }
-                        return Some("端点已关闭".to_owned());
-                    }
-                },
-            }
-        }
+        self.run_session(session).await;
     }
 
     /// 当前已有会话时快速拒绝第二条入站连接，避免发起方长时间等待。

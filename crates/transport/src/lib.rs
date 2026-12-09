@@ -49,6 +49,10 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// 空闲上限：有保活后只负责尽快回收真正失联的连接（丢包 / 对端崩溃）。
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 控制流收件箱深度。读任务持续把帧搬进队列，上层可以安全取消
+/// `recv_message`（例如宿主在等待命令与消息之间 `select`），不会丢掉半条帧。
+const CONTROL_INBOX_DEPTH: usize = 4;
+
 /// 传输层错误。
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -298,7 +302,7 @@ impl PeerEndpoint {
 /// 一条已建立的 QUIC 连接。
 ///
 /// 控制流的收发保持打开：握手之后还可以继续交换消息（如配对确认）。
-/// 收发各用一把锁，发送不会阻断正在进行的接收。
+/// 发送用一把锁；接收由独立任务搬进收件箱，`recv_message` 可安全取消。
 pub struct Session {
     connection: Connection,
     local_device_id: DeviceId,
@@ -308,7 +312,7 @@ pub struct Session {
     peer_device_id: DeviceId,
     peer_public_key: Vec<u8>,
     send: tokio::sync::Mutex<Option<SendStream>>,
-    recv: tokio::sync::Mutex<Option<RecvStream>>,
+    recv: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Result<Msg>>>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -392,12 +396,18 @@ impl Session {
     }
 
     /// 在控制流上接收一条消息（握手完成后可用）。
+    ///
+    /// 帧由独立读任务搬进收件箱，抹掉 future 不会丢半条帧：上层可以在
+    /// 等待本地命令与等待对端消息之间自由 `select`，拿到命令后再开始一次
+    /// 阻塞式请求 / 响应交换。
     pub async fn recv_message(&self) -> Result<Msg> {
         let mut slot = self.recv.lock().await;
         let recv = slot
             .as_mut()
             .ok_or(TransportError::ControlChannelUnavailable)?;
-        read_message(recv).await
+        recv.recv()
+            .await
+            .ok_or(TransportError::ControlChannelUnavailable)?
     }
 
     /// 本端在这条连接上的角色（发起方 / 接收方）。
@@ -546,8 +556,11 @@ impl Session {
         }
 
         // 握手完成后控制流保持打开：配对等后续消息继续复用同一条双向流。
+        // 接收方向交给独立任务，`recv_message` 只从收件箱取消息。
+        let (inbox_tx, inbox_rx) = tokio::sync::mpsc::channel(CONTROL_INBOX_DEPTH);
+        tokio::spawn(read_control_messages(recv, inbox_tx));
         *self.send.lock().await = Some(send);
-        *self.recv.lock().await = Some(recv);
+        *self.recv.lock().await = Some(inbox_rx);
 
         Ok(SessionInfo {
             peer_device_id: self.peer_device_id,
@@ -611,6 +624,31 @@ fn peer_public_key(connection: &Connection) -> Result<(DeviceId, Vec<u8>)> {
     let spki = localsync_identity::spki_from_certificate(end_entity.as_ref())?;
     let device_id = localsync_identity::device_id_from_spki(&spki);
     Ok((device_id, spki))
+}
+
+/// 持续读取控制流并把消息放进收件箱；收到错误后投递一次再退出。
+async fn read_control_messages(
+    mut recv: RecvStream,
+    inbox: tokio::sync::mpsc::Sender<Result<Msg>>,
+) {
+    loop {
+        // 收件箱关闭（会话被丢弃）时立即退出，不能继续握着接收流把连接留在半开状态。
+        let result = tokio::select! {
+            () = inbox.closed() => break,
+            result = read_message(&mut recv) => result,
+        };
+        match result {
+            Ok(message) => {
+                if inbox.send(Ok(message)).await.is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let _ = inbox.send(Err(error)).await;
+                break;
+            }
+        }
+    }
 }
 
 async fn read_message(recv: &mut RecvStream) -> Result<Msg> {

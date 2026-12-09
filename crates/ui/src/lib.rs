@@ -314,8 +314,7 @@ struct UiState {
     /// 当前会话的对端展示名 / 地址，用于对话框关闭后恢复状态行。
     connected_name: Option<String>,
     connected_addr: Option<String>,
-    /// 当前会话是否由本端主动拨号；本地映射管理不依赖会话方向，
-    /// 仅预演 / 执行要求本端主动连接。
+    /// 当前会话是否由本端主动拨号；仅用于展示方向，不限制同步。
     outbound: bool,
     /// 待用户处理的入站配对请求；与主动配对的浮层互斥。
     pair_requests: Vec<PairRequestView>,
@@ -870,12 +869,6 @@ fn wire_callbacks(
         if st.connected_peer != Some(mapping.peer) {
             drop(st);
             window.set_status("请先连接该共享目录所属的设备".into());
-            window.set_status_error(true);
-            return;
-        }
-        if !st.outbound {
-            drop(st);
-            window.set_status("本次连接由对方发起；请在对方设备上开始同步".into());
             window.set_status_error(true);
             return;
         }
@@ -2550,7 +2543,7 @@ fn refresh_can_execute(window: &MainWindow, state: &UiState) {
     );
 }
 
-/// 预演结果可执行：冲突已全部选择、映射仍有效、会话是本端主动拨号。
+/// 预演结果可执行：冲突已全部选择、映射仍有效、会话仍连着同一设备。
 /// G3 删除确认不在这里拦截，由执行前的删除确认对话框负责。
 fn can_execute(state: &UiState) -> bool {
     state.preview.as_ref().is_some_and(|preview| {
@@ -2564,7 +2557,6 @@ fn can_execute(state: &UiState) -> bool {
                 mapping.mapping_id == preview.view.mapping_id
                     && mapping.accepted
                     && !mapping.grant_revoked
-                    && state.outbound
                     && state.connected_peer == Some(mapping.peer)
             })
     })
@@ -2702,10 +2694,9 @@ fn preview_commands(
 }
 
 fn can_preview(state: &UiState, mapping: &MappingView) -> bool {
-    // 只有主动拨号的会话可发起预演 / 执行；本地映射管理不受会话方向限制。
+    // 会话双向：入站与出站两侧都可预演 / 执行，只要求对端仍是当前会话。
     // 尚未选择本机目录的对端共享也可预演：首次点击时由 UI 隐式完成目录选择。
     !mapping.grant_revoked
-        && state.outbound
         && state.connected_peer == Some(mapping.peer)
         && !state.previewing
         && !state.syncing
@@ -2873,12 +2864,7 @@ fn trusted_rows(state: &UiState, now: i64) -> Vec<TrustedRow> {
                     ""
                 }
                 .into(),
-                hint: if connected && !state.outbound {
-                    "本次由对方发起；请在对方设备上开始同步"
-                } else {
-                    ""
-                }
-                .into(),
+                hint: "".into(),
             }
         })
         .collect();
@@ -5222,6 +5208,44 @@ mod tests {
             commands[0],
             HostCommand::SyncPreview { mapping_id: id, .. } if id == mapping_id
         ));
+    }
+
+    #[test]
+    fn inbound_session_can_preview_and_execute() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let ready = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.apply(connection_event(0xab, "laptop", false));
+        harness.select(ready.mapping_id);
+        assert!(!harness.state.outbound, "对端发起时必须标记为入站会话");
+        assert!(can_preview(&harness.state, &ready), "入站会话也必须能预演");
+
+        let counts = PreviewCounts {
+            total: 2,
+            same: 1,
+            remote_only: 1,
+            pulls: 1,
+            ..PreviewCounts::default()
+        };
+        harness.apply(preview_event(
+            ready.mapping_id,
+            counts,
+            vec![item(
+                "docs/a.txt",
+                PreviewClass::RemoteOnly,
+                PreviewAction::Pull,
+                None,
+                Some(2048),
+            )],
+            None,
+        ));
+        assert!(
+            harness.window.get_can_execute(),
+            "入站会话也必须能执行预演结果"
+        );
     }
 
     #[test]

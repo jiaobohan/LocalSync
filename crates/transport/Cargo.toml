@@ -14,7 +14,7 @@ quinn = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 socket2 = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

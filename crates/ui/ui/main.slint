@@ -859,12 +859,6 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.mobile && root.connected && !root.outbound : Rectangle {
-                height: 2px;
-                background: Theme.warning;
-                opacity: 0.4;
-            }
-
             // --------------------------------------------------------------
             // 页内通知：只提示需要用户处理的状态
             // --------------------------------------------------------------
