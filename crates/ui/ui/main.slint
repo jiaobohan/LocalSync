@@ -77,6 +77,12 @@ export struct ConflictRow {
     choice: int,
 }
 
+export struct DeleteRow {
+    path: string,
+    name: string,
+    parent: string,
+}
+
 export struct SummaryStat {
     value: string,
     label: string,
@@ -650,8 +656,23 @@ export component MainWindow inherits Window {
     // 严格删除。
     in property <bool> needs-delete-confirm: false;
     in property <bool> delete-dialog-open: false;
-    in property <string> delete-hint: "";
-    in property <[string]> delete-paths;
+    in property <int> delete-total: 0;
+    in property <string> delete-percent: "0%";
+    in property <string> delete-peer: "";
+    in property <string> delete-root: "";
+    in property <bool> delete-first-sync: false;
+    in property <[DeleteRow]> delete-paths;
+    private property <bool> delete-has-items: root.delete-paths.length > 0;
+    private property <int> delete-remaining: max(0, root.delete-total - root.delete-paths.length);
+    private property <length> delete-dialog-pad: root.short ? Theme.space-3 : Theme.space-4;
+    private property <length> delete-dialog-gap: Theme.space-2;
+    private property <length> delete-row-height: root.short ? 36px : 38px;
+    private property <length> delete-list-height: root.delete-has-items
+        ? min(root.delete-paths.length * root.delete-row-height, root.short ? 120px : 220px)
+        : 44px;
+    private property <length> delete-list-section-height: 24px + Theme.space-2 + root.delete-list-height;
+    private property <length> delete-direction-height: 62px;
+    private property <length> delete-summary-height: 44px;
 
     // 回收站。
     in property <[TrashRow]> trash;
@@ -2789,17 +2810,26 @@ export component MainWindow inherits Window {
         background: Theme.scrim;
         TouchArea { width: 100%; height: 100%; }
 
-        Rectangle {
+        delete-panel := Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(parent.width - 32px, 560px);
-            height: min(parent.height - 40px, 480px);
+            width: min(parent.width - 32px, 620px);
+            // 高度跟随内容：清单短时不撑出空白；内容超高时只滚动正文。
+            height: min(parent.height - 40px,
+                delete-header.preferred-height
+                + delete-body.preferred-height
+                + delete-footer.preferred-height
+                + 2 * root.delete-dialog-pad
+                + 2 * root.delete-dialog-gap);
             background: Theme.surface;
-            border-width: 2px;
-            border-color: Theme.danger;
+            border-width: 1px;
+            border-color: root.delete-has-items ? Theme.danger : Theme.border;
             border-radius: Theme.radius-lg;
+            clip: true;
 
             delete-focus := FocusScope {
+                width: 100%;
+                height: 100%;
                 init => { self.focus(); }
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
@@ -2809,57 +2839,338 @@ export component MainWindow inherits Window {
                     return reject;
                 }
 
-                VerticalBox {
-                    padding: Theme.dialog-padding;
-                    spacing: Theme.space-2;
+                delete-content := VerticalBox {
+                    padding: root.delete-dialog-pad;
+                    spacing: root.delete-dialog-gap;
 
-                    HorizontalBox {
+                    delete-header := HorizontalBox {
                         vertical-stretch: 0;
-                        spacing: Theme.space-2;
-                        Text {
-                            text: "确认删除";
-                            font-size: Theme.font-heading;
-                            font-weight: 600;
-                            color: Theme.text;
+                        spacing: Theme.space-3;
+
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: Theme.radius-md;
+                            background: root.delete-has-items ? Theme.danger-soft : Theme.accent-soft;
+                            Icon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: root.delete-has-items ? "trash" : "shield";
+                                size: 20px;
+                                color: root.delete-has-items ? Theme.danger : Theme.accent;
+                            }
+                        }
+
+                        VerticalBox {
                             horizontal-stretch: 1;
-                            overflow: elide;
+                            alignment: center;
+                            spacing: 2px;
+
+                            HorizontalBox {
+                                spacing: Theme.space-2;
+
+                                Text {
+                                    text: root.delete-has-items ? "确认删除" : "确认同步方向";
+                                    font-size: Theme.font-heading;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if root.delete-has-items : Badge {
+                                    text: "危险";
+                                    tone: 4;
+                                    cross-axis-self-alignment: center;
+                                }
+                                if !root.delete-has-items && root.delete-first-sync : Badge {
+                                    text: "首次镜像";
+                                    tone: 3;
+                                    cross-axis-self-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+
+                            Text {
+                                text: root.delete-first-sync
+                                    ? "首次镜像同步：请核对来源、目标与删除清单。"
+                                    : root.delete-has-items
+                                        ? "镜像模式会移除本机多出的条目，删除前先移入回收站。"
+                                        : "本次没有待删除条目，只需确认同步方向。";
+                                font-size: Theme.font-caption;
+                                color: root.delete-first-sync ? Theme.warning : Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
                         }
-                        Badge {
-                            text: "危险";
-                            tone: 4;
-                        }
-                    }
-                    Text {
-                        text: root.delete-hint;
-                        vertical-stretch: 0;
-                        font-size: Theme.font-small;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "以下条目先移入回收站，再从共享目录删除；取消则不写入。";
-                        vertical-stretch: 0;
-                        font-size: Theme.font-caption;
-                        color: Theme.danger;
-                        wrap: word-wrap;
                     }
 
-                    if root.delete-paths.length > 0 : ListView {
+                    // 正文整块共享一个滚动条：短窗口下方向与清单一起滚动，
+                    // 标题与操作按钮始终留在面板内。
+                    ScrollView {
                         vertical-stretch: 1;
-                        for path in root.delete-paths : Rectangle {
-                            min-height: 30px;
-                            Text {
-                                width: 100%;
-                                text: path;
-                                font-size: Theme.font-small;
-                                color: Theme.text;
-                                horizontal-alignment: left;
-                                overflow: elide;
-                                    Tooltip {
-                                    VerticalBox {
+                        content-width: self.width;
+
+                        delete-body := VerticalBox {
+                            width: 100%;
+                            // 右侧留出滚动条槽位，清单行不被滚动条压住。
+                            padding-right: Theme.space-1;
+                            spacing: root.delete-dialog-gap;
+
+                            // 方向卡片：来源 / 目标各占一行，长路径用 tooltip 补全。
+                            delete-direction := Rectangle {
+                                height: root.delete-direction-height;
+                                vertical-stretch: 0;
+                                background: Theme.surface-muted;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: Theme.radius-md;
+
+                                VerticalBox {
+                                    padding: Theme.space-2;
+                                    spacing: Theme.space-1;
+
+                                    HorizontalBox {
+                                        height: 20px;
+                                        spacing: Theme.space-2;
+                                        cross-axis-alignment: center;
                                         Text {
-                                            text: path;
+                                            text: "来源";
+                                            width: 32px;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                        Icon {
+                                            name: "device";
+                                            size: 14px;
+                                            color: Theme.text-secondary;
+                                            cross-axis-self-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.delete-peer == "" ? "对端" : root.delete-peer + " 的共享目录";
+                                            horizontal-stretch: 1;
+                                            font-size: Theme.font-small;
                                             color: Theme.text;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        height: 20px;
+                                        spacing: Theme.space-2;
+                                        cross-axis-alignment: center;
+                                        Text {
+                                            text: "目标";
+                                            width: 32px;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                        Icon {
+                                            name: "folder";
+                                            size: 14px;
+                                            color: Theme.text-secondary;
+                                            cross-axis-self-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.delete-root == "" ? "（未选择目录）" : root.delete-root;
+                                            horizontal-stretch: 1;
+                                            font-size: Theme.font-small;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                            Tooltip {
+                                                VerticalBox {
+                                                    Text {
+                                                        text: root.delete-root;
+                                                        color: Theme.text;
+                                                        font-size: Theme.font-small;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 统计条压成一行：待删数量、占比、保留数量，不另占卡片高度。
+                            if !root.short && !root.compact : delete-stats := Rectangle {
+                                vertical-stretch: 0;
+                                height: root.delete-summary-height;
+                                background: root.delete-has-items ? Theme.danger-soft : Theme.surface-muted;
+                                border-radius: Theme.radius-md;
+
+                                HorizontalBox {
+                                    padding-left: Theme.space-3;
+                                    padding-right: Theme.space-3;
+                                    spacing: Theme.space-2;
+
+                                    Text {
+                                        text: "\{root.delete-paths.length}";
+                                        font-size: Theme.font-title;
+                                        font-weight: 600;
+                                        color: root.delete-has-items ? Theme.danger : Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "项待删除";
+                                        font-size: Theme.font-caption;
+                                        color: root.delete-has-items ? Theme.danger : Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 1px;
+                                        height: 18px;
+                                        background: Theme.border;
+                                        cross-axis-self-alignment: center;
+                                    }
+                                    Text {
+                                        text: "占本机 \{root.delete-total} 项的 \{root.delete-percent}";
+                                        horizontal-stretch: 1;
+                                        font-size: Theme.font-small;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 1px;
+                                        height: 18px;
+                                        background: Theme.border;
+                                        cross-axis-self-alignment: center;
+                                    }
+                                    Text {
+                                        text: "保留 \{root.delete-remaining} 项";
+                                        font-size: Theme.font-small;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            delete-list-section := VerticalBox {
+                                height: root.delete-list-section-height;
+                                vertical-stretch: 0;
+                                spacing: Theme.space-2;
+
+                                HorizontalBox {
+                                    height: 24px;
+                                    spacing: Theme.space-2;
+                                    Text {
+                                        text: root.delete-has-items ? "删除清单" : "同步范围";
+                                        font-size: Theme.font-title;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.delete-has-items : Badge {
+                                        text: "\{root.delete-paths.length}";
+                                        tone: 4;
+                                        cross-axis-self-alignment: center;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if root.delete-has-items : Text {
+                                        text: root.short || root.compact
+                                            ? "占本机 \{root.delete-percent} · 保留 \{root.delete-remaining} 项"
+                                            : "删除前先移入回收站";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if !root.delete-has-items : Text {
+                                        text: "保留 \{root.delete-remaining} 项";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                // 清单与「无待删项」共用同一个容器高度，隐藏分支不再占位。
+                                Rectangle {
+                                    height: root.delete-has-items ? root.delete-list-height : 44px;
+                                    background: root.delete-has-items ? Theme.surface : Theme.success-soft;
+                                    border-width: 1px;
+                                    border-color: root.delete-has-items ? Theme.border : Theme.success;
+                                    border-radius: Theme.radius-md;
+                                    clip: true;
+
+                                    if root.delete-has-items : ListView {
+                                        width: 100%;
+                                        height: 100%;
+                                        min-height: 0px;
+                                        for row[index] in root.delete-paths : Rectangle {
+                                            height: root.delete-row-height;
+                                            background: Math.mod(index, 2) == 0 ? Theme.surface-muted : Theme.surface;
+
+                                            HorizontalBox {
+                                                padding-left: Theme.space-3;
+                                                padding-right: Theme.space-3;
+                                                spacing: Theme.space-2;
+                                                cross-axis-alignment: center;
+
+                                                Icon {
+                                                    name: "file";
+                                                    size: 14px;
+                                                    color: Theme.text-muted;
+                                                    cross-axis-self-alignment: center;
+                                                }
+
+                                                VerticalBox {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 0px;
+                                                    Text {
+                                                        text: row.name;
+                                                        font-size: Theme.font-small;
+                                                        color: Theme.text;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                        Tooltip {
+                                                            VerticalBox {
+                                                                Text {
+                                                                    text: row.path;
+                                                                    color: Theme.text;
+                                                                    font-size: Theme.font-small;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if row.parent != "" : Text {
+                                                        text: row.parent;
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-muted;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            if index < root.delete-paths.length - 1 : Rectangle {
+                                                y: root.delete-row-height - 1px;
+                                                height: 1px;
+                                                background: Theme.border;
+                                            }
+                                        }
+                                    }
+
+                                    if !root.delete-has-items : HorizontalBox {
+                                        height: 100%;
+                                        padding-left: Theme.space-3;
+                                        padding-right: Theme.space-3;
+                                        spacing: Theme.space-2;
+                                        Icon {
+                                            name: "check";
+                                            size: 16px;
+                                            color: Theme.success;
+                                            cross-axis-self-alignment: center;
+                                        }
+                                        Text {
+                                            text: "本次没有待删除条目；确认后开始同步。";
+                                            horizontal-stretch: 1;
+                                            font-size: Theme.font-small;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                            vertical-alignment: center;
                                         }
                                     }
                                 }
@@ -2867,17 +3178,38 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    HorizontalBox {
-                        alignment: end;
+                    delete-footer := HorizontalBox {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
+
+                        if !root.compact : HorizontalBox {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space-1;
+                            Icon {
+                                name: "shield";
+                                size: 14px;
+                                color: Theme.text-muted;
+                                cross-axis-self-alignment: center;
+                            }
+                            Text {
+                                text: "取消不会修改任何文件；删除项可从回收站恢复。";
+                                horizontal-stretch: 1;
+                                font-size: Theme.font-caption;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.compact : Rectangle { horizontal-stretch: 1; }
+
                         AppButton {
                             text: "取消";
                             clicked => { root.delete-dialog-cancel(); }
                         }
                         AppButton {
-                            text: "移入回收站并同步";
-                            danger: true;
+                            text: root.delete-has-items ? "移入回收站并同步" : "开始同步";
+                            danger: root.delete-has-items;
+                            primary: !root.delete-has-items;
                             clicked => { root.delete-dialog-confirm(); }
                         }
                     }

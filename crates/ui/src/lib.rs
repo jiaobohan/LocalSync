@@ -38,8 +38,8 @@ mod generated {
 }
 
 use generated::{
-    ConflictRow, DirRow, MainWindow, MappingRow, PairRequestRow, PeerRow, PreviewRow, SummaryStat,
-    TrashRow, TrustedRow,
+    ConflictRow, DeleteRow, DirRow, MainWindow, MappingRow, PairRequestRow, PeerRow, PreviewRow,
+    SummaryStat, TrashRow, TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
@@ -391,7 +391,7 @@ struct Models {
     trusted_names: Rc<VecModel<SharedString>>,
     trash: Rc<VecModel<TrashRow>>,
     conflicts: Rc<VecModel<ConflictRow>>,
-    delete_paths: Rc<VecModel<SharedString>>,
+    delete_paths: Rc<VecModel<DeleteRow>>,
     summary_stats: Rc<VecModel<SummaryStat>>,
     picker_entries: Rc<VecModel<DirRow>>,
     preview_filters: Rc<VecModel<SharedString>>,
@@ -2679,23 +2679,58 @@ fn open_delete_dialog(
             || "（未选择目录）".to_owned(),
             |root| root.display().to_string(),
         );
-    let mut hint = format!(
-        "将从 {peer} 的共享目录同步到本机 {root}；镜像模式会删除本机多出的 {} 项。",
-        confirmation.deletions.len()
-    );
-    if confirmation.first_strict_sync {
-        hint.push_str(" 这是该共享目录的首次镜像同步。");
-    }
-    hint.push_str(" 删除前旧版本会先进入回收站。");
     models.delete_paths.set_vec(
         confirmation
             .deletions
             .iter()
-            .map(|path| SharedString::from(path.display().to_string()))
+            .map(|path| delete_row(path))
             .collect::<Vec<_>>(),
     );
-    window.set_delete_hint(hint.into());
+    window.set_delete_total(i32::try_from(confirmation.total_entries).unwrap_or(i32::MAX));
+    window.set_delete_percent(
+        delete_percent(confirmation.deletions.len(), confirmation.total_entries).into(),
+    );
+    window.set_delete_peer(peer.into());
+    window.set_delete_root(root.into());
+    window.set_delete_first_sync(confirmation.first_strict_sync);
     window.set_delete_dialog_open(true);
+}
+
+/// 删除清单的一行：文件名与父目录分开，避免长路径只能整行省略。
+fn delete_row(path: &std::path::Path) -> DeleteRow {
+    let full = path.display().to_string();
+    let name = path
+        .file_name()
+        .map_or_else(|| full.clone(), |name| name.to_string_lossy().into_owned());
+    let parent = path.parent().map_or_else(String::new, |parent| {
+        if parent.as_os_str().is_empty() {
+            String::new()
+        } else {
+            parent.display().to_string()
+        }
+    });
+    DeleteRow {
+        path: full.into(),
+        name: name.into(),
+        parent: parent.into(),
+    }
+}
+
+/// 待删占比：`0` 只用于确实没有待删项；有删除但不足 1% 时显示 `<1%`。
+fn delete_percent(deletions: usize, total_entries: usize) -> String {
+    if total_entries == 0 {
+        return "0%".to_owned();
+    }
+    let percent = deletions
+        .saturating_mul(100)
+        .checked_div(total_entries)
+        .unwrap_or(0)
+        .min(100);
+    if deletions > 0 && percent == 0 {
+        "<1%".to_owned()
+    } else {
+        format!("{percent}%")
+    }
 }
 
 fn request_trash(
@@ -5698,8 +5733,27 @@ mod tests {
             &harness.models,
         );
         assert!(harness.window.get_delete_dialog_open());
-        assert!(harness.window.get_delete_hint().contains("首次镜像同步"));
+        assert!(harness.window.get_delete_first_sync());
+        assert_eq!(harness.window.get_delete_total(), 2);
+        assert_eq!(harness.window.get_delete_percent(), "50%");
+        assert_eq!(harness.window.get_delete_peer(), "laptop");
+        assert_eq!(harness.window.get_delete_root(), "D:/sync/docs");
         assert_eq!(harness.models.delete_paths.row_count(), 1);
+        let row = harness.models.delete_paths.row_data(0).unwrap();
+        assert_eq!(row.name, "old.txt");
+        assert_eq!(row.parent, "docs");
+
+        // 首次严格同步但零待删项：仍确认方向，清单区明确显示「没有待删除条目」。
+        let empty = DeletePreviewView {
+            deletions: Vec::new(),
+            total_entries: 12,
+            first_strict_sync: true,
+        };
+        open_delete_dialog(&harness.window, &harness.state, &empty, &harness.models);
+        assert!(harness.window.get_delete_dialog_open());
+        assert_eq!(harness.models.delete_paths.row_count(), 0);
+        assert_eq!(harness.window.get_delete_percent(), "0%");
+        assert_eq!(harness.window.get_delete_total(), 12);
     }
 
     #[test]
@@ -6516,6 +6570,27 @@ mod tests {
     }
 
     #[test]
+    fn delete_rows_split_parent_and_name() {
+        let row = delete_row(Path::new("docs/archive/2025/plan.md"));
+        assert_eq!(row.path, "docs/archive/2025/plan.md");
+        assert_eq!(row.name, "plan.md");
+        assert_eq!(row.parent, "docs/archive/2025");
+
+        let row = delete_row(Path::new("top.txt"));
+        assert_eq!(row.name, "top.txt");
+        assert_eq!(row.parent, "");
+    }
+
+    #[test]
+    fn delete_percent_handles_zero_and_small_shares() {
+        assert_eq!(delete_percent(0, 0), "0%");
+        assert_eq!(delete_percent(0, 12), "0%");
+        assert_eq!(delete_percent(2, 12), "16%");
+        assert_eq!(delete_percent(1, 1000), "<1%");
+        assert_eq!(delete_percent(20, 12), "100%");
+    }
+
+    #[test]
     fn parse_mapping_id_roundtrips_hex() {
         let id = MappingId::from_bytes([0xab; 16]);
         assert_eq!(parse_mapping_id(&id.to_hex()), Some(id));
@@ -7144,6 +7219,35 @@ mod tests {
             640.0,
             420.0,
         );
+        let empty_confirmation = DeletePreviewView {
+            deletions: Vec::new(),
+            total_entries: 12,
+            first_strict_sync: true,
+        };
+        open_delete_dialog(
+            &deletes.window,
+            &deletes.state,
+            &empty_confirmation,
+            &deletes.models,
+        );
+        deletes.snapshot(
+            &out.join("m7e-delete-confirm-empty-900x600.png"),
+            900.0,
+            600.0,
+        );
+        deletes.window.set_mobile(true);
+        open_delete_dialog(
+            &deletes.window,
+            &deletes.state,
+            &confirmation,
+            &deletes.models,
+        );
+        deletes.snapshot(
+            &out.join("m7e-delete-confirm-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+        deletes.window.set_mobile(false);
 
         // M7e：回收站页签。
         let mut trash = Harness::new();
