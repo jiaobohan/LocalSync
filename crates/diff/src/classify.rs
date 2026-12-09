@@ -2,10 +2,12 @@
 //!
 //! 规格：`doc/StateMachine.md` 第二节。比较纪律：
 //!
-//! - **内容是否相同只由 `hash` 裁决**，`size` 参与分类但不参与"内容相同"的最终裁决
+//! - **默认口径下内容是否相同只由 `hash` 裁决**，`size` 参与分类但不参与"内容相同"的最终裁决
 //!   （`size` 不同必然 `hash` 不同，所以先比 `size` 只是等价的快速路径）；
 //! - `mtime_ns` **不参与** 分类，也不参与本地缓存命中（`fs` 要求 size + mtime 完全一致）；
-//! - 目录没有 `hash`：目录之间只要 `kind` / `size` 相同即视为一致，内容差异由子项驱动。
+//! - 目录没有 `hash`：目录之间只要 `kind` / `size` 相同即视为一致，内容差异由子项驱动；
+//! - [`CompareMode::NameOnly`] 是界面上"按名称判断变化"的低成本口径：同路径且同类型即一致，
+//!   不比较大小 / 哈希；它不写基线，也不用于同步后内容级校验。
 
 use localsync_proto::{Digest, ManifestEntry};
 
@@ -55,7 +57,20 @@ pub enum DiffClass {
     PathCollision,
 }
 
-/// 判定一条路径的差异类。
+/// 判等口径。
+///
+/// `Hash` 是默认口径，也是唯一允许写基线的口径：[`DiffClass::Same`] 意味着内容已核对。
+/// `NameOnly` 是界面上「按名称判断变化」的按次开关：同路径且同类型即视为一致，
+/// 不比较大小与哈希；它不产生基线，因此不会把未经核对的内容当成下一轮的"一致版本"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareMode {
+    /// 类型、大小、哈希都要相同（默认）。
+    Hash,
+    /// 同路径且同类型即相同，不校验内容。
+    NameOnly,
+}
+
+/// 判定一条路径的差异类（默认 [`CompareMode::Hash`] 口径）。
 ///
 /// `(None, None)` 按规格返回 [`DiffClass::Same`]：两侧都没有条目，不参与动作。
 #[must_use]
@@ -64,6 +79,20 @@ pub fn classify(
     remote: Option<&ManifestEntry>,
     baseline: Option<&Baseline>,
 ) -> DiffClass {
+    classify_with(local, remote, baseline, CompareMode::Hash)
+}
+
+/// 按指定口径判定差异类。
+///
+/// `NameOnly` 只把"两侧都存在且类型相同"归为 [`DiffClass::Same`]；只有一侧存在与类型变化
+/// 仍走原规则（新增 / 删除 / 类型冲突），基线也只在需要归属时读取。
+#[must_use]
+pub fn classify_with(
+    local: Option<&ManifestEntry>,
+    remote: Option<&ManifestEntry>,
+    baseline: Option<&Baseline>,
+    compare: CompareMode,
+) -> DiffClass {
     let (local, remote) = match (local, remote) {
         (None, None) => return DiffClass::Same,
         (None, Some(_)) => return DiffClass::RemoteOnly,
@@ -71,7 +100,12 @@ pub fn classify(
         (Some(local), Some(remote)) => (local, remote),
     };
 
-    if same_content(local, remote) {
+    let same = match compare {
+        CompareMode::Hash => same_content(local, remote),
+        // 类型不同（文件 ↔ 目录）不静默视为一致，交给 `attribute` 落冲突。
+        CompareMode::NameOnly => local.kind == remote.kind,
+    };
+    if same {
         return DiffClass::Same;
     }
 
@@ -246,5 +280,57 @@ mod tests {
         assert_eq!(classify(Some(&local), Some(&remote), None), DiffClass::Same);
         remote.mtime_ns = 42;
         assert_eq!(classify(Some(&local), Some(&remote), None), DiffClass::Same);
+    }
+
+    #[test]
+    fn name_only_treats_same_path_and_kind_as_same() {
+        // 同大小不同内容、无基线：默认口径是冲突，按名称口径是一致。
+        let local = file("a", 3, 1);
+        let remote = file("a", 3, 2);
+        assert_eq!(
+            classify(Some(&local), Some(&remote), None),
+            DiffClass::Different(ChangeSide::Both)
+        );
+        assert_eq!(
+            classify_with(Some(&local), Some(&remote), None, CompareMode::NameOnly),
+            DiffClass::Same
+        );
+    }
+
+    #[test]
+    fn name_only_ignores_size_and_pending_baseline() {
+        let local = file("a", 3, 1);
+        let remote = file("a", 99, 2);
+        let mut base = baseline(1, 3);
+        base.pending = true;
+        assert_eq!(
+            classify_with(
+                Some(&local),
+                Some(&remote),
+                Some(&base),
+                CompareMode::NameOnly
+            ),
+            DiffClass::Same
+        );
+    }
+
+    #[test]
+    fn name_only_keeps_one_side_and_kind_change_rules() {
+        let local = file("a", 3, 1);
+        let remote = file("a", 3, 2);
+        assert_eq!(
+            classify_with(None, Some(&remote), None, CompareMode::NameOnly),
+            DiffClass::RemoteOnly
+        );
+        assert_eq!(
+            classify_with(Some(&local), None, None, CompareMode::NameOnly),
+            DiffClass::LocalOnly
+        );
+        let dir = ManifestEntry::dir(PathBytes::from_utf8("a").unwrap(), 0);
+        assert_eq!(
+            classify_with(Some(&local), Some(&dir), None, CompareMode::NameOnly),
+            DiffClass::Different(ChangeSide::Both),
+            "文件 ↔ 目录不可按名称视为一致"
+        );
     }
 }

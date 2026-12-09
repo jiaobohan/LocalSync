@@ -17,7 +17,7 @@ use std::{
 };
 
 use localsync_diff::ConflictChoice;
-use localsync_engine::{Engine, EngineError, SyncTerminal, generate_session_id};
+use localsync_engine::{CompareMode, Engine, EngineError, SyncTerminal, generate_session_id};
 use localsync_identity::Identity;
 use localsync_platform as platform;
 use localsync_proto::{Capabilities, DeviceId, MappingId, PathBytes, PathKey, PeerName, SyncMode};
@@ -390,4 +390,57 @@ async fn loose_preview_never_deletes_and_needs_no_confirmation() {
     assert_eq!(summary.terminal, SyncTerminal::Consistent);
     assert!(target.exists("local.txt"));
     assert_eq!(target.read("remote.txt"), b"from source");
+}
+
+/// 「按名称判断变化」：同路径同类型即一致，不拉取、不写基线；切回哈希口径后
+/// 内容差异仍然可见（按名称口径不会把未核对的内容写成"一致版本"）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn name_only_preview_skips_content_and_never_writes_a_baseline() {
+    let (source, target, mut engine, mapping, session) = setup().await;
+    // 同大小、不同内容：默认口径是冲突，按名称口径是一致。
+    source.write("note.txt", b"source version");
+    target.write("note.txt", b"local version!");
+
+    let prepared = engine
+        .prepare_sync_with(&session, mapping, SyncMode::Loose, CompareMode::NameOnly)
+        .await
+        .unwrap();
+    let summary = prepared.plan_summary();
+    assert_eq!(summary.same, 1);
+    assert_eq!(summary.different, 0);
+    assert_eq!(summary.conflicts, 0);
+    assert_eq!(summary.pulls, 0);
+    assert_eq!(prepared.compare, CompareMode::NameOnly);
+
+    let mut progress = |_| {};
+    let summary = engine
+        .execute_sync(
+            &session,
+            prepared,
+            &HashMap::new(),
+            None,
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.pulled_files, 0);
+    assert_eq!(summary.terminal, SyncTerminal::Consistent);
+    assert_eq!(target.read("note.txt"), b"local version!");
+    assert!(
+        engine
+            .store()
+            .baseline(mapping, key("note.txt").as_bytes())
+            .unwrap()
+            .is_none(),
+        "按名称口径不得写基线"
+    );
+
+    // 切回哈希口径：没有基线 + 内容不同 → 冲突，证明统计口径没有被污染。
+    let prepared = engine
+        .prepare_sync(&session, mapping, SyncMode::Loose)
+        .await
+        .unwrap();
+    assert_eq!(prepared.plan_summary().conflicts, 1);
+    assert_eq!(prepared.compare, CompareMode::Hash);
 }

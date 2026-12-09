@@ -2,11 +2,11 @@
 //!
 //! 规格：`doc/StateMachine.md` 第二、三节。
 //!
-//! 折叠碰撞的判定是**单点**的：同一归一化键下出现两条及以上**内容不同**的条目
+//! 折叠碰撞的判定是**单点**的：同一归一化键下出现两条及以上**不可视为同一个文件**的条目
 //! （不论来自本机还是源端）即整键标记 `PathCollision`，跳过本轮回合并上报 `Fault`，
 //! 绝不按“先到先得”合并。
 //!
-//! 例外：同一键下**跨侧各只有一条**且内容完全一致（`kind` / `size` / `hash` 相同）时，
+//! 例外：同一键下**跨侧各只有一条**且判等时（`Hash` 口径：内容完全一致；`NameOnly` 口径：类型相同），
 //! 它们只是同一个文件的路径写法变体（大小写、尾随点等），按 `Same` 处理，
 //! 不产生冲突、不拉取、不覆盖。
 
@@ -14,7 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use localsync_proto::{ManifestEntry, PathBytes, PathKey, PathStyle, SyncMode};
 
-use crate::{Action, Baseline, ConflictChoice, DiffClass, classify, plan as decide, same_content};
+use crate::{
+    Action, Baseline, CompareMode, ConflictChoice, DiffClass, classify_with, plan as decide,
+    same_content,
+};
 
 /// 一处折叠碰撞：同一归一化键下的所有原始路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +96,7 @@ impl MappingPlan {
     }
 }
 
-/// 合并、分类并生成计划。
+/// 合并、分类并生成计划（默认 [`CompareMode::Hash`] 口径）。
 ///
 /// - `baseline` / `choices` 按归一化键查询，缺失即"无基线" / "未决策"；
 /// - `style` 决定归一化键，调用方从 `platform::path_style()` 取得；
@@ -104,6 +107,30 @@ pub fn plan_mapping(
     baseline: impl Fn(&PathKey) -> Option<Baseline>,
     style: PathStyle,
     mode: SyncMode,
+    choices: impl Fn(&PathKey) -> Option<ConflictChoice>,
+) -> MappingPlan {
+    plan_mapping_with(
+        local,
+        remote,
+        baseline,
+        style,
+        mode,
+        CompareMode::Hash,
+        choices,
+    )
+}
+
+/// 与 [`plan_mapping`] 相同，但由 `compare` 决定"双方都有"条目的判等口径。
+///
+/// `NameOnly` 下同键跨侧各一条且类型相同的条目按 `Same` 处理（不比较大小 / 哈希），
+/// 同侧重复与其它键冲突仍按碰撞跳过。
+pub fn plan_mapping_with(
+    local: &[ManifestEntry],
+    remote: &[ManifestEntry],
+    baseline: impl Fn(&PathKey) -> Option<Baseline>,
+    style: PathStyle,
+    mode: SyncMode,
+    compare: CompareMode,
     choices: impl Fn(&PathKey) -> Option<ConflictChoice>,
 ) -> MappingPlan {
     let local_index = group_by_key(local, style);
@@ -124,13 +151,17 @@ pub fn plan_mapping(
                 .entry(entry.path.as_bytes().to_vec())
                 .or_insert_with(|| entry.path.clone());
         }
-        // 碰撞条件：同一键下出现两条及以上条目。跨侧各一条且内容完全一致时，
-        // 只是路径写法不同（大小写、尾随点等），是同一个文件：按 Same 处理，
-        // 不拉取、不覆盖、不显示冲突。其余情况（内容不同、同一侧重复出现）
+        // 碰撞条件：同一键下出现两条及以上条目。跨侧各一条且判等时（`Hash`：内容完全
+        // 一致；`NameOnly`：类型相同），只是同一个文件的路径写法不同（大小写、尾随点等），
+        // 按 Same 处理，不拉取、不覆盖、不显示冲突。其余情况（内容不同、同一侧重复出现）
         // 保持碰撞：宁可跳过，也不按“先到先得”合并。
-        let cross_side_identical =
-            locals.len() == 1 && remotes.len() == 1 && same_content(locals[0], remotes[0]);
-        if (paths.len() > 1 || locals.len() > 1 || remotes.len() > 1) && !cross_side_identical {
+        let cross_side_same = locals.len() == 1
+            && remotes.len() == 1
+            && match compare {
+                CompareMode::Hash => same_content(locals[0], remotes[0]),
+                CompareMode::NameOnly => locals[0].kind == remotes[0].kind,
+            };
+        if (paths.len() > 1 || locals.len() > 1 || remotes.len() > 1) && !cross_side_same {
             let collision = Collision {
                 key: key.clone(),
                 paths: paths.into_values().collect(),
@@ -150,10 +181,11 @@ pub fn plan_mapping(
 
         let local_entry = locals.first().map(|entry| (*entry).clone());
         let remote_entry = remotes.first().map(|entry| (*entry).clone());
-        let class = classify(
+        let class = classify_with(
             local_entry.as_ref(),
             remote_entry.as_ref(),
             baseline(&key).as_ref(),
+            compare,
         );
         let action = decide(class, mode, choices(&key));
         mapping_plan.summary.total += 1;
@@ -448,5 +480,79 @@ mod tests {
         let plan = plan_for(&[file("a", 1, 1), file("a", 2, 2)], &[]);
         assert_eq!(plan.collisions.len(), 1);
         assert_eq!(plan.collisions[0].paths.len(), 1);
+    }
+
+    #[test]
+    fn name_only_treats_path_variants_as_the_same_file() {
+        // 大小写不同、内容也不同：哈希口径是碰撞，按名称口径是一致（不拉取、不覆盖）。
+        let plan = plan_mapping_with(
+            &[file("A.txt", 1, 1)],
+            &[file("a.txt", 2, 2)],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Strict,
+            CompareMode::NameOnly,
+            |_| None,
+        );
+        assert!(plan.collisions.is_empty());
+        assert_eq!(plan.summary.same, 1);
+        assert_eq!(plan.summary.different, 0);
+        assert_eq!(plan.summary.pulls, 0);
+        assert_eq!(plan.summary.trashes, 0);
+        assert_eq!(plan.items[0].class, DiffClass::Same);
+        assert_eq!(plan.items[0].action, Action::Skip);
+        assert_eq!(
+            plan.items[0]
+                .local
+                .as_ref()
+                .map(|entry| entry.path.display_lossy()),
+            Some("A.txt".to_owned()),
+            "本机路径写法保持不变"
+        );
+    }
+
+    #[test]
+    fn name_only_keeps_type_change_and_one_side_rules() {
+        // 类型变化仍是冲突，不会被按名称视为一致。
+        let plan = plan_mapping_with(
+            &[file("node", 1, 1)],
+            &[dir("node")],
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Loose,
+            CompareMode::NameOnly,
+            |_| None,
+        );
+        assert_eq!(plan.summary.conflicts, 1);
+        assert_eq!(plan.summary.same, 0);
+
+        // 只有一侧存在：严格模式仍删除，按名称比较不保护“仅本机存在”的文件。
+        let plan = plan_mapping_with(
+            &[file("local.txt", 1, 1)],
+            &[],
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Strict,
+            CompareMode::NameOnly,
+            |_| None,
+        );
+        assert_eq!(plan.summary.local_only, 1);
+        assert_eq!(plan.summary.trashes, 1);
+    }
+
+    #[test]
+    fn name_only_keeps_duplicates_on_one_side_as_collisions() {
+        // 同一侧出现两条同键路径（损坏输入 / 无法确定舍取）仍按碰撞跳过。
+        let plan = plan_mapping_with(
+            &[file("A.txt", 1, 1), file("a.txt", 2, 2)],
+            &[file("A.txt", 3, 3)],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Loose,
+            CompareMode::NameOnly,
+            |_| None,
+        );
+        assert_eq!(plan.collisions.len(), 1);
+        assert_eq!(plan.summary.conflicts, 0);
     }
 }

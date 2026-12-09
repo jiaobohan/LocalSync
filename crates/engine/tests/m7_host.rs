@@ -13,8 +13,8 @@ use std::{
 };
 
 use localsync_engine::{
-    ConflictChoice, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget, MappingView,
-    PreviewClass, SyncTerminalView,
+    CompareMode, ConflictChoice, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
+    MappingView, PreviewClass, SyncTerminalView,
 };
 use localsync_proto::{Bye, ByeReason, Msg, PeerName, SyncMode};
 
@@ -193,6 +193,7 @@ async fn hosts_pair_and_sync_over_the_channel() {
     b.send(HostCommand::SyncPreview {
         mapping_id,
         mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
     });
     let event = wait_for(&mut b, "B 的预演", |event| {
         matches!(event, HostEvent::Preview(_))
@@ -230,6 +231,7 @@ async fn hosts_pair_and_sync_over_the_channel() {
     b.send(HostCommand::SyncPreview {
         mapping_id,
         mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
     });
     let event = wait_for(&mut b, "B 的第二次预演", |event| {
         matches!(event, HostEvent::Preview(_))
@@ -335,6 +337,7 @@ async fn inbound_side_can_preview_and_execute_over_the_same_session() {
     b.send(HostCommand::SyncPreview {
         mapping_id,
         mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
     });
     let event = wait_for(&mut b, "B 的入站预演", |event| {
         matches!(event, HostEvent::Preview(_))
@@ -723,6 +726,7 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     b.send(HostCommand::SyncPreview {
         mapping_id,
         mode: SyncMode::Strict,
+        compare: CompareMode::Hash,
     });
     let event = wait_for(&mut b, "B 的严格预演", |event| {
         matches!(event, HostEvent::Preview(_))
@@ -954,10 +958,29 @@ async fn conflict_choices_round_trip_through_the_channel() {
     fs::write(a_root.join("remote.txt"), b"from source").unwrap();
     fs::write(b_root.join("conflict.txt"), b"local version").unwrap();
 
+    // 按名称比较：同名同路径视为一致，冲突数为 0；该口径随命令透传到预演结果。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::NameOnly,
+    });
+    let event = wait_for(&mut b, "按名称预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert_eq!(preview.compare, CompareMode::NameOnly);
+    assert_eq!(preview.counts.conflicts, 0);
+    assert_eq!(preview.counts.same, 1);
+    assert_eq!(preview.counts.pulls, 1);
+
     // 预演给出冲突项与可回传的归一化键。
     b.send(HostCommand::SyncPreview {
         mapping_id,
         mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
     });
     let event = wait_for(&mut b, "冲突预演", |event| {
         matches!(event, HostEvent::Preview(_))

@@ -8,7 +8,7 @@
 import { VerticalBox, HorizontalBox, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import {
     AppButton, Badge, BrandMark, Card, ClickableCard, DialogShell, Divider, EmptyState,
-    FieldLabel, Icon, NavTab, Notice, PageHeader, Segmented, SideNavItem, StatChip,
+    FieldLabel, Icon, NavTab, Notice, PageHeader, Segmented, SideNavItem, StatChip, SwitchRow,
 } from "components.slint";
 import { Theme } from "theme.slint";
 
@@ -579,6 +579,8 @@ export component MainWindow inherits Window {
     in property <bool> selected-revoked: false;
     in property <bool> selected-can-preview: false;
     in-out property <int> sync-mode-index: 0;
+    // 按名称比较：同名同路径即视为一致，不校验内容；按次生效、默认关闭。
+    in-out property <bool> name-only-compare: false;
     in property <bool> previewing: false;
     out property <bool> dark-theme: Palette.color-scheme == ColorScheme.dark;
 
@@ -1722,9 +1724,19 @@ export component MainWindow inherits Window {
                                 }
 
 
-                                if root.selected-ready || root.selected-needs-root : HorizontalBox {
-                                    spacing: Theme.space-2;
+                                if root.selected-ready || root.selected-needs-root : SwitchRow {
+                                    text: "按名称判断变化";
+                                    hint: "同名同路径即视为一致，不比较内容";
+                                    checked <=> root.name-only-compare;
+                                    enabled: root.selected-can-preview;
+                                }
+
+                                // 主动作按钮占满内容列：与上方开关行同宽，左右边界一致
+                                // （AppButton 自身不伸展，这里用透明包裹层撑满整行）。
+                                if root.selected-ready || root.selected-needs-root : Rectangle {
+                                    background: transparent;
                                     AppButton {
+                                        width: parent.width;
                                         text: root.previewing ? "正在检查…" : "检查变化";
                                         primary: true;
                                         enabled: root.selected-can-preview && (root.selected-ready || root.mapping-root != "");

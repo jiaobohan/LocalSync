@@ -24,7 +24,8 @@ use std::{
 };
 
 use localsync_diff::{
-    Action, ChangeSide, ConflictChoice, DiffClass, MappingPlan, PlanSummary, PlannedItem,
+    Action, ChangeSide, CompareMode, ConflictChoice, DiffClass, MappingPlan, PlanSummary,
+    PlannedItem,
 };
 use localsync_fs::{
     FileSink, FsError, MAX_FILE_BYTES, PullTarget, archive_conflict, cleanup_stale_temps,
@@ -148,6 +149,8 @@ pub struct PreparedSync {
     pub mapping_id: MappingId,
     /// 本次同步模式。
     pub mode: SyncMode,
+    /// 本次判等口径（`Hash` 默认；`NameOnly` 为界面「按名称比较」）。
+    pub compare: CompareMode,
     /// 预设计划（未应用用户选择，冲突保持为 `Conflict`）。
     pub plan: MappingPlan,
     /// 本机条目总数（G3 阈值展示用）。
@@ -531,11 +534,28 @@ impl Engine {
         mapping_id: MappingId,
         mode: SyncMode,
     ) -> Result<PreparedSync> {
+        self.prepare_sync_with(session, mapping_id, mode, CompareMode::Hash)
+            .await
+    }
+
+    /// 同 [`Self::prepare_sync`]，并指定本次判等口径。
+    ///
+    /// `CompareMode::NameOnly` 只影响"双方同路径"如何判等，不改变扫描、清单交换、
+    /// 严格租约与删除规则；执行与同步后校验沿用同一口径。
+    pub async fn prepare_sync_with(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+        compare: CompareMode,
+    ) -> Result<PreparedSync> {
         let strict = mode == SyncMode::Strict;
         if strict {
             self.begin_strict(session, mapping_id)?;
         }
-        let prepared = self.prepare_sync_inner(session, mapping_id, mode).await;
+        let prepared = self
+            .prepare_sync_inner(session, mapping_id, mode, compare)
+            .await;
         if prepared.is_err() && strict {
             self.end_strict(mapping_id);
         }
@@ -547,6 +567,7 @@ impl Engine {
         session: &Session,
         mapping_id: MappingId,
         mode: SyncMode,
+        compare: CompareMode,
     ) -> Result<PreparedSync> {
         self.authorize_mapping(session, mapping_id)?;
         // G1：扫描不完整时 refresh_local 直接失败，绝不基于残缺视图删除。
@@ -563,12 +584,14 @@ impl Engine {
             mode,
             &HashMap::<PathKey, ConflictChoice>::new(),
             None,
+            compare,
         )?;
         let first_strict_sync =
             mode == SyncMode::Strict && !self.store().has_successful_strict_sync(mapping_id)?;
         Ok(PreparedSync {
             mapping_id,
             mode,
+            compare,
             plan,
             total_entries: snapshot.entries.len(),
             first_strict_sync,
@@ -681,6 +704,7 @@ impl Engine {
             mode,
             choices,
             default_choice,
+            prepared.compare,
         )?;
 
         self.set_strict_phase(mapping_id, StrictPhase::Executing);
@@ -840,7 +864,10 @@ impl Engine {
                 Action::Skip => {
                     // 内容已一致但基线缺失 / 过期 / 处于待定时补写：崩溃恢复后下一轮
                     // 仍能正确判断"单方修改 / 双方修改"，待定条目也会在这里自动清除。
-                    if item.class == DiffClass::Same
+                    // 按名称口径没有经过内容校验，**不得**写基线：否则切回哈希口径会把
+                    // 未经核对的内容当成"一致版本"，单方修改会被漏判。
+                    if prepared.compare == CompareMode::Hash
+                        && item.class == DiffClass::Same
                         && let Some(local) = item.local.as_ref()
                         && let Some(hash) = local.hash
                         && baselines
@@ -873,7 +900,9 @@ impl Engine {
 
         self.hit(HookPoint::SyncBeforeVerify)?;
         self.set_strict_phase(mapping_id, StrictPhase::Verifying);
-        summary.verify_diff = self.verify_mapping(session, mapping_id, mode).await?;
+        summary.verify_diff = self
+            .verify_mapping(session, mapping_id, mode, prepared.compare)
+            .await?;
         summary.terminal = if summary.verify_diff > 0 {
             SyncTerminal::Inconsistent
         } else if summary.pending > 0 {
@@ -1009,12 +1038,21 @@ impl Engine {
         session: &Session,
         mapping_id: MappingId,
         mode: SyncMode,
+        compare: CompareMode,
     ) -> Result<u64> {
         self.refresh_local(mapping_id)?;
         let (_, entries) = self
             .fetch_manifest_with_entries(session, mapping_id)
             .await?;
-        let plan = self.plan(mapping_id, entries.as_slice(), mode, &HashMap::new())?;
+        // 按名称口径下同路径条目恒为 `Same`，校验只覆盖新增 / 缺失 / 碰撞 / 类型变化。
+        let plan = self.plan_with_default_and_compare(
+            mapping_id,
+            entries.as_slice(),
+            mode,
+            &HashMap::new(),
+            None,
+            compare,
+        )?;
         let pending: std::collections::HashSet<Vec<u8>> =
             self.store().pending_keys(mapping_id)?.into_iter().collect();
 

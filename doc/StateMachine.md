@@ -12,33 +12,39 @@
 | `remote` | 对端清单（`doc/Protocol.md` 第四节） | `Option<Entry>`：`None` 表示源端不存在 |
 | `baseline` | `sync_state`（`doc/Database.md` 第 5 表） | `Option<Baseline>`：`None` 表示无基线 |
 | `mode` | 映射默认值 / 单次覆盖 | `Loose`（默认）/ `Strict` |
+| `compare` | 本次检查的判等口径 | `Hash`（默认）/ `NameOnly`（界面临时开关，进程内保持、不写基线） |
 | `choice` | 用户选择 | 仅冲突时存在：`KeepRemote` / `KeepBoth` / `KeepLocal` |
 
 `Entry` 的比较字段：`kind`、`size`、`hash`、`mtime_ns`。
 
 比较纪律：
 
-- **内容是否相同只由 `hash` 裁决**；`size` 与 `mtime` 不参与一致性判定（详见 `doc/Design.md`「变更检测」）。
+- **默认口径下内容是否相同只由 `hash` 裁决**；`size` 与 `mtime` 不参与一致性判定（详见 `doc/Design.md`「变更检测」）。
+- `compare = NameOnly`（界面「按名称比较」，默认关闭、进程内保持）：同路径且同类型即 `Same`，不比较 `size` / `hash`；
+  类型不同、只有一侧存在、折叠碰撞仍按原规则。该口径 **不写 `sync_state`**，同步后一致性校验只覆盖路径存在性。
 - `mtime_ns` 的容差（FAT 2 秒、其余 1 秒）只用于 M5/M6 的跨设备 mtime 比较与时间戳保留；本地哈希缓存命中要求 `size` 与 `mtime_ns` 完全一致（`doc/Database.md` 第 4 表）。
 - 目录（`kind = Dir`）没有 `hash`：目录的一致性由子项收敛保证，目录本身不产生内容差异。
 
-## 二、差异分类（`diff::classify`）
+## 二、差异分类（`diff::classify` / `diff::classify_with`）
 
 四类差异固定为：`Same`（一致）、`RemoteOnly`（仅对方）、`LocalOnly`（仅本地）、`Different`（双方均有但不同）。
 
 ```text
-classify(local, remote, baseline) -> DiffClass
+classify(local, remote, baseline) -> classify_with(local, remote, baseline, CompareMode::Hash)
+
+classify_with(local, remote, baseline, compare) -> DiffClass
 
 match (local, remote):
     (None, None)          -> Same                  // 两侧都无：无条目，不参与后续
     (None, Some(_))       -> RemoteOnly
     (Some(_), None)       -> LocalOnly
-    (Some(l), Some(r))    -> if l.kind == r.kind
-                               && l.size == r.size
-                               && l.hash == r.hash
-                               && l.hash.is_some() == r.hash.is_some()
+    (Some(l), Some(r))    -> if same(l, r, compare)
                              then Same
                              else Different(attribute(l, r, baseline))
+
+same(l, r, Hash)     = l.kind == r.kind && l.size == r.size && l.hash == r.hash
+                       && l.hash.is_some() == r.hash.is_some()
+same(l, r, NameOnly) = l.kind == r.kind            // 只看路径键与类型，不比较大小 / 哈希
 ```
 
 `attribute` 只在 `Different` 时给出归属：
@@ -55,7 +61,10 @@ match (local, remote):
 
 折叠碰撞：扫描结果按 `path_key` 聚合时出现两条不同 `path` 映射到同一 `key`（`A.txt` / `a.txt`），**且内容不同**时，该 `key` 下的条目一律标记 `PathCollision`、跳过本轮回合，并写 `Fault { code: PathRejected }` 事件。绝不静默覆盖。
 
-碰撞是**跨侧**判定的：本机 `A.txt` 与源端 `a.txt` 落在同一键、内容不同同样按碰撞处理（否则拉取会静默覆盖本机另一条路径）。跨侧各一条且内容完全一致（`kind` / `size` / `hash` 相同）时，两者是同一个文件在平台归一化规则下的路径写法差异，按 `Same` 处理（`Skip`）：不产生冲突、不拉取、不覆盖；本机路径写法保持不变（大小写改名归二期的重命名识别）。同一侧重复出现同一路径（损坏输入）仍按碰撞跳过。
+碰撞是**跨侧**判定的：本机 `A.txt` 与源端 `a.txt` 落在同一键时，`Hash` 口径下内容不同按碰撞处理（否则拉取会静默覆盖本机另一条路径）；
+跨侧各一条且判等（`Hash`：内容完全一致；`NameOnly`：类型相同）时，两者是同一个文件在平台归一化规则下的路径写法差异，
+按 `Same` 处理（`Skip`）：不产生冲突、不拉取、不覆盖；本机路径写法保持不变（大小写改名归二期的重命名识别）。
+同一侧重复出现同一路径（损坏输入）仍按碰撞跳过。
 
 ## 三、动作矩阵（`diff::plan`）
 
@@ -71,6 +80,8 @@ match (local, remote):
 
 要点：
 
+- **`compare = NameOnly` 不改变本矩阵**：它只把"双方同路径同类型"从 `Different` 归为 `Same`，
+  从而不产生拉取 / 覆盖 / 冲突；只有一侧存在的条目（严格删除、宽松保留）与类型变化照旧。
 - 严格与宽松的差异 **只在"本机有、源端无"**：严格删除，宽松保留。其余动作完全相同。
 - `PullOverwrite` 覆盖前把本机旧版移入回收站（与冲突 `KeepRemote` 一致）。这是 `doc/Design.md`「保留对方（覆盖本机，旧版入回收站）」的统一化，避免"静默覆盖"出现不可撤销的数据丢失。
 - 目录动作先于文件动作排序：创建目录 → 拉取文件 → 删除文件 → 删除目录（**按深度倒序**，避免先移走父目录导致子目录条目消失）。条目排序以 `path_key` 为稳定序，保证两端与多次运行为同一顺序（可复现）。

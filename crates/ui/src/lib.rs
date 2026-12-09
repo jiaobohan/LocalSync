@@ -17,9 +17,10 @@ use std::{
 };
 
 use localsync_engine::{
-    ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
-    KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewItemView,
-    ShareView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView, TrustedDeviceView,
+    CompareMode, ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle,
+    HostTarget, KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass,
+    PreviewItemView, ShareView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView,
+    TrustedDeviceView,
 };
 use localsync_proto::{DeviceId, EntryKind, MappingId, PathKey, PeerName, SyncMode};
 use slint::{ComponentHandle as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -889,9 +890,14 @@ fn wire_callbacks(
         }
         let accepted = mapping.accepted;
         let mode = mode_from_index(window.get_sync_mode_index());
+        let compare = if window.get_name_only_compare() {
+            CompareMode::NameOnly
+        } else {
+            CompareMode::Hash
+        };
         let root = window.get_mapping_root().trim().to_owned();
         drop(st);
-        let commands = match preview_commands(mapping_id, accepted, mode, &root) {
+        let commands = match preview_commands(mapping_id, accepted, mode, compare, &root) {
             Ok(commands) => commands,
             Err(detail) => {
                 window.set_status_kind(3);
@@ -2703,9 +2709,14 @@ fn preview_commands(
     mapping_id: MappingId,
     accepted: bool,
     mode: SyncMode,
+    compare: CompareMode,
     root: &str,
 ) -> Result<Vec<HostCommand>, &'static str> {
-    let preview = HostCommand::SyncPreview { mapping_id, mode };
+    let preview = HostCommand::SyncPreview {
+        mapping_id,
+        mode,
+        compare,
+    };
     if accepted {
         return Ok(vec![preview]);
     }
@@ -3127,7 +3138,13 @@ fn preview_warning(state: &UiState) -> String {
         return String::new();
     }
     let mut warning = String::new();
+    if preview.view.compare == CompareMode::NameOnly {
+        warning.push_str("按名称比较已开启：同名同路径视为一致，不校验内容。");
+    }
     if let Some(confirmation) = &preview.view.confirmation {
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
         warning.push_str(&format!(
             "镜像模式有 {} 项将被删除；同步前会确认删除清单。",
             confirmation.deletions.len()
@@ -3231,7 +3248,7 @@ fn preview_texts(view: &SyncPreviewView) -> (String, String) {
         .saturating_add(counts.trashes)
         .saturating_add(counts.conflicts)
         .saturating_add(counts.pending);
-    let detail = format!(
+    let mut detail = format!(
         "将下载 {} 个文件 · 替换 {} 个 · 删除 {} 个（先入回收站） · 保留 {} 个 · 冲突 {} 个 · 待定 {} 个 · 无变化 {} 个",
         counts.pulls,
         counts.overwrites,
@@ -3241,6 +3258,9 @@ fn preview_texts(view: &SyncPreviewView) -> (String, String) {
         counts.pending,
         counts.same
     );
+    if view.compare == CompareMode::NameOnly {
+        detail.push_str(" · 按名称比较：同名同路径不校验内容");
+    }
     (actionable.to_string(), detail)
 }
 
@@ -3739,9 +3759,20 @@ mod tests {
         items: Vec<PreviewItemView>,
         confirmation: Option<DeletePreviewView>,
     ) -> HostEvent {
+        preview_event_with(mapping_id, counts, items, confirmation, CompareMode::Hash)
+    }
+
+    fn preview_event_with(
+        mapping_id: MappingId,
+        counts: PreviewCounts,
+        items: Vec<PreviewItemView>,
+        confirmation: Option<DeletePreviewView>,
+        compare: CompareMode,
+    ) -> HostEvent {
         HostEvent::Preview(SyncPreviewView {
             mapping_id,
             mode: SyncMode::Loose,
+            compare,
             total_entries: counts.total,
             counts,
             items,
@@ -5232,11 +5263,128 @@ mod tests {
         assert!(harness.window.get_selected_tech().contains("代数 3"));
     }
 
+    /// 「按名称判断变化」是开关，且开关行与「检查变化」按钮同宽：标题 / 说明左缘对齐按钮左缘，
+    /// 开关右缘对齐按钮右缘；点开关能切换。像素断言防止布局改回去。
+    #[test]
+    fn name_only_switch_aligns_with_the_preview_button() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        h.apply(connected_event(0xab, "laptop"));
+        h.open_device(DeviceId::from_bytes([0xab; 32]));
+        h.select(accepted.mapping_id);
+        h.window.set_name_only_compare(true);
+        let image = h.render(900.0, 600.0);
+        assert_eq!(image.width(), 900);
+        assert_eq!(image.height(), 600);
+
+        // 主按钮：整行最宽的青绿实心带。按行分组，取最宽取样避免圆角。
+        let mut rows: std::collections::BTreeMap<u32, (u32, u32)> =
+            std::collections::BTreeMap::new();
+        for (x, y) in teal_pixels(&image, 440, 900, 0, 600) {
+            let span = rows.entry(y).or_insert((x, x));
+            span.0 = span.0.min(x);
+            span.1 = span.1.max(x);
+        }
+        let button_rows: Vec<(u32, u32, u32)> = rows
+            .into_iter()
+            .filter(|(_, (left, right))| right - left > 300)
+            .map(|(y, (left, right))| (y, left, right))
+            .collect();
+        assert!(!button_rows.is_empty(), "没找到「检查变化」主按钮");
+        let button_top = button_rows.first().unwrap().0;
+        let button_bottom = button_rows.last().unwrap().0;
+        let button_left = button_rows.iter().map(|row| row.1).min().unwrap();
+        assert!(
+            button_bottom - button_top >= 28,
+            "主按钮高度异常：{button_top}..{button_bottom}"
+        );
+
+        // 开关：按钮上方、左侧的青绿小块（开启态的轨道）。只扫按钮上方最近的一段，
+        // 避开「同步方式」分段控件里的主色文字。
+        let switch_pixels = teal_pixels(
+            &image,
+            button_left,
+            button_left + 60,
+            button_top.saturating_sub(80),
+            button_top.saturating_sub(8),
+        );
+        assert!(!switch_pixels.is_empty(), "没找到「按名称判断变化」开关");
+        let switch_left = switch_pixels.iter().map(|(x, _)| *x).min().unwrap();
+        let switch_right = switch_pixels.iter().map(|(x, _)| *x).max().unwrap();
+        let switch_top = switch_pixels.iter().map(|(_, y)| *y).min().unwrap();
+        let switch_bottom = switch_pixels.iter().map(|(_, y)| *y).max().unwrap();
+        assert!(
+            switch_bottom - switch_top >= 14 && switch_right - switch_left >= 24,
+            "开关尺寸异常：{switch_left},{switch_top}..{switch_right},{switch_bottom}"
+        );
+        assert!(
+            switch_left.abs_diff(button_left) <= 2,
+            "开关左缘 {switch_left} 与按钮左缘 {button_left} 未对齐"
+        );
+        assert!(switch_bottom < button_top, "开关应位于按钮上方");
+
+        // 标题与说明：开关右侧的文本块；标题深色、说明灰色，两者左缘一致。
+        let text_left = switch_right + 2;
+        // 标题是正文色（#1d1d1a），说明是弱化色（#83837c）：阈值取 90 把两者分开。
+        let dark = |x: u32, y: u32| {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            r < 90 && g < 90 && b < 90
+        };
+        let muted = |x: u32, y: u32| {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            (60..220).contains(&r) && (60..220).contains(&g) && (60..220).contains(&b)
+        };
+        let label_rows: Vec<u32> = (switch_top.saturating_sub(10)..switch_bottom + 10)
+            .filter(|y| (text_left..800).any(|x| dark(x, *y)))
+            .collect();
+        assert!(!label_rows.is_empty(), "没找到开关标题");
+        let label_top = *label_rows.first().unwrap();
+        let label_bottom = *label_rows.last().unwrap();
+        let label_left = (text_left..800)
+            .find(|x| (label_top..=label_bottom).any(|y| dark(*x, y)))
+            .expect("没找到开关标题");
+        assert!(
+            label_left > switch_right,
+            "标题左缘 {label_left} 应位于开关右缘 {switch_right} 的右侧"
+        );
+
+        let hint_left = (text_left..800)
+            .find(|x| (label_bottom + 2..switch_bottom + 10).any(|y| muted(*x, y)))
+            .expect("没找到开关说明");
+        assert!(
+            hint_left.abs_diff(label_left) <= 1,
+            "说明左缘 {hint_left} 未与标题左缘 {label_left} 对齐"
+        );
+
+        // 点开关切换（整行可点，开关自身优先，不应被重复触发）。
+        let center = (
+            (switch_left + switch_right) as f32 / 2.0,
+            (switch_top + switch_bottom) as f32 / 2.0,
+        );
+        click_at(&h.window, center.0, center.1);
+        assert!(
+            !h.window.get_name_only_compare(),
+            "点击开关应关闭「按名称判断变化」"
+        );
+        click_at(&h.window, center.0, center.1);
+        assert!(h.window.get_name_only_compare(), "再次点击应重新开启");
+    }
+
     #[test]
     fn first_preview_implicitly_selects_root_then_previews() {
         let mapping_id = MappingId::from_bytes([0x01; 16]);
-        let commands =
-            preview_commands(mapping_id, false, SyncMode::Strict, "D:/sync/docs").unwrap();
+        let commands = preview_commands(
+            mapping_id,
+            false,
+            SyncMode::Strict,
+            CompareMode::Hash,
+            "D:/sync/docs",
+        )
+        .unwrap();
         assert!(matches!(
             commands[0],
             HostCommand::AcceptMapping { mapping_id: id, ref root, mode }
@@ -5244,20 +5392,56 @@ mod tests {
         ));
         assert!(matches!(
             commands[1],
-            HostCommand::SyncPreview { mapping_id: id, mode }
-                if id == mapping_id && mode == SyncMode::Strict
+            HostCommand::SyncPreview { mapping_id: id, mode, compare }
+                if id == mapping_id && mode == SyncMode::Strict && compare == CompareMode::Hash
         ));
         assert_eq!(
-            preview_commands(mapping_id, false, SyncMode::Loose, "  ").unwrap_err(),
+            preview_commands(mapping_id, false, SyncMode::Loose, CompareMode::Hash, "  ")
+                .unwrap_err(),
             "请先选择本机目录。"
         );
 
-        let commands = preview_commands(mapping_id, true, SyncMode::Loose, "").unwrap();
+        let commands =
+            preview_commands(mapping_id, true, SyncMode::Loose, CompareMode::NameOnly, "").unwrap();
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             commands[0],
-            HostCommand::SyncPreview { mapping_id: id, .. } if id == mapping_id
+            HostCommand::SyncPreview { mapping_id: id, mode, compare }
+                if id == mapping_id && mode == SyncMode::Loose && compare == CompareMode::NameOnly
         ));
+    }
+
+    #[test]
+    fn name_only_preview_is_forwarded_and_flagged_in_the_panel() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let ready = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.apply(connection_event(0xab, "laptop", false));
+        harness.apply(preview_event_with(
+            ready.mapping_id,
+            PreviewCounts {
+                total: 1,
+                same: 1,
+                ..PreviewCounts::default()
+            },
+            Vec::new(),
+            None,
+            CompareMode::NameOnly,
+        ));
+        assert!(
+            harness
+                .window
+                .get_preview_counts_detail()
+                .contains("按名称比较"),
+            "统计悬停说明必须标出口径"
+        );
+        assert!(
+            harness.window.get_preview_warning().contains("不校验内容"),
+            "按名称比较必须在预演面板明确提示"
+        );
+        assert!(harness.window.get_can_execute());
     }
 
     #[test]
@@ -6658,6 +6842,9 @@ mod tests {
         mappings.open_device(DeviceId::from_bytes([0xab; 32]));
         mappings.select(accepted.mapping_id);
         mappings.snapshot(&out.join("m7d-mappings-900x600.png"), 900.0, 600.0);
+        mappings.window.set_name_only_compare(true);
+        mappings.snapshot(&out.join("m7d-name-only-on-900x600.png"), 900.0, 600.0);
+        mappings.window.set_name_only_compare(false);
         mappings.snapshot(&out.join("m7d-mappings-min-640x420.png"), 640.0, 420.0);
 
         // M7d：预演结果。

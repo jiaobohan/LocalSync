@@ -790,6 +790,125 @@ export component FieldLabel inherits Text {
     color: Theme.text-secondary;
 }
 
+// 开关：滑块式开关（36 × 20），用于「按名称判断变化」这类按次生效的选项。
+export component Switch inherits Rectangle {
+    in property <string> label: "";
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(checked: bool);
+
+    width: 36px;
+    height: 20px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    border-radius: Theme.radius-pill;
+    background: root.checked ? Theme.accent : Theme.border-strong;
+    forward-focus: focus;
+
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.checked;
+
+    Rectangle {
+        x: root.checked ? root.width - 18px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: Theme.radius-pill;
+        background: Theme.surface;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+
+    if focus.has-focus && root.enabled : Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: Theme.radius-pill;
+        border-width: 2px;
+        border-color: Theme.accent-strong;
+        background: transparent;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// 开关行：开关在左、标题与说明在右；与按钮同宽，开关左缘对齐按钮左缘。
+export component SwitchRow inherits Rectangle {
+    in property <string> text;
+    in property <string> hint: "";
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(checked: bool);
+
+    background: transparent;
+
+    // 点标题 / 说明也能切换；开关自身的 TouchArea 在其上层，优先处理。
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        min-height: Theme.control-height;
+        spacing: Theme.space-2;
+
+        Switch {
+            label: root.text;
+            checked <=> root.checked;
+            enabled: root.enabled;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+
+            Text {
+                text: root.text;
+                color: root.enabled ? Theme.text : Theme.text-muted;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.hint != "" : Text {
+                text: root.hint;
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 export component EmptyState inherits VerticalBox {
     in property <string> icon-name: "device";
     in property <string> title;

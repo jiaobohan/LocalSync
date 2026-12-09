@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use localsync_diff::ConflictChoice;
+use localsync_diff::{CompareMode, ConflictChoice};
 use localsync_discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
 use localsync_fs::restore_available;
 use localsync_identity::Identity;
@@ -178,6 +178,8 @@ pub enum HostCommand {
         mapping_id: MappingId,
         /// 本次模式。
         mode: SyncMode,
+        /// 本次判等口径：`Hash`（默认）或 `NameOnly`（界面「按名称比较」）。
+        compare: CompareMode,
     },
     /// 执行最近一次预演；`choices` 是逐路径冲突选择。
     SyncExecute {
@@ -373,6 +375,8 @@ pub struct SyncPreviewView {
     pub mapping_id: MappingId,
     /// 本次模式。
     pub mode: SyncMode,
+    /// 本次判等口径（`Hash` 默认；`NameOnly` 为「按名称比较」）。
+    pub compare: CompareMode,
     /// 条目总数。
     pub total_entries: usize,
     /// 统计。
@@ -1310,8 +1314,12 @@ impl Host {
                     // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
                     return self.finish_stop(session, SessionStop::Disconnect).await;
                 }
-                Wake::Command(Some(HostCommand::SyncPreview { mapping_id, mode })) => {
-                    if let Some(stop) = self.preview(session, mapping_id, mode).await {
+                Wake::Command(Some(HostCommand::SyncPreview {
+                    mapping_id,
+                    mode,
+                    compare,
+                })) => {
+                    if let Some(stop) = self.preview(session, mapping_id, mode, compare).await {
                         return self.finish_stop(session, stop).await;
                     }
                 }
@@ -1406,6 +1414,7 @@ impl Host {
         session: &Session,
         mapping_id: MappingId,
         mode: SyncMode,
+        compare: CompareMode,
     ) -> Option<SessionStop> {
         if let Some(previous) = self.prepared.take() {
             self.engine.cancel_sync(&previous);
@@ -1414,7 +1423,8 @@ impl Host {
             let commands = &mut self.commands;
             let deferred = &mut self.deferred;
             await_urgent(
-                self.engine.prepare_sync(session, mapping_id, mode),
+                self.engine
+                    .prepare_sync_with(session, mapping_id, mode, compare),
                 commands,
                 deferred,
             )
@@ -2517,6 +2527,7 @@ fn preview_view(prepared: &PreparedSync) -> SyncPreviewView {
     SyncPreviewView {
         mapping_id: prepared.mapping_id,
         mode: prepared.mode,
+        compare: prepared.compare,
         total_entries: prepared.total_entries,
         counts: PreviewCounts {
             total: plan.summary.total,

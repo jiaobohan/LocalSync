@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
 };
 
-use localsync_diff::{Baseline, ConflictChoice, MappingPlan, plan_mapping};
+use localsync_diff::{Baseline, CompareMode, ConflictChoice, MappingPlan, plan_mapping_with};
 use localsync_fs::{ScanOptions, ScanReport, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
@@ -941,7 +941,7 @@ impl Engine {
         Ok(baselines)
     }
 
-    /// 用最近一次本地快照与本轮对端清单生成计划。
+    /// 用最近一次本地快照与本轮对端清单生成计划（默认哈希口径）。
     ///
     /// 本地快照未就绪（未扫描 / 扫描不完整）时返回错误：不得拿不完整视图做判定。
     pub fn plan(
@@ -954,7 +954,7 @@ impl Engine {
         self.plan_with_default(mapping_id, remote, mode, choices, None)
     }
 
-    /// 生成计划，并允许一个全局默认冲突选择。
+    /// 生成计划，并允许一个全局默认冲突选择（默认哈希口径）。
     ///
     /// CLI 的 `--conflict` 只能给一个全局选项；逐路径选择仍通过 `choices`。
     pub(crate) fn plan_with_default(
@@ -965,6 +965,26 @@ impl Engine {
         choices: &HashMap<PathKey, ConflictChoice>,
         default_choice: Option<ConflictChoice>,
     ) -> Result<MappingPlan> {
+        self.plan_with_default_and_compare(
+            mapping_id,
+            remote,
+            mode,
+            choices,
+            default_choice,
+            CompareMode::Hash,
+        )
+    }
+
+    /// 生成计划，`compare` 决定双方都有时的判等口径（界面「按名称比较」）。
+    pub(crate) fn plan_with_default_and_compare(
+        &self,
+        mapping_id: MappingId,
+        remote: &[localsync_proto::ManifestEntry],
+        mode: SyncMode,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
+        compare: CompareMode,
+    ) -> Result<MappingPlan> {
         let Some(config) = self.scanning else {
             return Err(EngineError::ScanningDisabled);
         };
@@ -974,12 +994,13 @@ impl Engine {
             )));
         };
         let baselines = self.baselines(mapping_id)?;
-        Ok(plan_mapping(
+        Ok(plan_mapping_with(
             &snapshot.entries,
             remote,
             |key| baselines.get(key).copied(),
             config.style,
             mode,
+            compare,
             |key| choices.get(key).copied().or(default_choice),
         ))
     }
@@ -988,6 +1009,7 @@ impl Engine {
     ///
     /// 预演时固定快照与源端清单，执行时按用户选择重新判定，避免两次读取
     /// 之间发生变化导致展示与执行不一致。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_from_entries(
         &self,
         mapping_id: MappingId,
@@ -996,15 +1018,17 @@ impl Engine {
         mode: SyncMode,
         choices: &HashMap<PathKey, ConflictChoice>,
         default_choice: Option<ConflictChoice>,
+        compare: CompareMode,
     ) -> Result<MappingPlan> {
         let style = self.scanning_style().ok_or(EngineError::ScanningDisabled)?;
         let baselines = self.baselines(mapping_id)?;
-        Ok(plan_mapping(
+        Ok(plan_mapping_with(
             local,
             remote,
             |key| baselines.get(key).copied(),
             style,
             mode,
+            compare,
             |key| choices.get(key).copied().or(default_choice),
         ))
     }
