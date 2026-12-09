@@ -335,6 +335,28 @@ async fn cancelled_preview_releases_strict_lease_and_writes_nothing() {
     engine.cancel_sync(&prepared);
 }
 
+/// 宿主在等待预演时丢弃 future，拿不到 `PreparedSync`，必须用 `abort_prepare`
+/// 释放严格租约；否则同一目录的下一次严格预演会一直 `StrictBusy`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn abort_prepare_releases_strict_lease_without_prepared_result() {
+    let (source, _target, mut engine, mapping, session) = setup().await;
+    source.write("remote.txt", b"from source");
+
+    let prepared = engine
+        .prepare_sync(&session, mapping, SyncMode::Strict)
+        .await
+        .unwrap();
+    // 模拟宿主丢弃 future：没有 PreparedSync 可交给 cancel_sync。
+    drop(prepared);
+    engine.abort_prepare(mapping, SyncMode::Strict);
+
+    let prepared = engine
+        .prepare_sync(&session, mapping, SyncMode::Strict)
+        .await
+        .unwrap();
+    engine.cancel_sync(&prepared);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn loose_preview_never_deletes_and_needs_no_confirmation() {
     let (source, target, mut engine, mapping, session) = setup().await;

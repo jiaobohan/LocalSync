@@ -141,8 +141,11 @@
 | M7o | 设备详情只展示对方共享目录；去掉待接受 / 就绪状态与独立接受步骤，首次检查变化时隐式选择本机目录 | M7n | 实现完成（2026-12-08） |
 | M7p | 目录 / 关系模型（schema v5）：一个目录一份扫描、哈希、快照与监听；共享目录与镜像可互相复用同一目录；授权按关系、回收站按目录；严格租约按目录 | M7o | 实现完成（2026-12-08） |
 | M7q | 会话双向：出站与入站两侧都服务对端请求，任一端可在同一会话上发起预演 / 执行 | M7p | 实现完成（2026-12-09） |
+| M7r | 断开收敛：对账 / 预演 / 只读服务中响应断开；所有已连接路径必发 `Disconnected`；空闲断开请求回终态 | M7q | 实现完成（2026-12-09） |
 
-**当前状态（2026-12-09）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接；M7o 将设备详情收敛为只展示对方共享目录，本机目录在首次检查变化时隐式选择，不再出现待接受 / 就绪状态或独立接受按钮；M7p 把持久化收敛为目录 + 关系，允许同一本机目录同时被共享和镜像，扫描 / 哈希 / 快照 / 监听按目录共享；M7q 让会话双向，连接由对方发起时本机同样可以预演与执行。未完成项见阻塞项。
+**当前状态（2026-12-09）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接；M7o 将设备详情收敛为只展示对方共享目录，本机目录在首次检查变化时隐式选择，不再出现待接受 / 就绪状态或独立接受按钮；M7p 把持久化收敛为目录 + 关系，允许同一本机目录同时被共享和镜像，扫描 / 哈希 / 快照 / 监听按目录共享；M7q 让会话双向，连接由对方发起时本机同样可以预演与执行；M7r 收敛断开状态，修复一方断开后另一方仍显示已连接、以及界面停在「正在断开」的问题。未完成项见阻塞项。
+
+**M7r 证据**：`cargo test --workspace --offline` 413 passed / 0 failed / 4 ignored；`cargo test -p localsync-ui --offline` 72 passed / 3 ignored；`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`cargo build --workspace --all-targets --offline` 通过。关键用例：`m7_host::disconnect_during_reconcile_ends_session_and_reports_terminal_state`、`m7_host::peer_loss_during_reconcile_reports_disconnected`（两者在修复前分别超时 / 只报错不发终态）、`m7_preview::abort_prepare_releases_strict_lease_without_prepared_result`。
 
 **M7q 证据**：`cargo test --workspace --offline` 410 passed / 0 failed / 4 ignored；`cargo test -p localsync-ui --offline` 72 passed / 3 ignored；`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`cargo build --workspace --all-targets --offline` 通过。关键用例：`m7_host::inbound_side_can_preview_and_execute_over_the_same_session`、`ui::inbound_session_can_preview_and_execute`。
 

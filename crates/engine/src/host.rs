@@ -15,7 +15,7 @@
 //! 仲裁选同一条连接；自动重连由调用方触发（UI 可重试），宿主不内置无限退避循环。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -801,6 +801,11 @@ struct Host {
     next_pending_id: u64,
     pair_closed_tx: mpsc::UnboundedSender<u64>,
     pair_closed_rx: mpsc::UnboundedReceiver<u64>,
+    /// 等待引擎操作时到达的其他命令；操作结束后按原顺序处理。
+    deferred: VecDeque<HostCommand>,
+    /// 最近一次发出 `Connected` 的对端。空闲时收到 `Disconnect` 用它补发
+    /// `Disconnected`，避免界面永久停在「正在断开」。
+    last_peer: Option<DeviceId>,
     stop: bool,
 }
 
@@ -859,6 +864,8 @@ impl Host {
             next_pending_id: 1,
             pair_closed_tx,
             pair_closed_rx,
+            deferred: VecDeque::new(),
+            last_peer: None,
             stop: false,
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
@@ -885,16 +892,20 @@ impl Host {
             if self.stop {
                 break;
             }
-            let deadline = self.pending_deadline();
-            let wake = tokio::select! {
-                command = self.commands.recv() => match command {
-                    Some(command) => Wake::Command(command),
-                    None => break,
-                },
-                accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
-                event = next_discovery(&mut self.discovery) => Wake::Discovery(event),
-                closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
-                () = wait_until(deadline) => Wake::PairTimeout,
+            let wake = if let Some(command) = self.deferred.pop_front() {
+                Wake::Command(command)
+            } else {
+                let deadline = self.pending_deadline();
+                tokio::select! {
+                    command = self.commands.recv() => match command {
+                        Some(command) => Wake::Command(command),
+                        None => break,
+                    },
+                    accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+                    event = next_discovery(&mut self.discovery) => Wake::Discovery(event),
+                    closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
+                    () = wait_until(deadline) => Wake::PairTimeout,
+                }
             };
             match wake {
                 Wake::Command(HostCommand::Shutdown) => {
@@ -951,7 +962,20 @@ impl Host {
                     self.respond_pending_pair(false).await;
                 }
             }
-            HostCommand::Shutdown | HostCommand::Disconnect => {}
+            // `run` 在分发前已处理 Shutdown；这里只剩空闲状态下的断开请求。
+            HostCommand::Shutdown => {}
+            HostCommand::Disconnect => {
+                // 正常情况下 `Disconnected` 已由会话结束路径发出；这里再补一次
+                // 终态，确保界面不会因为迟到 / 丢失的事件永远停在「正在断开」。
+                if let Some(peer) = self.last_peer {
+                    self.emit(HostEvent::Disconnected {
+                        peer,
+                        detail: "本机主动断开".to_owned(),
+                    });
+                } else {
+                    self.error_detail("当前没有与对端的会话；请先连接");
+                }
+            }
             HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {
@@ -1184,33 +1208,61 @@ impl Host {
             reject_unauthorized(&session, "设备尚未配对：请先配对").await;
             return;
         }
-        self.emit(HostEvent::Connected(connection_view(
-            &session, &info, true, true,
-        )));
-        // `note_connection` 已刷新最近连接时间 / 地址，同步给信任列表。
-        self.emit_trusted();
-        if let Err(error) = self.engine.reconcile(&session).await {
-            self.error(&error);
-            session.close();
-            return;
-        }
-        self.emit_mappings();
-        self.run_session(session).await;
+        self.run_connected(session, info, true).await;
     }
 
-    /// 一条已对账的可信会话：接收对端请求，同时处理本地命令。
+    /// 一条已通过信任闸门的会话：发出 `Connected` 后，任何结束路径都必须
+    /// 发一次 `Disconnected`，否则界面会停留在「已连接」。
     ///
     /// 会话方向只决定 QUIC 角色与界面展示，不限制谁能发起预演 / 执行；
     /// 控制流上的请求 / 响应按串行交换，同一时刻只有一个同步方向。
-    async fn run_session(&mut self, session: Session) {
-        let peer = session.peer_device_id();
-        let detail = self.session_loop(&session).await;
+    async fn run_connected(&mut self, session: Session, info: SessionInfo, outbound: bool) {
+        let peer = info.peer_device_id;
+        self.last_peer = Some(peer);
+        self.emit(HostEvent::Connected(connection_view(
+            &session, &info, true, outbound,
+        )));
+        // `note_connection` 已刷新最近连接时间 / 地址，同步给信任列表。
+        self.emit_trusted();
+
+        let detail = match self.reconcile(&session).await {
+            ReconcileOutcome::Ready => {
+                self.emit_mappings();
+                self.session_loop(&session).await
+            }
+            ReconcileOutcome::Failed(error) => {
+                // 对端正常结束 / 连接断开不弹错误：它们已经由 Disconnected 表达。
+                if !is_expected_session_end(&error) {
+                    self.error(&error);
+                }
+                Some(session_end_detail(&error))
+            }
+            ReconcileOutcome::Stop(stop) => self.finish_stop(&session, stop).await,
+        };
         session.close();
         if let Some(prepared) = self.prepared.take() {
             self.engine.cancel_sync(&prepared);
         }
+        discard_stale_commands(&mut self.deferred);
         if let Some(detail) = detail {
             self.emit(HostEvent::Disconnected { peer, detail });
+        }
+    }
+
+    /// 对账期间仍响应断开：大目录扫描与等待对端列表可能耗时很久，不能让
+    /// 命令通道里的「断开」排到对账结束之后。
+    async fn reconcile(&mut self, session: &Session) -> ReconcileOutcome {
+        let outcome = {
+            let commands = &mut self.commands;
+            let deferred = &mut self.deferred;
+            await_urgent(self.engine.reconcile(session), commands, deferred).await
+        };
+        match outcome {
+            Urgent::Done(Ok(_)) => ReconcileOutcome::Ready,
+            Urgent::Done(Err(error)) => ReconcileOutcome::Failed(error),
+            Urgent::Disconnect => ReconcileOutcome::Stop(SessionStop::Disconnect),
+            Urgent::Shutdown => ReconcileOutcome::Stop(SessionStop::Shutdown),
+            Urgent::Closed => ReconcileOutcome::Stop(SessionStop::Closed),
         }
     }
 
@@ -1222,26 +1274,29 @@ impl Host {
         }
 
         loop {
-            match tokio::select! {
-                command = self.commands.recv() => Wake::Command(command),
-                // 传输层由独立任务读控制流；这里取消 future 不会丢半条帧。
-                message = session.recv_message() => Wake::Message(message),
-                accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
-            } {
+            let wake = if let Some(command) = self.deferred.pop_front() {
+                Wake::Command(Some(command))
+            } else {
+                tokio::select! {
+                    command = self.commands.recv() => Wake::Command(command),
+                    // 传输层由独立任务读控制流；这里取消 future 不会丢半条帧。
+                    message = session.recv_message() => Wake::Message(message),
+                    accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+                }
+            };
+            match wake {
                 Wake::Command(None) => return Some("宿主已停止".to_owned()),
                 Wake::Command(Some(HostCommand::Shutdown)) => {
-                    finish_session(session).await;
-                    self.emit(HostEvent::Shutdown);
-                    self.stop = true;
-                    return None;
+                    return self.finish_stop(session, SessionStop::Shutdown).await;
                 }
                 Wake::Command(Some(HostCommand::Disconnect)) => {
-                    finish_session(session).await;
                     // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
-                    return Some("本机主动断开".to_owned());
+                    return self.finish_stop(session, SessionStop::Disconnect).await;
                 }
                 Wake::Command(Some(HostCommand::SyncPreview { mapping_id, mode })) => {
-                    self.preview(session, mapping_id, mode).await;
+                    if let Some(stop) = self.preview(session, mapping_id, mode).await {
+                        return self.finish_stop(session, stop).await;
+                    }
                 }
                 Wake::Command(Some(HostCommand::SyncExecute {
                     choices,
@@ -1260,7 +1315,32 @@ impl Host {
                 Wake::Command(Some(command)) => self.handle_local(command),
                 Wake::Message(result) => {
                     let control = match result {
-                        Ok(message) => self.engine.serve_message(session, message).await,
+                        Ok(message) => {
+                            let outcome = {
+                                let commands = &mut self.commands;
+                                let deferred = &mut self.deferred;
+                                await_urgent(
+                                    self.engine.serve_message(session, message),
+                                    commands,
+                                    deferred,
+                                )
+                                .await
+                            };
+                            match outcome {
+                                Urgent::Done(result) => result,
+                                Urgent::Disconnect => {
+                                    return self
+                                        .finish_stop(session, SessionStop::Disconnect)
+                                        .await;
+                                }
+                                Urgent::Shutdown => {
+                                    return self.finish_stop(session, SessionStop::Shutdown).await;
+                                }
+                                Urgent::Closed => {
+                                    return self.finish_stop(session, SessionStop::Closed).await;
+                                }
+                            }
+                        }
                         Err(error) => Err(error.into()),
                     };
                     match control {
@@ -1288,16 +1368,67 @@ impl Host {
         }
     }
 
-    async fn preview(&mut self, session: &Session, mapping_id: MappingId, mode: SyncMode) {
+    /// 结束会话并把命令结果映射成 `session_loop` 的返回文案。
+    async fn finish_stop(&mut self, session: &Session, stop: SessionStop) -> Option<String> {
+        finish_session(session).await;
+        match stop {
+            SessionStop::Disconnect => Some("本机主动断开".to_owned()),
+            SessionStop::Shutdown => {
+                self.emit(HostEvent::Shutdown);
+                self.stop = true;
+                None
+            }
+            SessionStop::Closed => Some("宿主已停止".to_owned()),
+            SessionStop::PeerEnded => Some("对端结束会话".to_owned()),
+            SessionStop::ConnectionLost => Some("连接断开".to_owned()),
+        }
+    }
+
+    async fn preview(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        mode: SyncMode,
+    ) -> Option<SessionStop> {
         if let Some(previous) = self.prepared.take() {
             self.engine.cancel_sync(&previous);
         }
-        match self.engine.prepare_sync(session, mapping_id, mode).await {
-            Ok(prepared) => {
+        let outcome = {
+            let commands = &mut self.commands;
+            let deferred = &mut self.deferred;
+            await_urgent(
+                self.engine.prepare_sync(session, mapping_id, mode),
+                commands,
+                deferred,
+            )
+            .await
+        };
+        match outcome {
+            Urgent::Done(Ok(prepared)) => {
                 self.emit(HostEvent::Preview(preview_view(&prepared)));
                 self.prepared = Some(prepared);
+                None
             }
-            Err(error) => self.error(&error),
+            Urgent::Done(Err(error)) if is_expected_session_end(&error) => {
+                Some(expected_end_stop(&error))
+            }
+            Urgent::Done(Err(error)) => {
+                self.error(&error);
+                None
+            }
+            Urgent::Disconnect => {
+                // `prepare_sync` 被中途丢弃时不会自己释放严格租约。
+                self.engine.abort_prepare(mapping_id, mode);
+                Some(SessionStop::Disconnect)
+            }
+            Urgent::Shutdown => {
+                self.engine.abort_prepare(mapping_id, mode);
+                Some(SessionStop::Shutdown)
+            }
+            Urgent::Closed => {
+                self.engine.abort_prepare(mapping_id, mode);
+                Some(SessionStop::Closed)
+            }
         }
     }
 
@@ -1422,17 +1553,7 @@ impl Host {
         }
         // 会话优先：本机进入服务前先取消待处理请求，避免两套流程同时占用界面。
         self.cancel_pending_pair("已开始处理其他会话").await;
-        self.emit(HostEvent::Connected(connection_view(
-            &session, &info, true, false,
-        )));
-        self.emit_trusted();
-        if let Err(error) = self.engine.reconcile(&session).await {
-            self.error(&error);
-            session.close();
-            return;
-        }
-        self.emit_mappings();
-        self.run_session(session).await;
+        self.run_connected(session, info, false).await;
     }
 
     /// 当前已有会话时快速拒绝第二条入站连接，避免发起方长时间等待。
@@ -1523,19 +1644,23 @@ impl Host {
                 Command(Option<HostCommand>),
                 RaceTimeout,
             }
-            let wake = tokio::select! {
-                biased;
-                accepted = self.endpoint.accept() => Wake::Accepted(Box::new(accepted)),
-                result = async {
-                    match dial.as_mut() {
-                        Some(receiver) => receiver
-                            .await
-                            .unwrap_or_else(|_| Err("配对连接任务已取消".to_owned())),
-                        None => std::future::pending().await,
-                    }
-                } => Wake::Dialed(Box::new(result)),
-                command = self.commands.recv() => Wake::Command(command),
-                () = wait_until(race_deadline) => Wake::RaceTimeout,
+            let wake = if let Some(command) = self.deferred.pop_front() {
+                Wake::Command(Some(command))
+            } else {
+                tokio::select! {
+                    biased;
+                    accepted = self.endpoint.accept() => Wake::Accepted(Box::new(accepted)),
+                    result = async {
+                        match dial.as_mut() {
+                            Some(receiver) => receiver
+                                .await
+                                .unwrap_or_else(|_| Err("配对连接任务已取消".to_owned())),
+                            None => std::future::pending().await,
+                        }
+                    } => Wake::Dialed(Box::new(result)),
+                    command = self.commands.recv() => Wake::Command(command),
+                    () = wait_until(race_deadline) => Wake::RaceTimeout,
+                }
             };
             match wake {
                 Wake::Accepted(result) => match *result {
@@ -2472,11 +2597,116 @@ fn new_device(info: &SessionInfo, now_ms: i64) -> NewDevice {
     }
 }
 
+/// 对账阶段的结束方式。
+#[derive(Debug)]
+enum ReconcileOutcome {
+    /// 对账完成，可以进入服务 / 预演循环。
+    Ready,
+    /// 对账失败（协议、存储或对端请求）。
+    Failed(EngineError),
+    /// 等待对账时收到断开 / 关闭。
+    Stop(SessionStop),
+}
+
+/// 使会话提前结束的原因。
+#[derive(Debug, Clone, Copy)]
+enum SessionStop {
+    /// 本机主动断开。
+    Disconnect,
+    /// 宿主关闭。
+    Shutdown,
+    /// 命令通道关闭（宿主线程已退出）。
+    Closed,
+    /// 对端正常结束会话。
+    PeerEnded,
+    /// 连接已断开。
+    ConnectionLost,
+}
+
+/// 等待引擎操作时命令通道的优先结果。
+#[derive(Debug)]
+enum Urgent<T> {
+    /// 引擎操作完成。
+    Done(T),
+    /// 本机请求断开，应立即丢弃未完成的操作。
+    Disconnect,
+    /// 宿主关闭，应立即丢弃未完成的操作。
+    Shutdown,
+    /// 命令通道关闭。
+    Closed,
+}
+
+/// 等待耗时操作时继续观察命令通道：断开 / 关闭立即生效，其余命令暂存。
+///
+/// 对账、预演和服务对端请求都可能耗时（扫描大目录、发送大文件）；把这些
+/// 操作排在断开之后会让界面一直停在「正在断开」，所以断开 / 关闭必须能
+/// 抢占当前操作，并由调用方在丢弃 future 后清理状态。
+async fn await_urgent<T>(
+    future: impl std::future::Future<Output = T>,
+    commands: &mut mpsc::UnboundedReceiver<HostCommand>,
+    deferred: &mut VecDeque<HostCommand>,
+) -> Urgent<T> {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            output = &mut future => return Urgent::Done(output),
+            command = commands.recv() => match command {
+                Some(HostCommand::Disconnect) => return Urgent::Disconnect,
+                Some(HostCommand::Shutdown) => return Urgent::Shutdown,
+                Some(other) => deferred.push_back(other),
+                None => return Urgent::Closed,
+            },
+        }
+    }
+}
+
+/// 丢弃只属于刚结束会话的命令，避免断开后再弹「当前没有会话」。
+///
+/// 本地命令（共享、映射、回收站）与连接 / 配对命令保留：它们不依赖会话，
+/// 会话结束后仍应按原顺序执行。
+fn discard_stale_commands(deferred: &mut VecDeque<HostCommand>) {
+    deferred.retain(|command| {
+        !matches!(
+            command,
+            HostCommand::SyncPreview { .. }
+                | HostCommand::SyncExecute { .. }
+                | HostCommand::SyncCancel
+                | HostCommand::Disconnect
+        )
+    });
+}
+
 fn is_connection_closed(error: &EngineError) -> bool {
     matches!(
         error,
-        EngineError::Transport(TransportError::Read { .. } | TransportError::ConnectionLost { .. })
+        EngineError::Transport(
+            TransportError::Read { .. }
+                | TransportError::Write { .. }
+                | TransportError::ConnectionLost { .. }
+                | TransportError::ControlChannelUnavailable
+        )
     )
+}
+
+/// 对端正常结束或连接断开：不再额外弹错误提示，由 `Disconnected` 表达。
+fn is_expected_session_end(error: &EngineError) -> bool {
+    matches!(error, EngineError::PeerBye { .. }) || is_connection_closed(error)
+}
+
+fn session_end_detail(error: &EngineError) -> String {
+    match error {
+        EngineError::PeerBye { .. } => "对端结束会话".to_owned(),
+        _ if is_connection_closed(error) => "连接断开".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
+fn expected_end_stop(error: &EngineError) -> SessionStop {
+    if matches!(error, EngineError::PeerBye { .. }) {
+        SessionStop::PeerEnded
+    } else {
+        SessionStop::ConnectionLost
+    }
 }
 
 fn peer_fault_detail(fault: &Fault) -> String {

@@ -584,6 +584,18 @@ impl Engine {
         }
     }
 
+    /// 中止尚未完成的预演并释放严格方向租约。
+    ///
+    /// 宿主在等待预演时收到断开命令，会直接丢弃 `prepare_sync` 的 future；
+    /// 此时没有 `PreparedSync` 可交给 [`Self::cancel_sync`]，需要这个入口清掉
+    /// 已经占用的严格租约（宽松模式为空操作）。预演不写用户数据，中途丢弃
+    /// future 不会留下半完成状态。
+    pub fn abort_prepare(&mut self, mapping_id: MappingId, mode: SyncMode) {
+        if mode == SyncMode::Strict {
+            self.end_strict(mapping_id);
+        }
+    }
+
     /// 执行预演结果：按用户选择重新生成计划 → 执行 → 校验。
     ///
     /// 无论成功失败，严格方向租约都在返回前释放。

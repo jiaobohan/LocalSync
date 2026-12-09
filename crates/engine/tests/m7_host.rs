@@ -16,7 +16,7 @@ use localsync_engine::{
     ConflictChoice, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget, MappingView,
     PreviewClass, SyncTerminalView,
 };
-use localsync_proto::{PeerName, SyncMode};
+use localsync_proto::{Bye, ByeReason, Msg, PeerName, SyncMode};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1448,4 +1448,186 @@ async fn share_can_reuse_an_accepted_mirror_directory() {
     let _ = fs::remove_dir_all(&b_data);
     let _ = fs::remove_dir_all(&a_root);
     let _ = fs::remove_dir_all(&b_root);
+}
+
+/// 对账卡在对端消息上时，本机点「断开」必须立即结束会话；
+/// 会话已经结束后再次收到断开请求时也要补发终态，界面不能停在「正在断开」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn disconnect_during_reconcile_ends_session_and_reports_terminal_state() {
+    let a_data = temp_dir("reconcile-disconnect-a");
+    let b_data = temp_dir("reconcile-disconnect-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    // 先建立并完成一次会话，保证 A 关闭时 B 确实处于已连接状态。
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(
+        &mut a,
+        "A 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
+    wait_for(&mut b, "B 的对账完成", |event| {
+        matches!(event, HostEvent::Mappings(_))
+    })
+    .await;
+
+    // 用 A 的真实身份重连 B，但不回复 B 的对账请求：B 会停在 reconcile 里。
+    let a_identity = localsync_platform::IdentityStore::new(&a_data)
+        .load_or_create()
+        .unwrap();
+    drop(a);
+    wait_for(&mut b, "A 关闭后的断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    let fake_a = localsync_transport::PeerEndpoint::bind(
+        a_identity,
+        PeerName::new("a").unwrap(),
+        localsync_proto::Capabilities::STREAMING_MANIFEST,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let b_id = b.device_id();
+    let session = fake_a.dial(b.listen_addr(), Some(b_id)).await.unwrap();
+    let info = session.establish(Some(b_id)).await.unwrap();
+    assert_eq!(info.peer_device_id, b_id);
+
+    wait_for(&mut b, "B 重新接受 A", |event| {
+        matches!(event, HostEvent::Connected(_))
+    })
+    .await;
+
+    // B 已发出 MappingsGet 并在等列表；只读不回复，保持对账未完成。
+    let message = tokio::time::timeout(Duration::from_secs(5), session.recv_message())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(message, Msg::MappingsGet(_)));
+
+    // 读到 Bye 后回一条 Bye，避免主动断开方等满 2 秒。
+    let peer = tokio::spawn(async move {
+        while let Ok(message) = session.recv_message().await {
+            if matches!(message, Msg::Bye(_)) {
+                let _ = session
+                    .send_message(&Msg::Bye(Bye {
+                        reason: ByeReason::SessionEnd,
+                    }))
+                    .await;
+                break;
+            }
+        }
+        session.close();
+    });
+
+    b.send(HostCommand::Disconnect);
+    let event = wait_for(
+        &mut b,
+        "对账中主动断开",
+        |event| matches!(event, HostEvent::Disconnected { detail, .. } if detail == "本机主动断开"),
+    )
+    .await;
+    assert!(matches!(event, HostEvent::Disconnected { .. }));
+    tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 会话已结束，界面迟到地再发一次断开：必须再次收到终态而不是被忽略。
+    b.send(HostCommand::Disconnect);
+    let event = wait_for(
+        &mut b,
+        "空闲状态下的断开",
+        |event| matches!(event, HostEvent::Disconnected { detail, .. } if detail == "本机主动断开"),
+    )
+    .await;
+    assert!(matches!(event, HostEvent::Disconnected { .. }));
+
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+/// 对账期间对端关闭连接：本机已发出 `Connected`，必须补发 `Disconnected`，
+/// 不能留下永久「已连接」的界面状态。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn peer_loss_during_reconcile_reports_disconnected() {
+    let a_data = temp_dir("reconcile-loss-a");
+    let b_data = temp_dir("reconcile-loss-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    // 先建立并完成一次会话，保证 A 关闭时 B 确实处于已连接状态。
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(
+        &mut a,
+        "A 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
+    wait_for(&mut b, "B 的对账完成", |event| {
+        matches!(event, HostEvent::Mappings(_))
+    })
+    .await;
+
+    let a_identity = localsync_platform::IdentityStore::new(&a_data)
+        .load_or_create()
+        .unwrap();
+    drop(a);
+    wait_for(&mut b, "A 关闭后的断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    let fake_a = localsync_transport::PeerEndpoint::bind(
+        a_identity,
+        PeerName::new("a").unwrap(),
+        localsync_proto::Capabilities::STREAMING_MANIFEST,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let b_id = b.device_id();
+    let session = fake_a.dial(b.listen_addr(), Some(b_id)).await.unwrap();
+    session.establish(Some(b_id)).await.unwrap();
+
+    wait_for(&mut b, "B 重新接受 A", |event| {
+        matches!(event, HostEvent::Connected(_))
+    })
+    .await;
+
+    // 对账尚未完成就关闭连接：旧实现只发 Error，不发 Disconnected。
+    session.close();
+    let event = wait_for(&mut b, "对账中断后的终态", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    let HostEvent::Disconnected { detail, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(detail, "连接断开");
+
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
 }
