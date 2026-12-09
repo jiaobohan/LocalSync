@@ -1752,13 +1752,10 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         HostEvent::Preview(preview) => {
             state.previewing = false;
             window.set_previewing(false);
-            let (counts, counts_detail) = preview_texts(&preview);
             let title = preview_title(&preview, &state.mappings, &state.trusted);
             let confirmation = preview.confirmation.is_some();
             window.set_preview_title(title.into());
             window.set_preview_mode(mode_label(preview.mode).into());
-            window.set_preview_counts(counts.into());
-            window.set_preview_counts_detail(counts_detail.into());
             window.set_preview_open(true);
             window.set_summary_open(false);
             window.set_summary_text("".into());
@@ -3070,6 +3067,53 @@ fn preview_category(action: PreviewAction) -> i32 {
     }
 }
 
+/// 预演面板计数的唯一口径：每条差异只归一类，彼此不重叠。
+///
+/// 不能直接相加宿主下发的 `PreviewCounts`：`pulls` 已含覆盖、`pending`
+/// 已含冲突，再相加会把更新与冲突各算两次。面板统一使用本结构，保证
+/// `全部 = 将变化 + 保留`、`将变化 = 新增 + 更新 + 删除 + 待处理`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PreviewTally {
+    total: usize,
+    added: usize,
+    updated: usize,
+    deleted: usize,
+    conflicts: usize,
+    pending: usize,
+    collisions: usize,
+    retained: usize,
+}
+
+impl PreviewTally {
+    /// 从预演条目归类；`Same` 条目不在预演清单里，统计时也要跳过。
+    fn from_items(items: &[PreviewItemView]) -> Self {
+        let mut tally = Self::default();
+        for item in items.iter().filter(|item| item.class != PreviewClass::Same) {
+            tally.total += 1;
+            match item.action {
+                PreviewAction::Pull => tally.added += 1,
+                PreviewAction::PullOverwrite | PreviewAction::ArchiveAndPull => tally.updated += 1,
+                PreviewAction::Trash => tally.deleted += 1,
+                PreviewAction::Conflict => tally.conflicts += 1,
+                PreviewAction::MarkPending => tally.pending += 1,
+                PreviewAction::SkipCollision => tally.collisions += 1,
+                PreviewAction::Skip | PreviewAction::KeepLocal => tally.retained += 1,
+            }
+        }
+        tally
+    }
+
+    /// 「待处理」chip：冲突、待定与折叠碰撞。
+    fn attention(self) -> usize {
+        self.conflicts + self.pending + self.collisions
+    }
+
+    /// 「将变化」与状态行的「N 项待处理」：等于各动作 chip 之和。
+    fn actionable(self) -> usize {
+        self.added + self.updated + self.deleted + self.attention()
+    }
+}
+
 fn preview_group(path: &std::path::Path) -> String {
     path.parent()
         .and_then(|parent| parent.components().next())
@@ -3078,7 +3122,7 @@ fn preview_group(path: &std::path::Path) -> String {
         .unwrap_or_else(|| "根目录".to_owned())
 }
 
-/// 生成某个过滤器下的差异行；同组条目按目录聚集，便于连续阅读。
+/// 生成全部差异行；同一目录组的条目排在一起，便于连续阅读。
 fn preview_rows(items: &[PreviewItemView], conflicts: &[ConflictState]) -> Vec<PreviewRow> {
     let mut rows: Vec<(String, PreviewRow)> = items
         .iter()
@@ -3122,18 +3166,14 @@ fn preview_rows(items: &[PreviewItemView], conflicts: &[ConflictState]) -> Vec<P
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-fn preview_filter_labels(all: &[PreviewRow]) -> Vec<SharedString> {
-    let attention = all
-        .iter()
-        .filter(|row| row.conflict_index >= 0 || row.filter == 1)
-        .count();
+fn preview_filter_labels(tally: PreviewTally) -> Vec<SharedString> {
     vec![
-        format!("全部 {}", all.len()).into(),
-        format!("待处理 {attention}").into(),
-        format!("新增 {}", all.iter().filter(|row| row.filter == 2).count()).into(),
-        format!("更新 {}", all.iter().filter(|row| row.filter == 3).count()).into(),
-        format!("删除 {}", all.iter().filter(|row| row.filter == 4).count()).into(),
-        format!("冲突 {}", all.iter().filter(|row| row.filter == 5).count()).into(),
+        format!("全部 {}", tally.total).into(),
+        format!("待处理 {}", tally.attention()).into(),
+        format!("新增 {}", tally.added).into(),
+        format!("更新 {}", tally.updated).into(),
+        format!("删除 {}", tally.deleted).into(),
+        format!("冲突 {}", tally.conflicts).into(),
     ]
 }
 
@@ -3219,18 +3259,12 @@ fn preview_warning(state: &UiState) -> String {
 }
 
 /// 预演状态行：冲突全部选择后不再显示「待处理」；执行 / 失败后由会话事件接管。
-fn preview_status(state: &UiState) -> Option<String> {
+fn preview_status(state: &UiState, tally: PreviewTally) -> Option<String> {
     let preview = state.preview.as_ref()?;
     if preview.executed {
         return None;
     }
-    let counts = &preview.view.counts;
-    let actionable = counts
-        .pulls
-        .saturating_add(counts.overwrites)
-        .saturating_add(counts.trashes)
-        .saturating_add(counts.conflicts)
-        .saturating_add(counts.pending);
+    let actionable = tally.actionable();
     let unresolved = unresolved_conflicts(state);
     if unresolved == 0 {
         Some(format!("检查完成：{actionable} 项待处理，冲突已全部选择"))
@@ -3247,13 +3281,14 @@ fn refresh_preview_state(window: &MainWindow, state: &UiState, models: &Models) 
         return;
     };
     let all = preview_rows(&preview.view.items, &state.conflicts);
+    let tally = PreviewTally::from_items(&preview.view.items);
     let filtered: Vec<PreviewRow> = if state.preview_filter == 0 {
         all.clone()
     } else {
         all.iter()
             .filter(|row| {
                 if state.preview_filter == 1 {
-                    row.conflict_index >= 0 || row.filter == 1
+                    row.filter == 5 || row.filter == 1
                 } else {
                     row.filter == state.preview_filter
                 }
@@ -3261,13 +3296,15 @@ fn refresh_preview_state(window: &MainWindow, state: &UiState, models: &Models) 
             .cloned()
             .collect()
     };
-    models.preview_filters.set_vec(preview_filter_labels(&all));
+    models.preview_filters.set_vec(preview_filter_labels(tally));
     models.preview.set_vec(filtered);
     window.set_preview_filter(state.preview_filter);
-    window.set_preview_total(all.len().to_string().into());
+    window.set_preview_total(tally.total.to_string().into());
+    window.set_preview_counts(tally.actionable().to_string().into());
+    window.set_preview_counts_detail(preview_detail(&preview.view, tally).into());
     window.set_preview_same(preview.view.counts.same.to_string().into());
     window.set_preview_warning(preview_warning(state).into());
-    if let Some(status) = preview_status(state) {
+    if let Some(status) = preview_status(state, tally) {
         window.set_status_error(false);
         window.set_status_kind(0);
         window.set_status(status.into());
@@ -3292,32 +3329,25 @@ fn save_conflict_choices(window: &MainWindow, state: &mut UiState, models: &Mode
     true
 }
 
-/// 预演头部的一行统计与完整口径。
+/// 预演头部悬停提示：完整分类，与 chip 使用同一份 [`PreviewTally`]。
 ///
-/// 常规窗口（900×600）下必须保持单行：头部每多一行，差异列表就少一行可见
-/// （M7e 验收时 7 项差异只能看到约 2 行）。完整分类放在悬停提示里。
-fn preview_texts(view: &SyncPreviewView) -> (String, String) {
-    let counts = &view.counts;
-    let actionable = counts
-        .pulls
-        .saturating_add(counts.overwrites)
-        .saturating_add(counts.trashes)
-        .saturating_add(counts.conflicts)
-        .saturating_add(counts.pending);
+/// 常规窗口（900×600）下头部必须保持单行：完整分类放在悬停提示里。
+fn preview_detail(view: &SyncPreviewView, tally: PreviewTally) -> String {
     let mut detail = format!(
-        "将下载 {} 个文件 · 替换 {} 个 · 删除 {} 个（先入回收站） · 保留 {} 个 · 冲突 {} 个 · 待定 {} 个 · 无变化 {} 个",
-        counts.pulls,
-        counts.overwrites,
-        counts.trashes,
-        counts.retains,
-        counts.conflicts,
-        counts.pending,
-        counts.same
+        "新增 {} 项 · 更新 {} 项 · 删除 {} 项（先入回收站） · 冲突 {} 项 · 待定 {} 项 · 碰撞 {} 项 · 保留 {} 项 · 无变化 {} 项",
+        tally.added,
+        tally.updated,
+        tally.deleted,
+        tally.conflicts,
+        tally.pending,
+        tally.collisions,
+        tally.retained,
+        view.counts.same
     );
     if view.compare == CompareMode::NameOnly {
         detail.push_str(" · 按名称比较：同名同路径不校验内容");
     }
-    (actionable.to_string(), detail)
+    detail
 }
 
 fn preview_title(
@@ -6557,6 +6587,115 @@ mod tests {
             h.models.preview.row_data(0).unwrap().path,
             "docs/conflict.txt"
         );
+    }
+
+    /// 面板计数只能来自逐行动作，不能直接相加宿主统计：
+    /// `pulls` 含覆盖、`pending` 含冲突，相加会重复计数。
+    #[test]
+    fn preview_counts_come_from_distinct_rows() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![ready.clone()]));
+        h.apply(connected_event(0xab, "laptop"));
+        h.select(ready.mapping_id);
+        // 宿主统计故意与逐行清单不一致：面板必须以逐行清单为准。
+        h.apply(preview_event(
+            ready.mapping_id,
+            PreviewCounts {
+                total: 99,
+                same: 8,
+                pulls: 50,
+                overwrites: 40,
+                trashes: 30,
+                conflicts: 20,
+                pending: 10,
+                retains: 5,
+                ..PreviewCounts::default()
+            },
+            vec![
+                item(
+                    "docs/new.txt",
+                    PreviewClass::RemoteOnly,
+                    PreviewAction::Pull,
+                    None,
+                    Some(10),
+                ),
+                item(
+                    "docs/updated.txt",
+                    PreviewClass::RemoteChanged,
+                    PreviewAction::PullOverwrite,
+                    Some(5),
+                    Some(6),
+                ),
+                item(
+                    "docs/old.txt",
+                    PreviewClass::LocalOnly,
+                    PreviewAction::Trash,
+                    Some(7),
+                    None,
+                ),
+                item(
+                    "docs/conflict.txt",
+                    PreviewClass::DifferentBoth,
+                    PreviewAction::Conflict,
+                    Some(1),
+                    Some(2),
+                ),
+                item(
+                    "docs/pending.txt",
+                    PreviewClass::DifferentBoth,
+                    PreviewAction::MarkPending,
+                    Some(3),
+                    Some(4),
+                ),
+                item(
+                    "docs/collision.txt",
+                    PreviewClass::PathCollision,
+                    PreviewAction::SkipCollision,
+                    None,
+                    None,
+                ),
+                item(
+                    "docs/keep.txt",
+                    PreviewClass::LocalOnly,
+                    PreviewAction::KeepLocal,
+                    Some(8),
+                    None,
+                ),
+            ],
+            None,
+        ));
+
+        // 全部 7 = 将变化 6 + 保留 1；将变化 6 = 新增 1 + 更新 1 + 删除 1 + 待处理 3。
+        assert_eq!(h.window.get_preview_total(), "7");
+        assert_eq!(h.window.get_preview_counts(), "6");
+        let filters: Vec<String> = (0..6)
+            .filter_map(|index| h.window.get_preview_filters().row_data(index))
+            .map(|label| label.to_string())
+            .collect();
+        assert_eq!(
+            filters,
+            ["全部 7", "待处理 3", "新增 1", "更新 1", "删除 1", "冲突 1"]
+        );
+        assert_eq!(
+            h.window.get_status(),
+            "检查完成：6 项待处理，1 个冲突待解决"
+        );
+        let detail = h.window.get_preview_counts_detail();
+        for part in [
+            "新增 1 项",
+            "更新 1 项",
+            "删除 1 项",
+            "冲突 1 项",
+            "待定 1 项",
+            "碰撞 1 项",
+            "保留 1 项",
+            "无变化 8 项",
+        ] {
+            assert!(detail.contains(part), "统计口径缺少 {part}：{detail}");
+        }
     }
 
     #[test]
