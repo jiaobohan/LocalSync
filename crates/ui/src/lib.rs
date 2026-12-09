@@ -4284,6 +4284,82 @@ mod tests {
         assert_eq!(harness.window.get_status(), "已断开：本机主动断开");
     }
 
+    /// 断开后的提示条按内容取高：曾参与剩余空间分配，把短提示拉成半屏空白横幅，
+    /// 页面标题被推到窗口中部。这里用「添加设备」按钮的位置作为页面内容起点。
+    #[test]
+    fn disconnect_notice_stays_compact_above_page_content() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(connected_event(0xab, "peer"));
+        harness.apply(HostEvent::Disconnected {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            detail: "本机主动断开".to_owned(),
+        });
+        assert_eq!(harness.window.get_status_kind(), 2);
+
+        let image = harness.render(900.0, 600.0);
+        let action = teal_pixels(&image, 600, 900, 0, 600);
+        assert!(!action.is_empty(), "断开后页面缺少「添加设备」按钮");
+        let top = action.iter().map(|(_, y)| *y).min().unwrap();
+        assert!(
+            top < 120,
+            "断开提示条占用了过多纵向空间：页面首个操作从 y={top} 开始"
+        );
+    }
+
+    /// 侧栏状态摘要只占一行：长错误曾把「本机」与「退出」挤出侧栏。
+    #[test]
+    fn long_status_keeps_sidebar_footer_visible() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.window.set_status(
+            "连接失败：证书链校验未通过，对端证书与信任库中的设备身份不一致，请删除后重新配对。"
+                .repeat(8)
+                .into(),
+        );
+        harness.window.set_status_kind(3);
+
+        let _ = harness.render(900.0, 600.0);
+        let height = harness.window.get_session_card_height();
+        assert!(
+            height > 0.0 && height < 120.0,
+            "侧栏会话卡片被长状态撑高：height={height}"
+        );
+    }
+
+    /// 预演失败摘要必须铺满右栏：没有统计卡片时，隐式 max-width 曾把
+    /// 长错误挤成一条窄列。
+    #[test]
+    fn summary_error_notice_fills_the_preview_pane() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        harness.apply(connected_event(0xab, "laptop"));
+        harness.open_device(DeviceId::from_bytes([0xab; 32]));
+        harness.select(accepted.mapping_id);
+        harness.apply(preview_event(
+            accepted.mapping_id,
+            PreviewCounts::default(),
+            Vec::new(),
+            None,
+        ));
+        harness.apply(HostEvent::Error {
+            detail:
+                "同步失败：证书链校验未通过，对端证书与信任库中的设备身份不一致，请删除后重新配对。"
+                    .repeat(8),
+        });
+        assert!(harness.window.get_summary_open());
+
+        let _ = harness.render(900.0, 600.0);
+        let width = harness.window.get_summary_notice_width();
+        assert!(width > 300.0, "预演失败提示被挤成窄列：width={width}");
+    }
+
     #[test]
     fn mapping_dialog_completion_restores_connection_status() {
         init_headless_backend();

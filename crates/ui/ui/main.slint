@@ -160,6 +160,8 @@ component Sidebar inherits Rectangle {
     in property <string> session-direction;
     in property <bool> outbound;
     in property <string> status;
+    // 会话卡片高度（布局回归）：状态摘要必须保持单行。
+    out property <length> card-height: 0px;
     in property <string> device-id;
     in property <string> device-id-full;
 
@@ -294,6 +296,7 @@ component Sidebar inherits Rectangle {
             vertical-stretch: 0;
             border-radius: Theme.radius-md;
             background: Theme.surface-muted;
+            changed height => { root.card-height = self.height; }
             VerticalBox {
                 padding: Theme.space-3;
                 spacing: Theme.space-2;
@@ -329,7 +332,18 @@ component Sidebar inherits Rectangle {
                     text: root.status;
                     font-size: Theme.font-caption;
                     color: Theme.text-secondary;
-                    wrap: word-wrap;
+                    // 侧栏只留一行摘要，避免长错误把本机信息与退出入口挤出侧栏；
+                    // 完整内容在页内状态条常驻，悬停也可查看。
+                    overflow: elide;
+                    Tooltip {
+                        Text {
+                            text: root.status;
+                            font-size: Theme.font-small;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                            max-width: 360px;
+                        }
+                    }
                 }
 
                 if root.connected : HorizontalBox {
@@ -603,6 +617,9 @@ export component MainWindow inherits Window {
     out property <length> content-height: tabs-viewport.height;
     // 页签内容列宽度（布局回归）：移动端单栏必须铺满窗口。
     out property <length> page-width: tabs-viewport.width;
+    // 侧栏会话卡片与预演失败提示的布局回归。
+    out property <length> session-card-height: 0px;
+    out property <length> summary-notice-width: 0px;
     out property <length> preview-list-space: 0px;
     out property <length> preview-footer-height: 0px;
     out property <length> preview-pane-height: max(0px, root.content-height - 24px);
@@ -732,6 +749,7 @@ export component MainWindow inherits Window {
             session-direction: root.session-direction;
             outbound: root.outbound;
             status: root.status;
+            changed card-height => { root.session-card-height = self.card-height; }
             device-id: root.device-id;
             device-id-full: root.device-id-full;
             switch-tab(index) => { root.switch-tab(index); }
@@ -851,8 +869,12 @@ export component MainWindow inherits Window {
             // 页内通知：只提示需要用户处理的状态
             // --------------------------------------------------------------
             if root.status != "" && root.status-kind >= 2 : Rectangle {
+                // 通知条按内容取高，不能参与页签区域之外的剩余空间分配，
+                // 否则一条短提示会被拉成整块空白横幅。
+                vertical-stretch: 0;
+                height: status-row.preferred-height;
                 background: Theme.background;
-                HorizontalBox {
+                status-row := HorizontalBox {
                     width: min(parent.width, Theme.content-max-width);
                     x: (parent.width - self.width) / 2;
                     padding-left: root.page-pad;
@@ -1240,6 +1262,9 @@ export component MainWindow inherits Window {
                     // 右栏：目录详情 / 预演。
                     if !root.single-pane || root.selected-mapping != "" : right-pane := VerticalBox {
                         horizontal-stretch: 1;
+                        // 隐式 max-width 会被内容压窄：预演摘要没有统计卡片时，
+                        // 右栏只剩按钮宽度，长错误提示会被挤成一条窄列。
+                        max-width: 100000px;
                         vertical-stretch: 1;
                         padding: 0px;
                         min-height: 0px;
@@ -1342,6 +1367,7 @@ export component MainWindow inherits Window {
 
                             if root.summary-open : VerticalBox {
                                 vertical-stretch: 1;
+                                horizontal-stretch: 1;
                                 spacing: Theme.space-3;
 
                                 HorizontalBox {
@@ -1355,9 +1381,11 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
-                                Notice {
+                                summary-notice := Notice {
                                     text: root.summary-subtitle;
                                     tone: root.summary-tone;
+                                    horizontal-stretch: 1;
+                                    changed width => { root.summary-notice-width = self.width; }
                                 }
 
                                 Rectangle { vertical-stretch: 1; }
