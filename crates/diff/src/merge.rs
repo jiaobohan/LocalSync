@@ -2,15 +2,19 @@
 //!
 //! 规格：`doc/StateMachine.md` 第二、三节。
 //!
-//! 折叠碰撞的判定是**单点**的：同一归一化键下出现两条及以上条目（不论来自本机还是
-//! 源端，也不论两条路径是否字面相同）即整键标记 `PathCollision`，跳过本轮回合并
-//! 上报 `Fault`。绝不按"先到先得"合并。
+//! 折叠碰撞的判定是**单点**的：同一归一化键下出现两条及以上**内容不同**的条目
+//! （不论来自本机还是源端）即整键标记 `PathCollision`，跳过本轮回合并上报 `Fault`，
+//! 绝不按“先到先得”合并。
+//!
+//! 例外：同一键下**跨侧各只有一条**且内容完全一致（`kind` / `size` / `hash` 相同）时，
+//! 它们只是同一个文件的路径写法变体（大小写、尾随点等），按 `Same` 处理，
+//! 不产生冲突、不拉取、不覆盖。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use localsync_proto::{ManifestEntry, PathBytes, PathKey, PathStyle, SyncMode};
 
-use crate::{Action, Baseline, ConflictChoice, DiffClass, classify, plan as decide};
+use crate::{Action, Baseline, ConflictChoice, DiffClass, classify, plan as decide, same_content};
 
 /// 一处折叠碰撞：同一归一化键下的所有原始路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,9 +124,13 @@ pub fn plan_mapping(
                 .entry(entry.path.as_bytes().to_vec())
                 .or_insert_with(|| entry.path.clone());
         }
-        // 碰撞条件：同一键下出现两条及以上条目。两份相同的原始路径重复出现（损坏输入）
-        // 也按碰撞处理：宁可跳过，也不按"先到先得"合并。
-        if paths.len() > 1 || locals.len() > 1 || remotes.len() > 1 {
+        // 碰撞条件：同一键下出现两条及以上条目。跨侧各一条且内容完全一致时，
+        // 只是路径写法不同（大小写、尾随点等），是同一个文件：按 Same 处理，
+        // 不拉取、不覆盖、不显示冲突。其余情况（内容不同、同一侧重复出现）
+        // 保持碰撞：宁可跳过，也不按“先到先得”合并。
+        let cross_side_identical =
+            locals.len() == 1 && remotes.len() == 1 && same_content(locals[0], remotes[0]);
+        if (paths.len() > 1 || locals.len() > 1 || remotes.len() > 1) && !cross_side_identical {
             let collision = Collision {
                 key: key.clone(),
                 paths: paths.into_values().collect(),
@@ -280,6 +288,54 @@ mod tests {
     }
 
     #[test]
+    fn same_key_with_identical_content_is_same_not_a_collision() {
+        // 大小写不同但内容一致（同一文件在大小写不敏感平台上的两种写法）：
+        // 不应显示冲突，也不应触发覆盖。
+        let plan = plan_mapping(
+            &[file("A.txt", 1, 1)],
+            &[file("a.txt", 1, 1)],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Strict,
+            |_| None,
+        );
+        assert!(plan.collisions.is_empty());
+        assert_eq!(plan.summary.same, 1);
+        assert_eq!(plan.summary.different, 0);
+        assert_eq!(plan.summary.pulls, 0);
+        let item = &plan.items[0];
+        assert_eq!(item.class, DiffClass::Same);
+        assert_eq!(item.action, Action::Skip);
+        assert_eq!(
+            item.local.as_ref().map(|entry| entry.path.display_lossy()),
+            Some("A.txt".to_owned())
+        );
+    }
+
+    #[test]
+    fn same_key_with_different_content_stays_a_collision() {
+        let plan = plan_mapping(
+            &[file("A.txt", 1, 1)],
+            &[file("a.txt", 2, 2)],
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Loose,
+            |_| None,
+        );
+        assert_eq!(plan.collisions.len(), 1);
+        assert_eq!(plan.summary.collisions, 1);
+        assert_eq!(plan.summary.same, 0);
+        let item = plan
+            .items
+            .iter()
+            .find(|item| item.class == DiffClass::PathCollision)
+            .unwrap();
+        assert_eq!(item.action, Action::SkipCollision);
+        assert!(item.local.is_none());
+        assert!(item.remote.is_none());
+    }
+
+    #[test]
     fn collision_is_detected_and_never_merged() {
         let plan = plan_mapping(
             &[file("A.txt", 1, 1), file("a.txt", 2, 2)],
@@ -301,10 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn same_key_on_both_sides_is_a_collision_too() {
+    fn same_key_with_kind_change_stays_a_collision() {
         let plan = plan_mapping(
             &[file("A.txt", 1, 1)],
-            &[file("a.txt", 1, 1)],
+            &[dir("a.txt")],
             |_| None,
             PathStyle::Insensitive,
             SyncMode::Loose,
@@ -381,7 +437,15 @@ mod tests {
 
     #[test]
     fn duplicate_identical_path_is_a_collision() {
+        // 同一侧重复出现属于损坏输入：不按先到先得合并。
         let plan = plan_for(&[file("a", 1, 1), file("a", 1, 1)], &[]);
+        assert_eq!(plan.collisions.len(), 1);
+        assert_eq!(plan.collisions[0].paths.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_path_with_different_content_is_a_collision() {
+        let plan = plan_for(&[file("a", 1, 1), file("a", 2, 2)], &[]);
         assert_eq!(plan.collisions.len(), 1);
         assert_eq!(plan.collisions[0].paths.len(), 1);
     }

@@ -321,6 +321,113 @@ async fn already_identical_files_get_a_baseline_without_transfer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn overwrite_refreshes_hash_cache_so_identical_files_are_not_replaced_again() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let a_root = TempDir::new("stale-source");
+    let b_root = TempDir::new("stale-target");
+    // 两端初始内容与 mtime 相同：缓存行 (size, mtime) 会与目标端旧文件一致。
+    // 源端随后改成同长度内容并还原 mtime（模拟保留时间戳的写入），强制重哈希
+    // 让源端清单反映新内容；目标端若不在覆盖后刷新缓存，下一轮会拿旧哈希
+    // 把已经一致的文件判成“对方已更新”并再次替换。
+    let stamp = 1_700_000_000_123_456_700_i64;
+    a_root.write("note.txt", b"version one");
+    b_root.write("note.txt", b"version one");
+    platform::set_mtime(&a_root.path.join("note.txt"), stamp).unwrap();
+    platform::set_mtime(&b_root.path.join("note.txt"), stamp).unwrap();
+
+    let mut engine_a = engine(b_id);
+    engine_a.set_force_rehash(true);
+    let mut engine_b = engine(a_id);
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id, &a_root, &b_root);
+
+    let serve_session = Arc::clone(&a_session);
+    let serve = tokio::spawn(async move {
+        let _ = engine_a.serve(&serve_session).await;
+    });
+
+    let mut progress = |_| {};
+    let first = engine_b
+        .pull_mapping(
+            &b_session,
+            mapping,
+            SyncMode::Loose,
+            &HashMap::new(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.pulled_files, 0, "内容一致不应传输");
+
+    a_root.write("note.txt", b"version two");
+    platform::set_mtime(&a_root.path.join("note.txt"), stamp).unwrap();
+
+    let second = engine_b
+        .pull_mapping(
+            &b_session,
+            mapping,
+            SyncMode::Loose,
+            &HashMap::new(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.pulled_files, 1);
+    assert_eq!(second.deleted_files, 1, "覆盖前旧版必须入回收站");
+    assert_eq!(b_root.read("note.txt"), b"version two");
+    assert_eq!(
+        second.verify_diff, 0,
+        "覆盖后两端内容一致，校验不应再有差异"
+    );
+    assert_eq!(second.terminal, localsync_engine::SyncTerminal::Consistent);
+
+    let key = PathBytes::from_utf8("note.txt")
+        .unwrap()
+        .key(platform::path_style());
+    let directory = engine_b
+        .store()
+        .mapping(mapping)
+        .unwrap()
+        .unwrap()
+        .local_directory_id
+        .unwrap();
+    let cached = engine_b
+        .store()
+        .hash_cache_get(directory, key.as_bytes())
+        .unwrap()
+        .expect("拉取落盘必须刷新哈希缓存");
+    assert_eq!(
+        cached.hash,
+        localsync_proto::Digest::from_bytes(*blake3::hash(b"version two").as_bytes())
+    );
+
+    // 第三轮：两端内容已一致，不得再次替换或产生校验差异。
+    let third = engine_b
+        .pull_mapping(
+            &b_session,
+            mapping,
+            SyncMode::Loose,
+            &HashMap::new(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.pulled_files, 0, "内容一致后不得再次替换");
+    assert_eq!(third.deleted_files, 0);
+    assert_eq!(third.verify_diff, 0);
+    assert_eq!(third.terminal, localsync_engine::SyncTerminal::Consistent);
+
+    close(&a_session, &b_session).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn resumed_pull_reuses_temp_prefix_and_verifies_full_hash() {
     let a_endpoint = endpoint("a");
     let b_endpoint = endpoint("b");

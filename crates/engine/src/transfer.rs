@@ -229,6 +229,9 @@ impl Engine {
         })?;
 
         let mapping = self.authorize_mapping(session, mapping_id)?;
+        let directory_id = mapping
+            .local_directory_id
+            .ok_or(EngineError::MappingNotAccepted(mapping_id))?;
         let root = platform::root_from_bytes(&mapping.local_root)?;
         let _ = cleanup_stale_temps(&root);
 
@@ -245,7 +248,15 @@ impl Engine {
 
             match self
                 .pull_file_once(
-                    session, mapping_id, entry, digest, target, known_size, log_id, progress,
+                    session,
+                    mapping_id,
+                    directory_id,
+                    entry,
+                    digest,
+                    target,
+                    known_size,
+                    log_id,
+                    progress,
                 )
                 .await?
             {
@@ -267,6 +278,7 @@ impl Engine {
         &mut self,
         session: &Session,
         mapping_id: MappingId,
+        directory_id: i64,
         entry: &ManifestEntry,
         digest: Digest,
         target: PullTarget,
@@ -453,6 +465,7 @@ impl Engine {
         };
         let path_key = entry.path.key(self.path_style()?);
         self.store_mut().commit_pull(
+            directory_id,
             mapping_id,
             path_key.as_bytes(),
             &baseline,

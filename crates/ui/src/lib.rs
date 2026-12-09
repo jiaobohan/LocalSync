@@ -3059,19 +3059,25 @@ fn preview_filter_labels(all: &[PreviewRow]) -> Vec<SharedString> {
 }
 
 fn item_detail(item: &PreviewItemView, conflicts: &[ConflictState]) -> String {
-    let action = if item.action == PreviewAction::Conflict {
-        conflicts
+    // 冲突行右侧已经有三选项按钮，顶部还有待解决数量；逐项重复
+    // “双方都有修改 · 需要你选择”没有信息量。这里改为显示该条目的
+    // 本机 / 对方大小（与冲突对话框一致），已选择时补上选择结果。
+    if item.action == PreviewAction::Conflict {
+        let mut detail = size_label(item.local_size, item.remote_size);
+        if let Some(choice) = conflicts
             .iter()
             .find(|conflict| conflict.key == item.path_key)
             .and_then(|conflict| conflict.choice)
-            .map_or_else(
-                || action_label(item.action).to_owned(),
-                |choice| format!("已选：{}", conflict_choice_label(choice)),
-            )
-    } else {
-        action_label(item.action).to_owned()
-    };
-    let mut detail = format!("{} · {action}", class_label(item.class));
+        {
+            detail.push_str(&format!(" · 已选：{}", conflict_choice_label(choice)));
+        }
+        return detail;
+    }
+    let mut detail = format!(
+        "{} · {}",
+        class_label(item.class),
+        action_label(item.action)
+    );
     if item.kind == Some(EntryKind::Dir) {
         detail.push_str(" · 目录");
     }
@@ -5813,7 +5819,35 @@ mod tests {
             .find(|row| row.path == "docs/conflict.txt")
             .expect("conflict.txt 应出现在差异行中");
         assert!(conflict.warning);
-        assert_eq!(conflict.detail, "双方都有修改 · 需要你选择");
+        assert_eq!(conflict.detail, "本机 3 B → 对方 4 B");
+    }
+
+    #[test]
+    fn conflict_rows_show_item_sizes_instead_of_a_repeated_hint() {
+        let items = vec![
+            item(
+                "docs/a.txt",
+                PreviewClass::DifferentBoth,
+                PreviewAction::Conflict,
+                Some(1),
+                Some(2),
+            ),
+            item(
+                "docs/b.txt",
+                PreviewClass::DifferentBoth,
+                PreviewAction::Conflict,
+                Some(3),
+                Some(4),
+            ),
+        ];
+        let rows = preview_rows(&items, &[]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].detail, "本机 1 B → 对方 2 B");
+        assert_eq!(rows[1].detail, "本机 3 B → 对方 4 B");
+        assert!(
+            rows.iter().all(|row| !row.detail.contains("需要你选择")),
+            "同一句提示不应逐项重复；每行显示自己的大小"
+        );
     }
 
     #[test]

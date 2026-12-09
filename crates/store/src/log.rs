@@ -360,8 +360,14 @@ mod tests {
             status: BaselineStatus::Synced,
             pending_since: None,
         };
+        let directory = store
+            .mapping(mapping)
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
         store
-            .commit_pull(mapping, b"key", &baseline, Some(log_id), 11)
+            .commit_pull(directory, mapping, b"key", &baseline, Some(log_id), 11)
             .unwrap();
 
         let record = store.sync_log(log_id).unwrap().unwrap();
@@ -372,6 +378,11 @@ mod tests {
             store.baseline(mapping, b"key").unwrap().unwrap().hash,
             baseline.hash
         );
+        // 拉取落盘同时刷新哈希缓存：下一轮扫描才能直接命中新内容。
+        let cached = store.hash_cache_get(directory, b"key").unwrap().unwrap();
+        assert_eq!(cached.size, baseline.size);
+        assert_eq!(cached.mtime_ns, baseline.mtime_ns);
+        assert_eq!(cached.hash, baseline.hash);
 
         store
             .finish_sync(log_id, SyncStatus::Consistent, Some(0), None, 200)
@@ -419,11 +430,28 @@ mod tests {
             pending_since: None,
         };
 
+        let directory = store
+            .mapping(mapping)
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
         let error = store
-            .commit_pull(mapping, b"key", &baseline, Some(SyncLogId(999)), 1)
+            .commit_pull(
+                directory,
+                mapping,
+                b"key",
+                &baseline,
+                Some(SyncLogId(999)),
+                1,
+            )
             .unwrap_err();
         assert!(matches!(error, StoreError::UnknownSyncLog { .. }));
         assert!(store.baseline(mapping, b"key").unwrap().is_none());
+        assert!(
+            store.hash_cache_get(directory, b"key").unwrap().is_none(),
+            "回滚必须同时撤销哈希缓存"
+        );
     }
 
     #[test]

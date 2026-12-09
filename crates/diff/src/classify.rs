@@ -71,18 +71,27 @@ pub fn classify(
         (Some(local), Some(remote)) => (local, remote),
     };
 
-    // 逐字对应 `doc/StateMachine.md` 的判定式：类型、大小、哈希都要相同。
-    // `hash.is_some() == hash.is_some()` 在 `Option` 相等时恒真，保留是为了与规格
-    // 一一对照（文件缺哈希属于损坏输入，不能因为比较式被简化而放过）。
-    let same = local.kind == remote.kind
-        && local.size == remote.size
-        && local.hash == remote.hash
-        && local.hash.is_some() == remote.hash.is_some();
-    if same {
+    if same_content(local, remote) {
         return DiffClass::Same;
     }
 
     DiffClass::Different(attribute(local, remote, baseline))
+}
+
+/// 两条条目的内容是否相同。
+///
+/// 逐字对应 `doc/StateMachine.md` 的判定式：类型、大小、哈希都要相同。
+/// `hash.is_some() == hash.is_some()` 在 `Option` 相等时恒真，保留是为了与规格
+/// 一一对照（文件缺哈希属于损坏输入，不能因为比较式被简化而放过）。
+///
+/// 折叠键下的路径变体（`A.txt` / `a.txt`）也要用同一判定：内容相同的条目
+/// 是同一个文件，不得因为原始路径写法不同被判成碰撞或触发覆盖。
+#[must_use]
+pub fn same_content(left: &ManifestEntry, right: &ManifestEntry) -> bool {
+    left.kind == right.kind
+        && left.size == right.size
+        && left.hash == right.hash
+        && left.hash.is_some() == right.hash.is_some()
 }
 
 /// 差异归属。只在 [`DiffClass::Different`] 时使用。

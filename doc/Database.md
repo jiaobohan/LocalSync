@@ -178,6 +178,8 @@ CREATE TABLE hash_cache (
 
 缓存键是 `(directory_id, path_key)`；同一目录的多条关系共用一份哈希。命中条件是 `size` 与 `mtime_ns` 与当前扫描结果 **完全相同**。扫描完整时删除本次未出现的键；扫描不完整时保留。
 
+拉取落盘成功后必须在同一事务内刷新该路径的缓存行（`size` / `mtime_ns` / `hash` 取自落盘结果）：缓存行只按 `size + mtime_ns` 命中，若保留旧哈希，下一轮扫描会把已经一致的文件误判成“对方已更新”并重复替换。
+
 ### 6. `sync_state` — 基线
 
 ```sql
@@ -255,7 +257,7 @@ CREATE INDEX trash_pending ON trash_index(directory_id, expires_at) WHERE restor
 | --- | --- |
 | 扫描并更新缓存 | `hash_cache` 批量 upsert；按批次提交 |
 | 代数推进 | `directories.generation + 1` 与 `directories.manifest_digest` 更新同事务 |
-| 拉取落盘 | 文件原子替换 → `sync_state` upsert → `sync_log` 计数更新，三者同事务 |
+| 拉取落盘 | 文件原子替换 → `sync_state` upsert → `hash_cache` 刷新 → `sync_log` 计数更新，同一事务 |
 | 删除入回收站 | 文件移动成功 → 解析本机目录 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
 | 映射对账 | 远端目录节点与 `mappings` 的增 / 删 / 更新同事务；一轮完整列表一次提交 |
 | 创建本端关系 | 复用 / 创建本机目录 → 创建远端目录节点 → `grants` 插入 → `mappings` 插入，同事务 |

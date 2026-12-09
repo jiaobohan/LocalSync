@@ -53,26 +53,16 @@ impl Store {
             return Ok(0);
         }
         let tx = self.connection.transaction()?;
-        {
-            let mut statement = tx.prepare(
-                "INSERT INTO hash_cache (directory_id, path_key, size, mtime_ns, hash, hashed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (directory_id, path_key) DO UPDATE SET
-                     size = excluded.size,
-                     mtime_ns = excluded.mtime_ns,
-                     hash = excluded.hash,
-                     hashed_at = excluded.hashed_at",
+        for (path_key, entry) in entries {
+            upsert_hash_cache(
+                &tx,
+                directory_id,
+                path_key,
+                entry.size,
+                entry.mtime_ns,
+                entry.hash,
+                now_ms,
             )?;
-            for (path_key, entry) in entries {
-                statement.execute(params![
-                    directory_id,
-                    path_key,
-                    i64::try_from(entry.size).map_err(|_| size_out_of_range())?,
-                    entry.mtime_ns,
-                    entry.hash.as_bytes().to_vec(),
-                    now_ms,
-                ])?;
-            }
         }
         tx.commit()?;
         Ok(entries.len())
@@ -122,6 +112,39 @@ impl Store {
             [directory_id],
         )?)
     }
+}
+
+/// 写入 / 更新一条哈希缓存行。
+///
+/// 拉取落盘与扫描写回共用同一实现：缓存行必须与磁盘上的 `(size, mtime_ns, hash)`
+/// 三者一致，否则下一轮扫描会把已经一致的内容误判成变化。
+pub(crate) fn upsert_hash_cache(
+    connection: &rusqlite::Connection,
+    directory_id: i64,
+    path_key: &[u8],
+    size: u64,
+    mtime_ns: i64,
+    hash: Digest,
+    now_ms: i64,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO hash_cache (directory_id, path_key, size, mtime_ns, hash, hashed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (directory_id, path_key) DO UPDATE SET
+             size = excluded.size,
+             mtime_ns = excluded.mtime_ns,
+             hash = excluded.hash,
+             hashed_at = excluded.hashed_at",
+        params![
+            directory_id,
+            path_key,
+            i64::try_from(size).map_err(|_| size_out_of_range())?,
+            mtime_ns,
+            hash.as_bytes().to_vec(),
+            now_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 fn map_entry(row: &Row<'_>) -> rusqlite::Result<HashCacheEntry> {
