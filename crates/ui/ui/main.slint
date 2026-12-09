@@ -694,6 +694,7 @@ export component MainWindow inherits Window {
     callback pair-peer(prefix: string, title: string);
     callback pair-respond(accept: bool);
     callback open-pair-requests();
+    callback dismiss-notice();
     callback pair-cancel();
     callback disconnect();
     callback switch-tab(index: int);
@@ -855,31 +856,6 @@ export component MainWindow inherits Window {
                         ghost: true;
                         enabled: !root.syncing;
                         clicked => { root.disconnect(); }
-                    }
-                }
-            }
-
-            // --------------------------------------------------------------
-            // 页内通知：只提示需要用户处理的状态
-            // --------------------------------------------------------------
-            if root.status != "" && root.status-kind >= 2 : Rectangle {
-                // 通知条按内容取高，不能参与页签区域之外的剩余空间分配，
-                // 否则一条短提示会被拉成整块空白横幅。
-                vertical-stretch: 0;
-                height: status-row.preferred-height;
-                background: Theme.background;
-                status-row := HorizontalBox {
-                    width: min(parent.width, Theme.content-max-width);
-                    x: (parent.width - self.width) / 2;
-                    padding-left: root.page-pad;
-                    padding-right: root.page-pad;
-                    padding-top: Theme.space-2;
-                    padding-bottom: 0px;
-
-                    Notice {
-                        text: root.status;
-                        tone: root.status-error ? 3 : root.status-kind;
-                        horizontal-stretch: 1;
                     }
                 }
             }
@@ -1336,10 +1312,13 @@ export component MainWindow inherits Window {
 
                                 if !root.summary-open && !root.short && root.preview-warning != "" : HorizontalBox {
                                     spacing: Theme.space-1;
+                                    // 行高由右侧按钮决定：图标、文字显式居中才能对齐。
+                                    cross-axis-alignment: center;
                                     Icon {
                                         name: "alert";
                                         size: 14px;
                                         color: root.preview-danger ? Theme.danger : Theme.warning;
+                                        cross-axis-self-alignment: center;
                                     }
                                     Text {
                                         text: root.preview-warning;
@@ -1347,6 +1326,7 @@ export component MainWindow inherits Window {
                                         color: root.preview-danger ? Theme.danger : Theme.warning;
                                         horizontal-stretch: 1;
                                         overflow: elide;
+                                        vertical-alignment: center;
                                     }
                                     if root.conflict-total > 0 : AppButton {
                                         text: "解决冲突";
@@ -2403,10 +2383,36 @@ export component MainWindow inherits Window {
         }
     }
 
+    // 页内通知：悬浮卡片，不参与页面布局。出现 / 关闭都不会把页头与列表推上推下。
+    // 与 Toast 共用底部栈：有 Toast 时叠在它上面，二者不重叠；避开移动端底部导航。
+    if root.status != "" && root.status-kind >= 2 : Rectangle {
+        // 宽度固定、高度取内容（一两行都按内容取高，不参与任何布局分配）。
+        // 只在内容区域内居中：不压到侧栏底部的「本机 / 退出」。
+        x: root.sidebar-width + (parent.width - root.sidebar-width - self.width) / 2;
+        width: min(parent.width - root.sidebar-width - 2 * root.page-pad, 640px);
+        height: notice-card.preferred-height;
+        y: parent.height - self.height - (root.mobile ? 76px : 28px)
+            - (root.toast != "" ? 44px + Theme.space-2 : 0px);
+        // 悬浮层需要与页面内容分层：阴影让“盖在上面”看得清楚。
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000026;
+        drop-shadow-offset-y: 4px;
+
+        notice-card := Notice {
+            width: 100%;
+            text: root.status;
+            tone: root.status-error ? 3 : root.status-kind;
+            // 错误与提示由用户关闭，或由下一次状态事件替换（不被 mDNS 刷新冲掉）。
+            dismissible: true;
+            dismissed => { root.dismiss-notice(); }
+        }
+    }
+
     if root.toast != "" : Rectangle {
-        x: (parent.width - self.width) / 2;
+        // 与悬浮提示共用内容区域中线，两者叠放时左右对齐。
+        x: root.sidebar-width + (parent.width - root.sidebar-width - self.width) / 2;
         y: parent.height - self.height - (root.mobile ? 76px : 28px);
-        width: min(parent.width - 32px, 440px);
+        width: min(parent.width - root.sidebar-width - 32px, 440px);
         height: 44px;
         border-radius: Theme.radius-md;
         background: Theme.surface;
@@ -2414,6 +2420,9 @@ export component MainWindow inherits Window {
         border-color: root.toast-error ? Theme.danger : Theme.border;
 
         HorizontalBox {
+            // 圆角胶囊高 44px：图标与单行文字必须显式居中，否则会一起贴顶。
+            // 只居中交叉轴，主轴仍从左排列（否则文字会被推到胶囊中间）。
+            cross-axis-alignment: center;
             padding-left: Theme.space-3;
             padding-right: Theme.space-3;
             spacing: Theme.space-2;
@@ -2421,6 +2430,7 @@ export component MainWindow inherits Window {
                 name: root.toast-error ? "alert" : "check";
                 size: 16px;
                 color: root.toast-error ? Theme.danger : Theme.success;
+                cross-axis-self-alignment: center;
             }
             Text {
                 text: root.toast;
@@ -2428,6 +2438,7 @@ export component MainWindow inherits Window {
                 color: Theme.text;
                 horizontal-stretch: 1;
                 overflow: elide;
+                vertical-alignment: center;
             }
         }
     }

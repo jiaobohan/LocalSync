@@ -172,6 +172,76 @@ export component AppButton inherits Rectangle {
     }
 }
 
+// 纯图标按钮：只承载一个轻操作（关闭提示等）。点击区域不小于 28px，
+// 键盘焦点与无障碍标签与主按钮一致。
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <length> size: 28px;
+    in property <bool> enabled: true;
+
+    callback clicked;
+
+    width: root.size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-height: root.size;
+    max-height: root.size;
+    border-radius: Theme.radius-md;
+    background: transparent;
+    forward-focus: focus;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    states [
+        disabled when !root.enabled : { opacity: 0.4; }
+        pressed when touch.pressed && root.enabled : { background: Theme.surface-hover; }
+        hover when touch.has-hover && root.enabled : { background: Theme.surface-hover; }
+    ]
+
+    Icon {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        name: root.icon;
+        size: 16px;
+        color: Theme.text-secondary;
+    }
+
+    if focus.has-focus && root.enabled : Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: root.border-radius;
+        background: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 // 移动端底部导航项：图标 + 文字 + 底部指示器，不使用主按钮表示当前页。
 export component NavTab inherits Rectangle {
     in property <string> text;
@@ -466,7 +536,10 @@ export component Notice inherits Rectangle {
     in property <string> text;
     in property <int> tone: 0;
     in property <string> action-text;
+    /// 是否显示关闭按钮：页内常驻通知可手动关闭，对话框内的提示不自带关闭。
+    in property <bool> dismissible: false;
     callback action;
+    callback dismissed;
 
     min-height: 36px;
     border-radius: Theme.radius-md;
@@ -494,6 +567,9 @@ export component Notice inherits Rectangle {
                 : root.tone == 1 ? Theme.success
                 : root.tone == 2 ? Theme.warning
                 : Theme.danger;
+            // 行高由右侧按钮（28px）决定：图标必须显式居中，否则贴顶，
+            // 与单行文字、两行折行文字都对不齐。
+            cross-axis-self-alignment: center;
         }
 
         Text {
@@ -510,6 +586,12 @@ export component Notice inherits Rectangle {
             small: true;
             ghost: true;
             clicked => { root.action(); }
+        }
+
+        if root.dismissible : IconButton {
+            icon: "close";
+            label: "关闭提示";
+            clicked => { root.dismissed(); }
         }
     }
 }

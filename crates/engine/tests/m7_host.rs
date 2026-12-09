@@ -619,6 +619,54 @@ async fn untrusted_peer_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn connecting_to_an_offline_peer_reports_timeout_before_idle_limit() {
+    let b_data = temp_dir("offline-b");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    // 黑洞端口：占住一个 UDP 端口但永不回应，等价于对端已离线（发出去的报文
+    // 有去无回），且不会因 ICMP 端口不可达让错误提前到达，结果稳定是超时。
+    let black_hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = black_hole.local_addr().unwrap();
+
+    let started = std::time::Instant::now();
+    b.send(HostCommand::Connect {
+        target: HostTarget::Direct(addr),
+    });
+    let event = wait_for(&mut b, "连接超时", |event| {
+        assert!(
+            !matches!(event, HostEvent::Connected(_)),
+            "对端不在线时不得报告已连接"
+        );
+        matches!(event, HostEvent::Error { .. })
+    })
+    .await;
+    let HostEvent::Error { detail } = event else {
+        unreachable!();
+    };
+    assert!(
+        detail.contains("离线"),
+        "错误文案要指出对端可能已离线：{detail}"
+    );
+    assert!(
+        !detail.contains("timed out"),
+        "不得把 QUIC 英文原因直接抛给用户：{detail}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "不能等到 QUIC 空闲上限（60 s）才给结论：{elapsed:?}"
+    );
+
+    drop(black_hole);
+    drop(b);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     let a_data = temp_dir("trash-a");
     let b_data = temp_dir("trash-b");

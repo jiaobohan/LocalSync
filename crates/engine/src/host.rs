@@ -778,6 +778,11 @@ const PAIR_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 const PAIR_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 /// 出站配对建连 / 握手的时限，避免双方同时点配对时长时间互等。
 const PAIR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 普通连接的拨号 + 握手时限。对端离线时 QUIC 只会在空闲上限（60 s）报超时，
+/// 界面就会长时间停在「正在连接」；局域网内 8 秒无回应已足够判定对端不在线。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// 连接超时的用户面说明：对端离线是最常见的原因，需要给出可操作结论。
+const CONNECT_TIMEOUT_DETAIL: &str = "连接超时：对端无响应，设备可能已离线";
 /// 只拿到冗余连接时，等待另一条（规范方向）连接的竞争窗口。
 const PAIR_RACE_WINDOW: Duration = Duration::from_millis(500);
 /// 竞争窗口到期、本机出站仍在拨号时的一次短宽限；避免为一条不会被接受的
@@ -1188,23 +1193,35 @@ impl Host {
         let Some(addr) = self.resolve_target(target) else {
             return;
         };
-        let session = match self.endpoint.dial(addr, None).await {
-            Ok(session) => session,
-            Err(error) => {
-                self.error(&error);
+        // 拨号与握手共用一个时限：对端离线时 QUIC 要等满空闲上限（60 s）才报
+        // 超时，界面会长时间停在「正在连接」。局域网内 8 秒无回应即可判定对端
+        // 不在线；超时丢弃 `Connecting` 时 quinn 会中止这次连接尝试。
+        let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let session = self.endpoint.dial(addr, None).await?;
+            match session.establish(None).await {
+                Ok(info) => Ok((session, info)),
+                Err(error) => {
+                    session.close();
+                    Err(error)
+                }
+            }
+        })
+        .await;
+        let (session, info) = match opened {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(error)) => {
+                self.error_detail(&connect_failure_detail(&error));
                 return;
             }
-        };
-        let info = match session.establish(None).await {
-            Ok(info) => info,
-            Err(error) => {
-                self.error(&error);
-                session.close();
+            Err(_elapsed) => {
+                self.error_detail(CONNECT_TIMEOUT_DETAIL);
                 return;
             }
         };
         if !self.note_connection(&session, &info) {
-            self.error_detail("设备尚未配对：请先配对");
+            // 界面只会拨已配对设备（发现地址 / 上次地址）：走到这里通常是旧地址已
+            // 被其他设备占用，或信任已被撤销，直接说“未配对”会误导。
+            self.error_detail("连接的设备不是已配对的设备：请确认对端在线，或重新配对");
             reject_unauthorized(&session, "设备尚未配对：请先配对").await;
             return;
         }
@@ -2699,6 +2716,24 @@ fn session_end_detail(error: &EngineError) -> String {
         _ if is_connection_closed(error) => "连接断开".to_owned(),
         _ => error.to_string(),
     }
+}
+
+/// 拨号失败的用户面说明：对端离线时 QUIC 只给 `timed out`，直接抛给状态行
+/// 既不可读也不可操作；其余失败（配置 / 版本不符等）保留原始原因便于排查。
+fn connect_failure_detail(error: &TransportError) -> String {
+    match error {
+        TransportError::Connect { reason } | TransportError::ConnectionLost { reason }
+            if is_timeout_reason(reason) =>
+        {
+            CONNECT_TIMEOUT_DETAIL.to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn is_timeout_reason(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("timed out") || reason.contains("timeout")
 }
 
 fn expected_end_stop(error: &EngineError) -> SessionStop {

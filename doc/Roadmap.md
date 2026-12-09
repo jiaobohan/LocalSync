@@ -142,8 +142,11 @@
 | M7p | 目录 / 关系模型（schema v5）：一个目录一份扫描、哈希、快照与监听；共享目录与镜像可互相复用同一目录；授权按关系、回收站按目录；严格租约按目录 | M7o | 实现完成（2026-12-08） |
 | M7q | 会话双向：出站与入站两侧都服务对端请求，任一端可在同一会话上发起预演 / 执行 | M7p | 实现完成（2026-12-09） |
 | M7r | 断开收敛：对账 / 预演 / 只读服务中响应断开；所有已连接路径必发 `Disconnected`；空闲断开请求回终态 | M7q | 实现完成（2026-12-09） |
+| M7s | 连接超时与失败提示：拨号与握手共 8 秒时限，离线对端回可读错误；连到非已配对设备时给出区分性提示；失败只留一条通知，不叠同文 Toast，通知可手动关闭且不被发现刷新冲掉；提示改为不占布局的悬浮卡（出现 / 关闭不推动页面），图标与文字共用中线 | M7r | 实现完成（2026-12-09） |
 
-**当前状态（2026-12-09）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接；M7o 将设备详情收敛为只展示对方共享目录，本机目录在首次检查变化时隐式选择，不再出现待接受 / 就绪状态或独立接受按钮；M7p 把持久化收敛为目录 + 关系，允许同一本机目录同时被共享和镜像，扫描 / 哈希 / 快照 / 监听按目录共享；M7q 让会话双向，连接由对方发起时本机同样可以预演与执行；M7r 收敛断开状态，修复一方断开后另一方仍显示已连接、以及界面停在「正在断开」的问题。未完成项见阻塞项。
+**当前状态（2026-12-09）**：M7 桌面端设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）；M7n 补齐入站配对请求常驻化、同时配对仲裁和配对后自动连接；M7o 将设备详情收敛为只展示对方共享目录，本机目录在首次检查变化时隐式选择，不再出现待接受 / 就绪状态或独立接受按钮；M7p 把持久化收敛为目录 + 关系，允许同一本机目录同时被共享和镜像，扫描 / 哈希 / 快照 / 监听按目录共享；M7q 让会话双向，连接由对方发起时本机同样可以预演与执行；M7r 收敛断开状态，修复一方断开后另一方仍显示已连接、以及界面停在「正在断开」的问题；M7s 给连接加了 8 秒时限，对端离线时不再等满 QUIC 空闲上限（60 s）才报错，失败只留一条可手动关闭的页内通知（不再同时弹 Toast，也不会被设备发现刷新冲掉）。未完成项见阻塞项。
+
+**M7s 证据**：`cargo test --workspace --offline` 418 passed / 0 failed / 4 ignored；`cargo test -p localsync-engine --test m7_host --offline` 21 passed；`cargo test -p localsync-ui --offline` 76 passed / 3 ignored；`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`cargo build --workspace --all-targets --offline` 通过。关键用例：`m7_host::connecting_to_an_offline_peer_reports_timeout_before_idle_limit`（对端离线时 8.0 s 内回中文错误，修复前要等满 QUIC 空闲上限）、`m7_host::untrusted_peer_is_rejected`（旧地址连到非已配对设备仍被信任闸门拒绝）、`ui::connect_failure_uses_the_notice_bar_without_a_second_toast`（同一失败不再同时出通知条与 Toast）、`ui::dismissing_notice_restores_idle_status`（× 关闭后回到真实空闲状态）、`ui::error_notice_survives_discovery_churn`（错误不被 mDNS 设备进出冲掉）、`ui::notice_icon_and_text_share_a_vertical_center`（图标与文字共用中线，修复前图标贴顶差 3.5px）、`ui::notice_overlay_does_not_shift_page_content`（提示出现 / 关闭都不改变页面内容位置）。
 
 **M7r 证据**：`cargo test --workspace --offline` 413 passed / 0 failed / 4 ignored；`cargo test -p localsync-ui --offline` 72 passed / 3 ignored；`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`cargo build --workspace --all-targets --offline` 通过。关键用例：`m7_host::disconnect_during_reconcile_ends_session_and_reports_terminal_state`、`m7_host::peer_loss_during_reconcile_reports_disconnected`（两者在修复前分别超时 / 只报错不发终态）、`m7_preview::abort_prepare_releases_strict_lease_without_prepared_result`。
 

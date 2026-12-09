@@ -203,8 +203,10 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 if host.borrow().send(HostCommand::Connect { target }) {
                     window.set_connecting(true);
                     window.set_status_error(false);
+                    window.set_status_kind(0);
                     window.set_status("已配对，正在连接……".into());
                 } else {
+                    window.set_status_kind(3);
                     window.set_status("宿主已停止，无法连接".into());
                     window.set_status_error(true);
                 }
@@ -664,6 +666,16 @@ fn wire_callbacks(
         window.set_tech_open(false);
     });
 
+    // 页内通知可手动关闭：回到真实空闲状态，而不是留一块空白或旧错误。
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    window.on_dismiss_notice(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        dismiss_notice(&window, &shared.borrow());
+    });
+
     // 已知设备按最近地址兜底：优先用 mDNS 当前发现的前缀，其次用最近成功地址。
     let weak = window.as_weak();
     let handle = Rc::clone(host);
@@ -688,8 +700,11 @@ fn wire_callbacks(
         if handle.borrow().send(HostCommand::Connect { target }) {
             window.set_connecting(true);
             window.set_status_error(false);
+            // 上一次失败留下的红条不能带进新一轮连接：回到无通知状态。
+            window.set_status_kind(0);
             window.set_status(format!("正在连接：{title}").into());
         } else {
+            window.set_status_kind(3);
             window.set_status("宿主已停止，无法连接".into());
             window.set_status_error(true);
         }
@@ -1414,6 +1429,14 @@ fn default_status(state: &UiState) -> String {
     }
 }
 
+/// 关闭页内通知（用户点 ×）：状态行回落到真实状态，不保留旧错误。
+/// 通知本身不自动消失，只有用户关闭、下一次操作或会话事件才会替换它。
+fn dismiss_notice(window: &MainWindow, state: &UiState) {
+    window.set_status_kind(0);
+    window.set_status_error(false);
+    window.set_status(default_status(state).into());
+}
+
 fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event: HostEvent) {
     match &event {
         HostEvent::Error { detail } => eprintln!("[localsync-ui] 错误：{detail}"),
@@ -1496,7 +1519,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         HostEvent::Peers(list) => {
             state.peers = list;
             refresh_views(window, state, models);
-            if !window.get_pairing() && !window.get_connected() && !window.get_connecting() {
+            // 错误（kind 3）不被 mDNS 设备进出冲掉：它由用户关闭、下一次操作或
+            // 会话事件替换。普通状态仍随发现刷新。
+            if !window.get_pairing()
+                && !window.get_connected()
+                && !window.get_connecting()
+                && window.get_status_kind() < 3
+            {
                 window.set_status_kind(0);
                 window.set_status(
                     if state.peers.is_empty() {
@@ -1663,7 +1692,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             } else {
                 window.set_status_kind(3);
                 window.set_status(format!("配对失败：{detail}").into());
-                show_toast(window, state, &format!("配对失败：{detail}"), true);
+                // 红色通知条常驻「配对失败」，不再叠同文 Toast（规则同 `Error`）。
             }
         }
         HostEvent::Mappings(list) => {
@@ -1953,7 +1982,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_summary_title("同步失败".into());
             window.set_summary_subtitle(detail.clone().into());
             window.set_summary_tone(3);
-            show_toast(window, state, &detail, true);
+            // 页内通知条（status-kind 3）已常驻同一句话；再弹 Toast 就是两次提示。
+            // Toast 只留给没有状态落点的短反馈（已取消配对、回收站刷新等）。
             refresh_views(window, state, models);
         }
         HostEvent::Shutdown => {
@@ -3569,6 +3599,13 @@ mod tests {
         }
     }
 
+    /// 危险色描边 / 文字判定：`Theme.danger` 及其抗锯齿过渡都满足。
+    fn is_danger_ink(pixel: &image::Rgba<u8>) -> bool {
+        let [r, g, b, _] = pixel.0;
+        let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+        r > 120 && r - g > 60 && r - b > 60
+    }
+
     /// 主色像素判定：`Theme.accent`、`success` 这类青绿在浅色 / 深色下都满足。
     fn is_teal(pixel: &image::Rgba<u8>) -> bool {
         let [r, g, b, _] = pixel.0;
@@ -4270,27 +4307,37 @@ mod tests {
         assert_eq!(harness.window.get_status(), "已断开：本机主动断开");
     }
 
-    /// 断开后的提示条按内容取高：曾参与剩余空间分配，把短提示拉成半屏空白横幅，
-    /// 页面标题被推到窗口中部。这里用「添加设备」按钮的位置作为页面内容起点。
+    /// 提示是悬浮层：出现 / 关闭都不改变页面内容位置，不把页头与列表推下去。
+    /// 用「添加设备」按钮的纵坐标作为页面内容位置基准。
     #[test]
-    fn disconnect_notice_stays_compact_above_page_content() {
+    fn notice_overlay_does_not_shift_page_content() {
         init_headless_backend();
         let mut harness = Harness::new();
         harness.apply(ready_event());
-        harness.apply(connected_event(0xab, "peer"));
-        harness.apply(HostEvent::Disconnected {
-            peer: DeviceId::from_bytes([0xab; 32]),
-            detail: "本机主动断开".to_owned(),
-        });
-        assert_eq!(harness.window.get_status_kind(), 2);
 
-        let image = harness.render(900.0, 600.0);
-        let action = teal_pixels(&image, 600, 900, 0, 600);
-        assert!(!action.is_empty(), "断开后页面缺少「添加设备」按钮");
-        let top = action.iter().map(|(_, y)| *y).min().unwrap();
-        assert!(
-            top < 120,
-            "断开提示条占用了过多纵向空间：页面首个操作从 y={top} 开始"
+        let action_top = |image: &image::RgbaImage| {
+            let action = teal_pixels(image, 600, 900, 0, 600);
+            assert!(!action.is_empty(), "页面缺少「添加设备」按钮");
+            *action.iter().map(|(_, y)| y).min().unwrap()
+        };
+        let before = action_top(&harness.render(900.0, 600.0));
+
+        harness.apply(HostEvent::Error {
+            detail: "连接超时：对端无响应，设备可能已离线".to_owned(),
+        });
+        assert_eq!(harness.window.get_status_kind(), 3);
+        let with_notice = action_top(&harness.render(900.0, 600.0));
+        assert_eq!(
+            before, with_notice,
+            "提示条把页面内容推了下去：无提示 y={before}，有提示 y={with_notice}"
+        );
+
+        // 关闭提示同样不能让内容跳一下。
+        dismiss_notice(&harness.window, &harness.state);
+        let after = action_top(&harness.render(900.0, 600.0));
+        assert_eq!(
+            after, before,
+            "关闭提示后页面内容位置变化：{after} != {before}"
         );
     }
 
@@ -4382,7 +4429,10 @@ mod tests {
         });
         assert!(!harness.window.get_pairing());
         assert_eq!(harness.window.get_status_kind(), 3);
-        assert!(harness.window.get_toast().contains("短码不一致"));
+        // 失败只留红色通知条；同文 Toast 不再叠一层（取消是例外：状态行清空，
+        // 没有页内落点，才用 Toast 告知）。
+        assert!(harness.window.get_status().contains("短码不一致"));
+        assert_eq!(harness.window.get_toast(), "");
 
         // 用户取消后，失败事件同样关闭浮层，但按“已取消”而不是错误提示。
         harness.window.set_pairing(true);
@@ -5736,7 +5786,128 @@ mod tests {
         assert_eq!(harness.window.get_status(), "剩余空间不足：需要 1 KB");
         assert_eq!(harness.window.get_status_kind(), 3);
         assert!(harness.window.get_status_error());
-        assert_eq!(harness.window.get_toast(), "剩余空间不足：需要 1 KB");
+        // 页内通知条已经常驻显示同一句话，不再叠一个同文 Toast。
+        assert_eq!(harness.window.get_toast(), "");
+    }
+
+    /// 连接失败只留一条可见通道：红色页内通知条常驻，不叠 Toast。
+    #[test]
+    fn connect_failure_uses_the_notice_bar_without_a_second_toast() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        harness.open_device(DeviceId::from_bytes([0xab; 32]));
+        harness.window.set_connecting(true);
+        harness.window.set_status("正在连接：laptop".into());
+
+        harness.apply(HostEvent::Error {
+            detail: "连接超时：对端无响应，设备可能已离线".to_owned(),
+        });
+        assert!(!harness.window.get_connecting());
+        assert_eq!(
+            harness.window.get_status(),
+            "连接超时：对端无响应，设备可能已离线"
+        );
+        assert_eq!(harness.window.get_status_kind(), 3);
+        assert_eq!(
+            harness.window.get_toast(),
+            "",
+            "同一条失败不得同时用通知条与 Toast 提示"
+        );
+    }
+
+    /// 通知条里的图标与文字共用一条中线：图标曾贴顶，与单行文字差 6px。
+    #[test]
+    fn notice_icon_and_text_share_a_vertical_center() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Error {
+            detail: "连接超时：对端无响应，设备可能已离线".to_owned(),
+        });
+        let image = harness.render(900.0, 600.0);
+
+        // 通知条是页面顶部唯一的长条红色描边：先找上下边框行，再取内部。
+        let ink_rows: Vec<u32> = (0..600)
+            .filter(|y| {
+                (0..900)
+                    .filter(|x| is_danger_ink(image.get_pixel(*x, *y)))
+                    .count()
+                    > 300
+            })
+            .collect();
+        assert_eq!(ink_rows.len(), 2, "没找到通知条边框：{ink_rows:?}");
+        let (top, bottom) = (ink_rows[0], ink_rows[1]);
+        let left = (0..900)
+            .find(|x| is_danger_ink(image.get_pixel(*x, top)))
+            .unwrap();
+        let right = (0..900)
+            .rev()
+            .find(|x| is_danger_ink(image.get_pixel(*x, top)))
+            .unwrap();
+
+        let rows_with_ink = |x0: u32, x1: u32| -> Vec<u32> {
+            (top + 1..bottom)
+                .filter(|y| (x0..x1).any(|x| is_danger_ink(image.get_pixel(x, *y))))
+                .collect()
+        };
+        // 图标在左内边距内（宽 16px），文字从图标右侧 8px 处开始。
+        let icon = rows_with_ink(left + 8, left + 30);
+        let text = rows_with_ink(left + 38, right - 48);
+        assert!(!icon.is_empty(), "通知条里没有图标");
+        assert!(!text.is_empty(), "通知条里没有文字");
+        let center = |rows: &[u32]| (f64::from(rows[0]) + f64::from(rows[rows.len() - 1])) / 2.0;
+        let diff = (center(&icon) - center(&text)).abs();
+        assert!(
+            diff <= 1.5,
+            "图标与文字没有共用中线（Δ={diff}px）：icon={icon:?} text={text:?}"
+        );
+    }
+
+    /// 页内通知可手动关闭：关闭后回到真实空闲状态，错误样式一并清掉。
+    #[test]
+    fn dismissing_notice_restores_idle_status() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Error {
+            detail: "连接超时：对端无响应，设备可能已离线".to_owned(),
+        });
+        assert_eq!(harness.window.get_status_kind(), 3);
+        assert!(harness.window.get_status_error());
+
+        dismiss_notice(&harness.window, &harness.state);
+        assert_eq!(harness.window.get_status_kind(), 0);
+        assert!(!harness.window.get_status_error());
+        assert_eq!(harness.window.get_status(), "正在搜索同一 WiFi 下的设备…");
+    }
+
+    /// 错误通知不被 mDNS 设备进出冲掉：只有用户关闭、下一次操作或会话事件才替换。
+    #[test]
+    fn error_notice_survives_discovery_churn() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        harness.apply(HostEvent::Error {
+            detail: "连接超时：对端无响应，设备可能已离线".to_owned(),
+        });
+
+        harness.apply(HostEvent::Peers(vec![displayed_peer(
+            0xab,
+            "laptop",
+            "192.168.1.20:47001",
+        )]));
+        assert_eq!(harness.window.get_status_kind(), 3);
+        assert_eq!(
+            harness.window.get_status(),
+            "连接超时：对端无响应，设备可能已离线"
+        );
+
+        // 关闭后普通状态仍随发现刷新（不能因为错误保护把发现状态锁死）。
+        dismiss_notice(&harness.window, &harness.state);
+        assert_eq!(harness.window.get_status(), "已发现 1 台设备");
     }
 
     #[test]

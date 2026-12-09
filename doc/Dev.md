@@ -232,9 +232,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-09 | workspace | 通过 | 通过 | 410 passed / 0 failed / 4 ignored | 通过 |
+| 2026-12-09 | workspace | 通过 | 通过 | 418 passed / 0 failed / 4 ignored | 通过 |
 
-- UI 包单独计数：72 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：76 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
 
@@ -247,8 +247,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | `sidebar_width_follows_layout_breakpoints` | 侧边导航在 900 / 640 / 移动端的形态与宽度 |
 | `switching_tabs_keeps_window_size` | 最大化后切页签窗口尺寸不跳变 |
 | `device_nav_pops_detail_back_to_list` | 再次点击「设备」回退到列表 |
-| `disconnect_notice_stays_compact_above_page_content` | 断开后的页内提示条按内容取高，不把页面内容推到窗口中部 |
+| `notice_overlay_does_not_shift_page_content` | 提示是悬浮层：出现 / 关闭都不改变页面内容位置（改前会把页头与列表整体推下去） |
 | `long_status_keeps_sidebar_footer_visible` | 长错误只占侧栏状态摘要一行，不把本机信息与退出入口挤出侧栏 |
+| `notice_icon_and_text_share_a_vertical_center` | 通知条图标与文字共用一条中线（图标曾贴顶差 3.5px；同规则覆盖 Toast 与预演提示行） |
 | `summary_error_notice_fills_the_preview_pane` | 预演失败摘要铺满右栏，不因缺少统计卡片被挤成窄列 |
 | `preview_header_leaves_room_for_five_rows` | 900×600 下预演列表可见行数 ≥ 5 |
 | `local_page_scrolls_all_shares_as_one_page` | 本机页多个共享目录计入整页内容高度，滚动条属于整页 |
