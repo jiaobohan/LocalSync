@@ -807,6 +807,7 @@ export component SelectBox inherits Rectangle {
     in property <string> label: "";
     in property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <string> tooltip: "";
     callback toggled();
 
     width: 26px;
@@ -876,6 +877,16 @@ export component SelectBox inherits Rectangle {
                 return accept;
             }
             return reject;
+        }
+    }
+
+    if root.tooltip != "" : Tooltip {
+        Text {
+            text: root.tooltip;
+            font-size: Theme.font-small;
+            color: Theme.text;
+            wrap: word-wrap;
+            max-width: 320px;
         }
     }
 }

@@ -222,10 +222,10 @@ pub enum HostCommand {
         /// 映射过滤。
         mapping_id: Option<MappingId>,
     },
-    /// 撤销一条回收站记录。
+    /// 撤销一组回收站记录；单条失败不影响其余记录。
     TrashRestore {
         /// 回收站行 ID。
-        trash_id: i64,
+        trash_ids: Vec<i64>,
     },
     /// 关闭宿主。
     Shutdown,
@@ -1295,19 +1295,34 @@ impl Host {
                 }
             }
             HostCommand::TrashList { mapping_id } => self.emit_trash(mapping_id),
-            HostCommand::TrashRestore { trash_id } => {
+            HostCommand::TrashRestore { trash_ids } => {
                 let now = self.engine.now_ms();
-                match restore_trash(self.engine.store_mut(), trash_id, now) {
-                    Ok(entry) => {
-                        let mapping_id = self
-                            .engine
-                            .store()
-                            .first_mapping_on_directory(entry.directory_id)
-                            .ok()
-                            .flatten();
-                        self.emit_trash(mapping_id);
+                let mut affected = std::collections::HashSet::new();
+                let mut first_error = None;
+                for trash_id in trash_ids {
+                    match restore_trash(self.engine.store_mut(), trash_id, now) {
+                        Ok(entry) => {
+                            if let Ok(Some(mapping_id)) = self
+                                .engine
+                                .store()
+                                .first_mapping_on_directory(entry.directory_id)
+                            {
+                                affected.insert(mapping_id);
+                            }
+                        }
+                        // 单条失败不影响其余条目；界面按已恢复的部分刷新。
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
                     }
-                    Err(error) => self.error(&error),
+                }
+                for mapping_id in affected {
+                    self.emit_trash(Some(mapping_id));
+                }
+                if let Some(error) = first_error {
+                    self.error(&error);
                 }
             }
             HostCommand::Shutdown

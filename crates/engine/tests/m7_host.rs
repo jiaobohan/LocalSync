@@ -1029,6 +1029,7 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
 
     fs::write(a_root.join("remote.txt"), b"from source").unwrap();
     fs::write(b_root.join("local.txt"), b"local only").unwrap();
+    fs::write(b_root.join("other.txt"), b"second local").unwrap();
 
     b.send(HostCommand::SyncPreview {
         mapping_id,
@@ -1044,7 +1045,7 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     };
     let confirmation = preview.confirmation.expect("首次严格同步必须确认");
     assert!(confirmation.first_strict_sync);
-    assert_eq!(confirmation.deletions.len(), 1);
+    assert_eq!(confirmation.deletions.len(), 2);
 
     b.send(HostCommand::SyncExecute {
         choices: Vec::new(),
@@ -1058,8 +1059,9 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
         unreachable!();
     };
     assert_eq!(summary.terminal, SyncTerminalView::Consistent);
-    assert_eq!(summary.deleted_files, 1);
+    assert_eq!(summary.deleted_files, 2);
     assert!(!b_root.join("local.txt").exists());
+    assert!(!b_root.join("other.txt").exists());
 
     b.send(HostCommand::TrashList {
         mapping_id: Some(mapping_id),
@@ -1073,10 +1075,18 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     let HostEvent::Trash { entries, .. } = event else {
         unreachable!();
     };
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].original, PathBuf::from("local.txt"));
-    assert!(entries[0].restorable);
-    let trash_id = entries[0].trash_id;
+    assert_eq!(entries.len(), 2);
+    let local = entries
+        .iter()
+        .find(|entry| entry.original == Path::new("local.txt"))
+        .expect("local.txt 必须进入回收站");
+    let other = entries
+        .iter()
+        .find(|entry| entry.original == Path::new("other.txt"))
+        .expect("other.txt 必须进入回收站");
+    assert!(local.restorable && other.restorable);
+    let local_id = local.trash_id;
+    let other_id = other.trash_id;
 
     // 恢复目标重新出现后必须显示为不可恢复：界面据此禁用按钮并提示「目标已存在」。
     fs::write(b_root.join("local.txt"), b"blocker").unwrap();
@@ -1092,8 +1102,20 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     let HostEvent::Trash { entries, .. } = event else {
         unreachable!();
     };
-    assert_eq!(entries.len(), 1);
-    assert!(!entries[0].restorable, "恢复目标已存在时不得标记为可恢复");
+    assert_eq!(entries.len(), 2);
+    let local = entries
+        .iter()
+        .find(|entry| entry.original == Path::new("local.txt"))
+        .unwrap();
+    assert!(!local.restorable, "恢复目标已存在时不得标记为可恢复");
+    assert!(
+        entries
+            .iter()
+            .find(|entry| entry.original == Path::new("other.txt"))
+            .unwrap()
+            .restorable,
+        "另一条未被占用的记录仍可恢复"
+    );
 
     // 移走目标后恢复按钮必须重新可用。
     fs::remove_file(b_root.join("local.txt")).unwrap();
@@ -1109,10 +1131,13 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     let HostEvent::Trash { entries, .. } = event else {
         unreachable!();
     };
-    assert_eq!(entries.len(), 1);
-    assert!(entries[0].restorable);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry.restorable));
 
-    b.send(HostCommand::TrashRestore { trash_id });
+    // 两条记录用同一条命令批量恢复。
+    b.send(HostCommand::TrashRestore {
+        trash_ids: vec![local_id, other_id],
+    });
     let event = wait_for(
         &mut b,
         "B 的回收站撤销",
@@ -1121,6 +1146,7 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     .await;
     assert!(matches!(event, HostEvent::Trash { .. }));
     assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
+    assert_eq!(fs::read(b_root.join("other.txt")).unwrap(), b"second local");
 
     b.send(HostCommand::Disconnect);
     wait_for(&mut b, "B 断开", |event| {

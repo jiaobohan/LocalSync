@@ -70,6 +70,10 @@ export struct TrashRow {
     title: string,
     detail: string,
     restorable: bool,
+    // 已勾选，等待顶部批量恢复。
+    selected: bool,
+    // 当前是否可恢复；原路径被占用的行禁用勾选框。
+    selectable: bool,
 }
 
 export struct ConflictRow {
@@ -737,6 +741,9 @@ export component MainWindow inherits Window {
 
     // 回收站。
     in property <[TrashRow]> trash;
+    in property <int> trash-selected-count: 0;
+    in property <int> trash-selectable-count: 0;
+    in property <bool> trash-all-selected: false;
 
     // 映射对话框。
     in-out property <string> dialog: "";
@@ -808,7 +815,9 @@ export component MainWindow inherits Window {
     callback mapping-dialog-confirm();
     callback mapping-dialog-cancel();
     callback refresh-trash();
-    callback trash-restore(id: string);
+    callback trash-toggle-select(id: string);
+    callback trash-select-all();
+    callback trash-restore-selected();
     callback open-conflicts();
     callback choose-conflict(index: int, choice: int);
     callback choose-all-conflicts(choice: int);
@@ -2339,12 +2348,40 @@ export component MainWindow inherits Window {
                         tone: 0;
                         cross-axis-self-alignment: center;
                     }
+                    if root.trash-selected-count > 0 : Badge {
+                        text: "已选 \{root.trash-selected-count}";
+                        tone: 1;
+                        cross-axis-self-alignment: center;
+                    }
                 }
 
                 if root.trash.length == 0 : EmptyState {
                     vertical-stretch: 1;
                     icon-name: "trash";
                     title: "回收站为空";
+                }
+
+                // 与文件结构同款：固定操作栏只保留“全选 / 恢复”，行内不再放单条恢复按钮。
+                if root.trash.length > 0 : HorizontalBox {
+                    spacing: Theme.space-2;
+                    AppButton {
+                        text: root.trash-all-selected ? "清除" : "全选";
+                        small: true;
+                        ghost: true;
+                        enabled: root.mapping-actions-enabled && root.trash-selectable-count > 0;
+                        tooltip: root.trash-all-selected ? "清除当前选择" : "全选当前可恢复的条目";
+                        accessible-label: root.trash-all-selected ? "清除回收站选择" : "全选回收站可恢复条目";
+                        clicked => { root.trash-select-all(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    AppButton {
+                        text: "恢复";
+                        small: true;
+                        enabled: root.mapping-actions-enabled && root.trash-selected-count > 0;
+                        tooltip: "把选中的回收站条目恢复到原路径；原路径已存在的条目不可恢复。";
+                        accessible-label: "恢复选中的回收站条目";
+                        clicked => { root.trash-restore-selected(); }
+                    }
                 }
 
                 if root.trash.length > 0 : Rectangle {
@@ -2357,10 +2394,19 @@ export component MainWindow inherits Window {
                             padding-bottom: Theme.space-2;
                             Card {
                                 width: 100%;
-                                min-height: 62px;
+                                selected: entry.selected;
+                                min-height: 56px;
                                 HorizontalBox {
-                                    padding: Theme.space-3;
+                                    padding: Theme.space-2;
                                     spacing: Theme.space-2;
+                                    cross-axis-alignment: center;
+                                    SelectBox {
+                                        checked: entry.selected;
+                                        enabled: root.mapping-actions-enabled && entry.selectable;
+                                        label: entry.title;
+                                        tooltip: entry.restorable ? "" : "原路径已有文件，无法恢复；移走目标后刷新再试。";
+                                        toggled => { root.trash-toggle-select(entry.id); }
+                                    }
                                     Icon {
                                         name: "trash";
                                         size: 16px;
@@ -2389,12 +2435,6 @@ export component MainWindow inherits Window {
                                             color: Theme.text-secondary;
                                             overflow: elide;
                                         }
-                                    }
-                                    if entry.restorable : AppButton {
-                                        text: "恢复";
-                                        small: true;
-                                        enabled: root.mapping-actions-enabled;
-                                        clicked => { root.trash-restore(entry.id); }
                                     }
                                     if !entry.restorable : Badge {
                                         text: "目标已存在";

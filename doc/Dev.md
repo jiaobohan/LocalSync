@@ -250,9 +250,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-11 | workspace | 通过 | 通过 | 501 passed / 0 failed / 10 ignored | 通过 |
+| 2026-12-11 | workspace | 通过 | 通过 | 502 passed / 0 failed / 10 ignored | 通过 |
 
-- UI 包单独计数：95 passed / 4 ignored；4 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：96 passed / 4 ignored；4 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - ignored 另含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效验收、2 个 mDNS 突发离线验收（后者含 1 个子进程 helper，需多播回环）与 2 个吞吐基准（`perf_transfer`，命令见第三节）；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。

@@ -365,11 +365,15 @@ struct UiState {
     dialog_pending: bool,
     /// 已加载的回收站条目（按映射合并；打开页签时整体刷新）。
     trash: Vec<TrashView>,
+    /// 已勾选、等待批量恢复的回收站行 ID。
+    trash_selection: HashSet<i64>,
     trash_reset_pending: bool,
     /// 手动刷新回收站时，在数据到达后提示一次“已刷新”。
     trash_refresh_toast: bool,
     /// 已发出恢复命令，下一次 Trash 事件用于提示成功。
     trash_restore_pending: bool,
+    /// 本次批量恢复的条数；与 pending 一起用于成功 Toast。
+    trash_restore_count: usize,
     /// 预演中的冲突与已提交的逐项选择。
     conflicts: Vec<ConflictState>,
     /// 冲突对话框的草稿选择；保存后才写回 `conflicts`。
@@ -676,7 +680,13 @@ fn wire_callbacks(
             window.set_delete_dialog_open(false);
         }
         if index == 3 && window.get_mapping_actions_enabled() {
-            request_trash(&window, &handle, &mut shared.borrow_mut(), false);
+            request_trash(
+                &window,
+                &handle,
+                &mut shared.borrow_mut(),
+                &tab_models,
+                false,
+            );
         }
     });
 
@@ -1171,6 +1181,7 @@ fn wire_callbacks(
     let weak = window.as_weak();
     let handle = Rc::clone(host);
     let shared = Rc::clone(state);
+    let refresh_models = models.clone();
     window.on_refresh_trash(move || {
         let Some(window) = weak.upgrade() else {
             return;
@@ -1179,31 +1190,53 @@ fn wire_callbacks(
             // 同步 / 预演进行中：提示落在回收站页内，不覆盖全局状态行。
             return;
         }
-        request_trash(&window, &handle, &mut shared.borrow_mut(), true);
+        request_trash(
+            &window,
+            &handle,
+            &mut shared.borrow_mut(),
+            &refresh_models,
+            true,
+        );
     });
 
     let weak = window.as_weak();
-    let handle = Rc::clone(host);
     let shared = Rc::clone(state);
-    window.on_trash_restore(move |id| {
+    let trash_select_models = models.clone();
+    window.on_trash_toggle_select(move |id| {
         let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let Ok(trash_id) = id.parse::<i64>() else {
             return;
         };
         if !window.get_mapping_actions_enabled() {
             return;
         }
-        if handle.borrow().send(HostCommand::TrashRestore { trash_id }) {
-            shared.borrow_mut().trash_restore_pending = true;
-            window.set_status_kind(0);
-            window.set_status_error(false);
-            window.set_status("正在恢复回收站条目……".into());
-        } else {
-            window.set_status("宿主已停止，无法恢复".into());
-            window.set_status_error(true);
+        let mut st = shared.borrow_mut();
+        toggle_trash_selection(&window, &mut st, &trash_select_models, id.as_str());
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let trash_all_models = models.clone();
+    window.on_trash_select_all(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !window.get_mapping_actions_enabled() {
+            return;
         }
+        let mut st = shared.borrow_mut();
+        select_all_trash(&window, &mut st, &trash_all_models);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let trash_restore_models = models.clone();
+    window.on_trash_restore_selected(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        restore_selected_trash(&window, &handle, &mut st, &trash_restore_models);
     });
 
     let weak = window.as_weak();
@@ -1742,10 +1775,12 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             clear_remote(window, state, models);
             clear_selected(window);
             state.trash.clear();
+            state.trash_selection.clear();
             state.trash_reset_pending = false;
             state.trash_restore_pending = false;
+            state.trash_restore_count = 0;
             state.trash_refresh_toast = false;
-            models.trash.set_vec(Vec::new());
+            refresh_trash_view(window, state, models);
             models.mappings.set_vec(Vec::new());
             models.published.set_vec(Vec::new());
             window.set_mapping_count(0);
@@ -2263,15 +2298,19 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                     .cmp(&a.deleted_at)
                     .then_with(|| a.trash_id.cmp(&b.trash_id))
             });
-            models.trash.set_vec(trash_rows(
-                &state.trash,
-                &state.mappings,
-                &state.trusted,
-                now_ms(),
-            ));
+            let active: HashSet<i64> = state.trash.iter().map(|entry| entry.trash_id).collect();
+            state.trash_selection.retain(|id| active.contains(id));
+            refresh_trash_view(window, state, models);
             if state.trash_restore_pending {
                 state.trash_restore_pending = false;
-                show_toast(window, state, "已恢复回收站条目", false);
+                let count = state.trash_restore_count;
+                state.trash_restore_count = 0;
+                let message = if count <= 1 {
+                    "已恢复回收站条目".to_owned()
+                } else {
+                    format!("已恢复 {count} 项回收站条目")
+                };
+                show_toast(window, state, &message, false);
             }
             // 回收站列表是页内数据：条数由页头显示，不占用全局状态行。
             // 刷新使用 Toast 反馈，避免“正在刷新”覆盖会话状态或卡在顶部。
@@ -2298,6 +2337,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_can_execute(false);
             }
             state.trash_restore_pending = false;
+            state.trash_restore_count = 0;
             state.trash_refresh_toast = false;
             window.set_preview_warning("".into());
             window.set_needs_delete_confirm(false);
@@ -2339,11 +2379,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
             state.trash.clear();
+            state.trash_selection.clear();
             state.trash_reset_pending = false;
             state.trash_restore_pending = false;
+            state.trash_restore_count = 0;
             state.mappings.clear();
             state.shares.clear();
-            models.trash.set_vec(Vec::new());
+            refresh_trash_view(window, state, models);
             clear_preview(window, state, models);
             clear_remote(window, state, models);
             clear_selected(window);
@@ -2559,6 +2601,7 @@ fn trash_rows(
     mappings: &[MappingView],
     trusted: &[TrustedDeviceView],
     now: i64,
+    selection: &HashSet<i64>,
 ) -> Vec<TrashRow> {
     entries
         .iter()
@@ -2584,9 +2627,132 @@ fn trash_rows(
                 )
                 .into(),
                 restorable: entry.restorable,
+                selected: entry.restorable && selection.contains(&entry.trash_id),
+                selectable: entry.restorable,
             }
         })
         .collect()
+}
+
+/// 刷新回收站标题徽标与行状态；选择只统计当前仍可恢复的条目。
+fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
+    let selectable_count = state.trash.iter().filter(|entry| entry.restorable).count();
+    let selected_count = state
+        .trash
+        .iter()
+        .filter(|entry| entry.restorable && state.trash_selection.contains(&entry.trash_id))
+        .count();
+    window.set_trash_selected_count(i32::try_from(selected_count).unwrap_or(i32::MAX));
+    window.set_trash_selectable_count(i32::try_from(selectable_count).unwrap_or(i32::MAX));
+    window.set_trash_all_selected(selectable_count > 0 && selected_count == selectable_count);
+    models.trash.set_vec(trash_rows(
+        &state.trash,
+        &state.mappings,
+        &state.trusted,
+        now_ms(),
+        &state.trash_selection,
+    ));
+}
+
+fn toggle_trash_selection(window: &MainWindow, state: &mut UiState, models: &Models, id: &str) {
+    let Ok(trash_id) = id.parse::<i64>() else {
+        return;
+    };
+    if !state
+        .trash
+        .iter()
+        .any(|entry| entry.trash_id == trash_id && entry.restorable)
+    {
+        return;
+    }
+    if !state.trash_selection.remove(&trash_id) {
+        state.trash_selection.insert(trash_id);
+    }
+    refresh_trash_view(window, state, models);
+}
+
+fn select_all_trash(window: &MainWindow, state: &mut UiState, models: &Models) {
+    let selectable: Vec<i64> = state
+        .trash
+        .iter()
+        .filter(|entry| entry.restorable)
+        .map(|entry| entry.trash_id)
+        .collect();
+    let all_selected = !selectable.is_empty()
+        && selectable
+            .iter()
+            .all(|id| state.trash_selection.contains(id));
+    if all_selected {
+        state.trash_selection.clear();
+    } else {
+        state.trash_selection.extend(selectable);
+    }
+    refresh_trash_view(window, state, models);
+}
+
+/// 批量恢复时折叠同一映射内被祖先覆盖的后代：恢复目录已经会带回整棵子树。
+fn trash_restore_ids(entries: &[TrashView], selection: &HashSet<i64>) -> Vec<i64> {
+    let mut selected: Vec<&TrashView> = entries
+        .iter()
+        .filter(|entry| entry.restorable && selection.contains(&entry.trash_id))
+        .collect();
+    selected.sort_by(|left, right| {
+        left.original
+            .components()
+            .count()
+            .cmp(&right.original.components().count())
+            .then_with(|| left.original.cmp(&right.original))
+    });
+    let mut kept: Vec<&TrashView> = Vec::new();
+    for entry in selected {
+        if kept.iter().any(|ancestor| {
+            ancestor.mapping_id == entry.mapping_id
+                && entry.original.starts_with(&ancestor.original)
+        }) {
+            continue;
+        }
+        kept.push(entry);
+    }
+    kept.iter().map(|entry| entry.trash_id).collect()
+}
+
+fn restore_selected_trash(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+) {
+    if !window.get_mapping_actions_enabled() {
+        return;
+    }
+    let count = state
+        .trash
+        .iter()
+        .filter(|entry| entry.restorable && state.trash_selection.contains(&entry.trash_id))
+        .count();
+    let trash_ids = trash_restore_ids(&state.trash, &state.trash_selection);
+    if trash_ids.is_empty() {
+        return;
+    }
+    if host.borrow().send(HostCommand::TrashRestore { trash_ids }) {
+        state.trash_restore_pending = true;
+        state.trash_restore_count = count;
+        state.trash_selection.clear();
+        refresh_trash_view(window, state, models);
+        window.set_status_kind(0);
+        window.set_status_error(false);
+        window.set_status(
+            if count == 1 {
+                "正在恢复回收站条目……".to_owned()
+            } else {
+                format!("正在恢复 {count} 项回收站条目……")
+            }
+            .into(),
+        );
+    } else {
+        window.set_status("宿主已停止，无法恢复".into());
+        window.set_status_error(true);
+    }
 }
 
 /// 用户主动离开预演：释放严格方向租约并清空视图。
@@ -2693,12 +2859,7 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
     refresh_device_header(window, state);
     refresh_mapping_models(window, state, models);
     refresh_shares(window, state, models);
-    models.trash.set_vec(trash_rows(
-        &state.trash,
-        &state.mappings,
-        &state.trusted,
-        now_ms(),
-    ));
+    refresh_trash_view(window, state, models);
     window.set_mapping_count(
         i32::try_from(
             state
@@ -3062,8 +3223,12 @@ fn request_trash(
     window: &MainWindow,
     host: &Rc<RefCell<HostHandle>>,
     state: &mut UiState,
+    models: &Models,
     manual: bool,
 ) {
+    state.trash_selection.clear();
+    state.trash_restore_count = 0;
+    refresh_trash_view(window, state, models);
     state.trash_reset_pending = true;
     state.trash_refresh_toast = manual;
     if host
@@ -7593,7 +7758,13 @@ mod tests {
             true,
         )];
         let mappings = vec![mapping(0x02, 0xab, true, true, false, SyncMode::Loose)];
-        let rows = trash_rows(&entries, &mappings, &[trusted(0xab, "laptop")], now);
+        let rows = trash_rows(
+            &entries,
+            &mappings,
+            &[trusted(0xab, "laptop")],
+            now,
+            &HashSet::new(),
+        );
         assert_eq!(rows[0].id, "7");
         assert_eq!(rows[0].title, "docs/old.txt");
         assert!(rows[0].detail.contains("laptop"));
@@ -7601,6 +7772,58 @@ mod tests {
         assert!(rows[0].detail.contains("2.0 KiB"));
         assert!(rows[0].detail.contains("2 分钟前"));
         assert!(rows[0].restorable);
+    }
+
+    #[test]
+    fn trash_selection_skips_unrestorable_and_collapses_ancestors() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let first = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        let second = mapping(0x03, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![first.clone(), second.clone()]));
+        let now = now_ms();
+        h.apply(HostEvent::Trash {
+            mapping_id: first.mapping_id,
+            entries: vec![
+                trash_entry(1, first.mapping_id, "docs/old.txt", 10, now, true),
+                trash_entry(2, first.mapping_id, "docs/existing.txt", 20, now - 1, false),
+                trash_entry(3, first.mapping_id, "docs", 0, now - 2, true),
+            ],
+        });
+        h.apply(HostEvent::Trash {
+            mapping_id: second.mapping_id,
+            entries: vec![trash_entry(4, second.mapping_id, "docs", 0, now - 3, true)],
+        });
+        assert_eq!(h.window.get_trash_selectable_count(), 3);
+        assert_eq!(h.window.get_trash_selected_count(), 0);
+
+        toggle_trash_selection(&h.window, &mut h.state, &h.models, "1");
+        assert_eq!(h.window.get_trash_selected_count(), 1);
+        toggle_trash_selection(&h.window, &mut h.state, &h.models, "2");
+        assert_eq!(
+            h.window.get_trash_selected_count(),
+            1,
+            "目标已存在的行不可勾选"
+        );
+
+        select_all_trash(&h.window, &mut h.state, &h.models);
+        assert_eq!(h.window.get_trash_selected_count(), 3);
+        assert!(h.window.get_trash_all_selected());
+        let ids = trash_restore_ids(&h.state.trash, &h.state.trash_selection);
+        assert_eq!(
+            ids,
+            vec![3, 4],
+            "同一映射内父目录已覆盖子项；不同映射的同名路径必须分别恢复"
+        );
+
+        select_all_trash(&h.window, &mut h.state, &h.models);
+        assert_eq!(
+            h.window.get_trash_selected_count(),
+            0,
+            "已全选时再点一次应清除"
+        );
     }
 
     #[test]
@@ -9374,8 +9597,12 @@ mod tests {
             ],
         });
         trash.window.set_tab(3);
+        toggle_trash_selection(&trash.window, &mut trash.state, &trash.models, "11");
+        toggle_trash_selection(&trash.window, &mut trash.state, &trash.models, "12");
         trash.snapshot(&out.join("m7e-trash-900x600.png"), 900.0, 600.0);
         trash.snapshot(&out.join("m7e-trash-min-640x420.png"), 640.0, 420.0);
+        trash.window.set_mobile(true);
+        trash.snapshot(&out.join("m7e-trash-mobile-360x760.png"), 360.0, 760.0);
 
         // M7f：头部重排后的预演密度（7 项差异）与 640 宽模式按钮。
         let mut dense = Harness::new();
