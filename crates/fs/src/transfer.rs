@@ -10,6 +10,11 @@
 //! - 父目录链逐段创建并拒绝符号链接，目标 canonicalize 后必须仍在映射根内；
 //! - 数据先写 `.localsync/tmp/<mapping>/<path hash>.part`，完整哈希校验通过后才
 //!   原子替换目标；失败保留临时文件供续传（哈希不符则删除）。
+//!
+//! **持久化时机**：`FileSink::finish` 只做 `flush` + 哈希校验 + 原子替换，不做
+//! `fsync`——逐文件 `sync_all` 在小文件场景占整轮耗时 20% 以上，且能把整轮卡在磁盘上。
+//! 数据由调用方用 [`sync_replaced`] 批量补刷（`engine` 在传输后续文件时并行完成），
+//! 哈希缓存也推迟到刷盘成功之后写，因此断电丢掉内容时下一轮会重算并自行纠正。
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -287,10 +292,9 @@ impl FileSink {
         self.file
             .flush()
             .map_err(|source| io_error(self.target.temp(), source))?;
-        self.file
-            .get_ref()
-            .sync_all()
-            .map_err(|source| io_error(self.target.temp(), source))?;
+        // 这里**不** fsync：逐文件 `sync_all` 是 2000 × 32 KiB 场景下 22% 的耗时。
+        // 数据在 OS 缓存里即可原子替换，调用方必须在报告成功前用 [`sync_replaced`]
+        // 补刷（见模块文档「持久化时机」）。
         // Windows 的 ReplaceFileW / 删除都要求没有打开的文件句柄。
         drop(self.file);
 
@@ -353,6 +357,12 @@ impl FileSink {
     pub fn temp(&self) -> &Path {
         self.target.temp()
     }
+
+    /// 最终目标路径（原子替换的落地位置）。
+    #[must_use]
+    pub fn target(&self) -> &Path {
+        self.target.target()
+    }
 }
 
 /// 创建（或确认）映射根内的一级目录，用于 `Pull` 目录条目。
@@ -372,6 +382,21 @@ pub fn ensure_directory(root: &Path, path: &PathBytes) -> Result<PathBuf, FsErro
         });
     }
     Ok(directory)
+}
+
+/// 重新打开已替换的目标文件并落盘（`fsync`）。
+///
+/// 拉取先原子替换、后批量持久化：`FileSink::finish` 不再逐文件 `sync_all`，由调用方
+/// 在报告成功前对本文件调用一次。必须在**哈希缓存写入之前**完成——断电丢掉内容时
+/// 缓存行不存在，下一轮扫描必然重算哈希并自行纠正，不会把坏内容当成已同步。
+pub fn sync_replaced(path: &Path) -> Result<(), FsError> {
+    // Windows 的 FlushFileBuffers 需要写权限，不能用只读句柄。
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|source| io_error(path, source))?;
+    file.sync_all().map_err(|source| io_error(path, source))?;
+    Ok(())
 }
 
 /// 清理超过 [`STALE_TEMP_AGE`] 的拉取临时文件，返回删除数。

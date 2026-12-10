@@ -22,6 +22,7 @@
 
 mod clock;
 mod discovery_pump;
+mod durability;
 mod engine;
 mod error;
 mod hooks;

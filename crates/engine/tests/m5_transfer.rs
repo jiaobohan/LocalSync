@@ -74,6 +74,7 @@ fn capabilities() -> Capabilities {
     Capabilities::STREAMING_MANIFEST
         .union(Capabilities::MANIFEST_SKIP)
         .union(Capabilities::RESUME_OFFSET)
+        .union(Capabilities::PIPELINED_TRANSFER)
 }
 
 fn endpoint(name: &str) -> PeerEndpoint {

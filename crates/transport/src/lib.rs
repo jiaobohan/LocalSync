@@ -33,7 +33,7 @@ use localsync_proto::{
 };
 use quinn::{
     Connection, Endpoint, IdleTimeout, RecvStream, SendStream, Side as QuinnSide, TokioRuntime,
-    TransportConfig,
+    TransportConfig, VarInt,
 };
 use rustls_pki_types::CertificateDer;
 
@@ -51,7 +51,46 @@ const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 控制流收件箱深度。读任务持续把帧搬进队列，上层可以安全取消
 /// `recv_message`（例如宿主在等待命令与消息之间 `select`），不会丢掉半条帧。
-const CONTROL_INBOX_DEPTH: usize = 4;
+///
+/// 8 = 预取窗口（4 条 `FileOpen`）+ 对应的 `FileAccept` + 余量：流水线拉取时
+/// 控制流上会连续出现多条响应，深度太小会让读任务频繁阻塞在投递上。
+const CONTROL_INBOX_DEPTH: usize = 8;
+
+/// 局域网数据面调参。
+///
+/// `quinn` 的 `TransportConfig::default()` 按 100 ms RTT / 12.5 MB/s 推导：
+/// 单流接收窗口 1.25 MiB、MTU 从 1200 爬升、初始 RTT 333 ms。局域网 RTT 通常
+/// 1–10 ms，1.25 MiB 窗口只够 40 ms RTT 下的 ~30 MB/s，WiFi 抖动时会更低；
+/// MTU 从 1200 爬坡也让每个大文件的前几百 KB 慢一截。
+///
+/// 只调这四项，其余保持默认，依据是回环基准（`crates/engine/tests/perf_transfer.rs`）：
+///
+/// - `send_window` 调到 32 MiB 反而比默认 10 MiB 慢约 10%（应用层写入过快，净多
+///   做一次排队与拷贝），保持默认；
+/// - 拥塞控制保持 Cubic：换 BBR 在回环上慢 15–20%，而 WiFi 上的收益没有本机证据，
+///   不凭猜测改默认值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    /// 单流接收窗口：4 个满帧（1 MiB）在途，覆盖 RTT ≤ 40 ms 的 100 MB/s。
+    pub stream_receive_window: u32,
+    /// 连接级接收窗口：留 4 条流的余量（v1 单方向串行，实际只用 1 条）。
+    pub receive_window: u32,
+    /// 初始 UDP 载荷：等于 MTU 探测上界，局域网无需从 1200 爬坡。
+    pub initial_mtu: u16,
+    /// 首个 RTT 采样前的估计值：默认 333 ms 会让首包 PTO 过宽、慢启动起步迟。
+    pub initial_rtt: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            stream_receive_window: 4 * 1024 * 1024,
+            receive_window: 16 * 1024 * 1024,
+            initial_mtu: 1452,
+            initial_rtt: Duration::from_millis(50),
+        }
+    }
+}
 
 /// 传输层错误。
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +115,11 @@ pub enum TransportError {
 
     #[error("流读取失败：{reason}")]
     Read { reason: String },
+
+    /// 对端 reset / stop 了这条流：通常意味着它放弃了本次传输（例如中止本轮后
+    /// 清空预取）。不是会话级错误，调用方可以继续服务下一条请求。
+    #[error("对端中止了数据流")]
+    StreamAborted,
 
     #[error("协议编解码失败：{0}")]
     Proto(#[from] localsync_proto::ProtoError),
@@ -607,9 +651,15 @@ pub fn keep_connection(local: DeviceId, peer: DeviceId, local_side: Side) -> boo
 fn transport_config(idle_timeout: Duration, keep_alive: Duration) -> Result<Arc<TransportConfig>> {
     let idle = IdleTimeout::try_from(idle_timeout)
         .map_err(|error| TransportError::Config(format!("空闲超时无效：{error}")))?;
+    let tuning = Tuning::default();
     let mut config = TransportConfig::default();
     config.max_idle_timeout(Some(idle));
     config.keep_alive_interval(Some(keep_alive));
+    config
+        .stream_receive_window(VarInt::from_u32(tuning.stream_receive_window))
+        .receive_window(VarInt::from_u32(tuning.receive_window))
+        .initial_mtu(tuning.initial_mtu)
+        .initial_rtt(tuning.initial_rtt);
     Ok(Arc::new(config))
 }
 
@@ -775,5 +825,36 @@ mod tests {
 
         a.close();
         b.close();
+    }
+
+    #[test]
+    fn tuning_keeps_a_full_frame_pipeline_over_lan_mtu() {
+        let tuning = Tuning::default();
+        let chunk = u64::try_from(localsync_proto::MAX_FILE_CHUNK_BYTES).unwrap();
+        assert!(
+            u64::from(tuning.stream_receive_window) >= 4 * chunk,
+            "单流窗口至少要容纳 4 个满帧，否则 RTT 一升就断流"
+        );
+        assert!(
+            tuning.receive_window >= tuning.stream_receive_window,
+            "连接窗口不得小于单流窗口"
+        );
+        // 1500 字节链路 MTU − IPv4 头 20 − UDP 头 8，并保持在 quinn 默认探测上界 1452。
+        assert_eq!(tuning.initial_mtu, 1452);
+        assert!(tuning.initial_rtt < Duration::from_millis(333));
+    }
+
+    #[test]
+    fn transport_config_applies_the_lan_tuning() {
+        let config = transport_config(MAX_IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL).unwrap();
+        let rendered = format!("{config:?}");
+        let tuning = Tuning::default();
+        for expected in [
+            format!("stream_receive_window: {}", tuning.stream_receive_window),
+            format!("receive_window: {}", tuning.receive_window),
+            format!("initial_mtu: {}", tuning.initial_mtu),
+        ] {
+            assert!(rendered.contains(&expected), "缺少 {expected}：{rendered}");
+        }
     }
 }

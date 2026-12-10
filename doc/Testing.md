@@ -70,6 +70,12 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 | `trash.after_move` | 文件移入回收站后、写索引前 | 文件在 `.localsync/trash`，磁盘移动元数据已写，索引缺失 | 启动 / 下一轮同步从元数据补记索引，可正常撤销 | `t2_crash::crash_after_trash_move_is_recovered_from_disk_metadata` |
 | `sync.before_verify` | 执行完成、一致性校验前 | 本机写入已完成，未校验 | 下一轮重扫 / 重取清单并校验 | `t2_crash::crash_before_verify_repairs_on_next_sync` |
 
+**批量持久化带来的新残留状态**：`sync_state` 仍逐文件提交，但 `hash_cache` 要等
+批量 `fsync` 成功后才写（见 `doc/Design.md`「持久化时机」）。因此 `file.after_replace`
+之后任意时刻中止——包括真实断电——都可能留下「基线已写、缓存缺失」。重跑按无缓存
+重算哈希：内容与基线一致则 `Skip` 补写缓存；内容已损坏则判为单方修改并重新拉取。
+缓存缺失只影响速度，不影响正确性；流水线预取的清理路径见 `m5_pipeline` 用例。
+
 ### 回收站崩溃恢复
 
 `fs::move_to_trash` 在移动**之前**先写磁盘元数据

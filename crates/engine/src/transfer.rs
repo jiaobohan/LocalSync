@@ -16,7 +16,7 @@
 //! [`Engine::execute_sync`]（执行 + 校验），宿主据此把确认与冲突选择变成事件 / 命令往返。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
     path::Path,
@@ -39,11 +39,59 @@ use localsync_proto::{
 use localsync_store::{BaselineRecord, BaselineStatus, NewTrashEntry, Store, SyncLogId};
 use localsync_transport::Session;
 
+use localsync_store::HashCacheEntry;
+
 use crate::{
     Engine, EngineError, HookPoint, Result,
+    durability::Durability,
     engine::{StrictPhase, truncate_detail},
     local::LocalSnapshot,
 };
+
+/// 预取窗口深度（文件数）。
+///
+/// 只为盖住一次控制往返 + 落盘收尾的时间，不需要更大：数据仍按文件串行发送，
+/// 窗口太深只会让中止时要清理的请求变多。
+const PIPELINE_DEPTH: usize = 4;
+
+/// 本轮失败后清理预取时，等待对方响应的上限。
+///
+/// 正常情况对方已经在发数据，响应是排队的；超时只用于对方也已出错、
+/// 不会再回 `FileAccept` 的情况——宁可慢 3 秒，也不能挂死在一轮失败上。
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 已发出 `FileOpen`、还没消费的文件。
+#[derive(Debug)]
+struct PendingFile {
+    /// 计划项序号：窗口队首必须与当前项一致，否则请求与响应已经对不上。
+    plan_index: usize,
+    entry: ManifestEntry,
+    digest: Digest,
+    target: PullTarget,
+    directory_id: i64,
+}
+
+/// 一条计划项的请求状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrentRequest {
+    /// `FileOpen` 已发出，窗口队首就是本项。
+    Queued,
+    /// 不能预取：走现场路径（`pull_file_inline`，含续传重试）。
+    Inline,
+    /// 目录 / 非拉取动作，没有文件请求。
+    NotAFile,
+}
+
+/// 预取候选的处理结果。
+#[derive(Debug)]
+enum QueueOutcome {
+    /// 请求已发出。
+    Queued(Box<PendingFile>),
+    /// 直通项（目录 / 非拉取动作），不占窗口。
+    Skip,
+    /// 栅栏：是文件拉取但不能预取，从这里开始停止预取。
+    Fence,
+}
 
 /// 单次拉取进度。每收到一块回调一次；路径是协议原始字节。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +266,56 @@ impl Engine {
         log_id: Option<SyncLogId>,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullOutcome> {
+        let mapping = self.authorize_mapping(session, mapping_id)?;
+        let directory_id = mapping
+            .local_directory_id
+            .ok_or(EngineError::MappingNotAccepted(mapping_id))?;
+        let root = platform::root_from_bytes(&mapping.local_root)?;
+        // 每轮同步开头已经清理过一次；这里只在直调单文件接口时按间隔兜底，
+        // 避免每个文件都递归扫一遍 `.localsync/tmp`（小文件场景下是纯开销）。
+        self.cleanup_stale_temps_occasionally(&root);
+
+        // 单文件入口没有整轮可以摊平持久化，收尾时等这一件的 fsync 完成。
+        let mut durability = Durability::default();
+        let outcome = self
+            .pull_file_inline(
+                session,
+                mapping_id,
+                directory_id,
+                &root,
+                entry,
+                log_id,
+                progress,
+                &mut durability,
+            )
+            .await;
+        let now_ms = self.now_ms();
+        let flushed = durability.flush(self.store_mut(), now_ms).await;
+        match outcome {
+            Ok(outcome) => {
+                flushed?;
+                Ok(outcome)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 单文件拉取的完整流程（含续传重试）；持久化登记进调用方的队列。
+    ///
+    /// 映射授权与根路径由调用方给出：整轮同步里这些值只解析一次，
+    /// 不必每个文件都查一次库。
+    #[allow(clippy::too_many_arguments)]
+    async fn pull_file_inline(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        directory_id: i64,
+        root: &Path,
+        entry: &ManifestEntry,
+        log_id: Option<SyncLogId>,
+        progress: &mut dyn FnMut(PullProgress),
+        durability: &mut Durability,
+    ) -> Result<PullOutcome> {
         if entry.is_dir() {
             return Err(EngineError::TransferState {
                 detail: "目录条目不能按文件拉取".to_owned(),
@@ -233,16 +331,9 @@ impl Engine {
             detail: "文件条目缺少哈希".to_owned(),
         })?;
 
-        let mapping = self.authorize_mapping(session, mapping_id)?;
-        let directory_id = mapping
-            .local_directory_id
-            .ok_or(EngineError::MappingNotAccepted(mapping_id))?;
-        let root = platform::root_from_bytes(&mapping.local_root)?;
-        let _ = cleanup_stale_temps(&root);
-
         let mut retried = false;
         loop {
-            let target = PullTarget::prepare(&root, mapping_id, &entry.path)?;
+            let target = PullTarget::prepare(root, mapping_id, &entry.path)?;
             let resume_len = target.resume_len();
             let known_size =
                 if self.capabilities().contains(Capabilities::RESUME_OFFSET) && resume_len > 0 {
@@ -250,9 +341,10 @@ impl Engine {
                 } else {
                     None
                 };
-
+            self.send_file_open(session, mapping_id, entry, known_size)
+                .await?;
             match self
-                .pull_file_once(
+                .receive_file(
                     session,
                     mapping_id,
                     directory_id,
@@ -262,6 +354,7 @@ impl Engine {
                     known_size,
                     log_id,
                     progress,
+                    durability,
                 )
                 .await?
             {
@@ -278,8 +371,27 @@ impl Engine {
         }
     }
 
+    /// 发送一条 `FileOpen`。流水线拉取在收到对方数据之前就发出后续请求。
+    async fn send_file_open(
+        &self,
+        session: &Session,
+        mapping_id: MappingId,
+        entry: &ManifestEntry,
+        known_size: Option<u64>,
+    ) -> Result<()> {
+        session
+            .send_message(&Msg::FileOpen(FileOpen {
+                mapping_id,
+                path: entry.path.clone(),
+                known_size,
+            }))
+            .await?;
+        Ok(())
+    }
+
+    /// 等 `FileAccept`、收数据、校验并落盘；调用前 `FileOpen` 必须已经发出。
     #[allow(clippy::too_many_arguments)]
-    async fn pull_file_once(
+    async fn receive_file(
         &mut self,
         session: &Session,
         mapping_id: MappingId,
@@ -290,25 +402,8 @@ impl Engine {
         known_size: Option<u64>,
         log_id: Option<SyncLogId>,
         progress: &mut dyn FnMut(PullProgress),
+        durability: &mut Durability,
     ) -> Result<PullAttempt> {
-        let needed = entry.size.saturating_sub(known_size.unwrap_or(0));
-        let available_path = target
-            .target()
-            .parent()
-            .map_or_else(|| target.root().to_path_buf(), Path::to_path_buf);
-        let available = platform::available_space(&available_path)?;
-        if available < needed {
-            return Err(EngineError::NotEnoughSpace { needed, available });
-        }
-
-        session
-            .send_message(&Msg::FileOpen(FileOpen {
-                mapping_id,
-                path: entry.path.clone(),
-                known_size,
-            }))
-            .await?;
-
         let accept = match session.recv_message().await? {
             Msg::FileAccept(accept) => accept,
             Msg::FileAbort(abort) => {
@@ -376,6 +471,11 @@ impl Engine {
             ));
         }
 
+        let available_path = target
+            .target()
+            .parent()
+            .map_or_else(|| target.root().to_path_buf(), Path::to_path_buf);
+        let available = platform::available_space(&available_path)?;
         let needed = accept.total_size.saturating_sub(accept.offset);
         if available < needed {
             reject_incoming_stream(session, FaultCode::Internal, "剩余空间不足").await;
@@ -409,8 +509,12 @@ impl Engine {
             bytes_total: 0,
         });
 
+        // 帧缓冲区跨帧复用：数据面每帧最大 1 MiB，逐帧分配 + 清零在批量拉取时
+        // 是纯开销（`recv_frame_into` 只增不减容量）。进度仍按帧回调：1 MiB 是
+        // 中断 / 续传用例依赖的粒度，再粗会让“收到 1 MiB 后断开”无法触发。
+        let mut frame = Vec::new();
         loop {
-            let frame = match stream.recv_frame().await {
+            let len = match stream.recv_frame_into(&mut frame).await {
                 Ok(frame) => frame,
                 Err(error) => {
                     if sink.keep().is_err() {
@@ -420,10 +524,10 @@ impl Engine {
                     return Err(error.into());
                 }
             };
-            let Some(frame) = frame else {
+            let Some(len) = len else {
                 break;
             };
-            if let Err(error) = sink.write(&frame) {
+            if let Err(error) = sink.write(&frame[..len]) {
                 let _ = sink.discard();
                 let _ = send_file_abort(session, FaultCode::Internal, &error.to_string()).await;
                 return Err(error.into());
@@ -441,6 +545,7 @@ impl Engine {
         }
 
         self.hit(HookPoint::FileBeforeFinalize)?;
+        let target_path = sink.target().to_path_buf();
         let receipt = match sink.finish() {
             Ok(receipt) => receipt,
             Err(FsError::DigestMismatch { .. }) if accept.offset > 0 => {
@@ -472,13 +577,24 @@ impl Engine {
         };
         let path_key = entry.path.key(self.path_style()?);
         self.store_mut().commit_pull(
-            directory_id,
             mapping_id,
             path_key.as_bytes(),
             &baseline,
             log_id,
             receipt.bytes.saturating_sub(receipt.resumed_from),
         )?;
+        // fsync 与哈希缓存都推迟：本轮后续文件的传输与落盘和刷盘并行，
+        // 缓存行必须晚于刷盘成功（见 `durability` 模块文档）。
+        durability.queue(
+            target_path,
+            directory_id,
+            path_key.as_bytes().to_vec(),
+            HashCacheEntry {
+                size: receipt.bytes,
+                mtime_ns: receipt.mtime_ns,
+                hash: receipt.digest,
+            },
+        );
 
         session
             .send_message(&Msg::FileDone(FileDone {
@@ -691,6 +807,8 @@ impl Engine {
     ) -> Result<PullSummary> {
         let mapping = self.authorize_mapping(session, prepared.mapping_id)?;
         let mapping_id = prepared.mapping_id;
+        // 目录 id 只用于基线 / 哈希缓存写入；只有真的拉取文件时才必须有值。
+        let directory_id = mapping.local_directory_id;
         let mode = prepared.mode;
         let root = platform::root_from_bytes(&mapping.local_root)?;
         let style = self.path_style()?;
@@ -755,11 +873,125 @@ impl Engine {
             })
             .filter(|item| item.remote.as_ref().is_some_and(|remote| !remote.is_dir()))
             .count();
+        self.reset_pipeline_watermark();
+        // 本轮所有落盘文件共用一个持久化队列：fsync 与后续文件并行，校验前统一收口。
+        let mut durability = Durability::default();
+        // 预取窗口与「当前项」一一对应：head 就是本轮要消费的那一件。
+        let mut inflight: VecDeque<PendingFile> = VecDeque::new();
+        let run = self
+            .run_plan(
+                session,
+                mapping_id,
+                directory_id,
+                &root,
+                &plan.items,
+                &blocked,
+                transfer_bytes_total,
+                transfer_files_total,
+                prepared.compare,
+                log_id,
+                &mut baselines,
+                &mut summary,
+                &mut durability,
+                &mut inflight,
+                progress,
+            )
+            .await;
+        if run.is_err() {
+            // 本轮失败：把已发送的预取请求清空，会话仍可继续使用。
+            self.drain_inflight(session, &mut inflight).await;
+        }
+        run?;
+
+        // 持久化屏障：本轮全部文件落盘后才允许报告成功与做一致性校验。
+        // 校验依赖哈希缓存（见 `durability` 模块文档），顺序不能颠倒。
+        let now_ms = self.now_ms();
+        durability.flush(self.store_mut(), now_ms).await?;
+        self.hit(HookPoint::SyncBeforeVerify)?;
+        self.set_strict_phase(mapping_id, StrictPhase::Verifying);
+        summary.verify_diff = self
+            .verify_mapping(session, mapping_id, mode, prepared.compare)
+            .await?;
+        summary.terminal = if summary.verify_diff > 0 {
+            SyncTerminal::Inconsistent
+        } else if summary.pending > 0 {
+            SyncTerminal::Pending
+        } else {
+            SyncTerminal::Consistent
+        };
+
+        if let Some(log_id) = log_id {
+            self.store_mut().add_sync_totals(
+                log_id,
+                summary.conflicts_resolved,
+                summary.pending,
+            )?;
+        }
+        Ok(summary)
+    }
+
+    /// 按计划顺序执行条目，并在可能时预取后续文件请求。
+    ///
+    /// 预取不改变任何本机副作用：只提前发 `FileOpen`，落盘、回收站、归档仍按计划
+    /// 顺序执行。窗口只覆盖「紧接当前项之后、连续可预取」的文件：
+    ///
+    /// - 目录与非拉取动作直通，不占窗口；
+    /// - 带续传前缀的文件是**栅栏**：不预取，留给现场请求。续传前缀哈希不符时要
+    ///   整文件重试，重试会重新发一条 `FileOpen`；只有栅栏保证重试时窗口为空，
+    ///   `FileOpen` / `FileAccept` 的先进先出对应才不会被打破；
+    /// - 仅当双方都声明 `PIPELINED_TRANSFER` 时启用（对端未声明就退回逐文件往返）。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_plan(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        directory_id: Option<i64>,
+        root: &Path,
+        items: &[PlannedItem],
+        blocked: &[Vec<u8>],
+        transfer_bytes_total: u64,
+        transfer_files_total: usize,
+        compare: CompareMode,
+        log_id: Option<SyncLogId>,
+        baselines: &mut HashMap<PathKey, localsync_diff::Baseline>,
+        summary: &mut PullSummary,
+        durability: &mut Durability,
+        inflight: &mut VecDeque<PendingFile>,
+        progress: &mut dyn FnMut(PullProgress),
+    ) -> Result<()> {
+        let mut prefetch_cursor = 0usize;
         let mut transfer_file_index = 0usize;
         let mut transfer_bytes_done = 0u64;
-        for item in &plan.items {
-            if is_blocked_descendant(item.key.as_bytes(), &blocked) {
+        for (index, item) in items.iter().enumerate() {
+            if is_blocked_descendant(item.key.as_bytes(), blocked) {
                 continue;
+            }
+            let request = self
+                .prepare_current(
+                    session,
+                    mapping_id,
+                    directory_id,
+                    root,
+                    item,
+                    index,
+                    inflight,
+                )
+                .await?;
+            // 现场路径要求窗口为空（续传重试要按顺序重发 `FileOpen`），
+            // 所以栅栏项这一轮不补窗口。
+            if request != CurrentRequest::Inline {
+                self.prefetch(
+                    session,
+                    mapping_id,
+                    directory_id,
+                    root,
+                    items,
+                    blocked,
+                    index,
+                    &mut prefetch_cursor,
+                    inflight,
+                )
+                .await?;
             }
             match item.action {
                 Action::Pull => {
@@ -781,11 +1013,15 @@ impl Engine {
                         self.pull_remote(
                             session,
                             mapping_id,
-                            &root,
+                            directory_id,
+                            root,
                             remote,
+                            request,
                             log_id,
                             &mut wrapped,
-                            &mut summary,
+                            summary,
+                            durability,
+                            inflight,
                         )
                         .await?;
                     }
@@ -803,9 +1039,9 @@ impl Engine {
                             })?;
                     if let Some(local) = item.local.as_ref() {
                         if item.action == Action::PullAfterArchivingLocal {
-                            self.archive_local(&root, local, &mut summary)?;
+                            self.archive_local(root, local, summary)?;
                         } else {
-                            self.trash_local(mapping_id, &root, local, log_id, &mut summary)?;
+                            self.trash_local(mapping_id, root, local, log_id, summary)?;
                         }
                     }
                     {
@@ -820,11 +1056,15 @@ impl Engine {
                         self.pull_remote(
                             session,
                             mapping_id,
-                            &root,
+                            directory_id,
+                            root,
                             remote,
+                            request,
                             log_id,
                             &mut wrapped,
-                            &mut summary,
+                            summary,
+                            durability,
+                            inflight,
                         )
                         .await?;
                     }
@@ -843,7 +1083,7 @@ impl Engine {
                         .ok_or_else(|| EngineError::TransferState {
                             detail: "删除条目缺少本机数据".to_owned(),
                         })?;
-                    self.trash_local(mapping_id, &root, local, log_id, &mut summary)?;
+                    self.trash_local(mapping_id, root, local, log_id, summary)?;
                 }
                 Action::KeepLocal => {
                     // 宽松模式保留本机独有项。若它曾因冲突处于待定，源端已经
@@ -871,7 +1111,7 @@ impl Engine {
                     // 仍能正确判断"单方修改 / 双方修改"，待定条目也会在这里自动清除。
                     // 按名称口径没有经过内容校验，**不得**写基线：否则切回哈希口径会把
                     // 未经核对的内容当成"一致版本"，单方修改会被漏判。
-                    if prepared.compare == CompareMode::Hash
+                    if compare == CompareMode::Hash
                         && item.class == DiffClass::Same
                         && let Some(local) = item.local.as_ref()
                         && let Some(hash) = local.hash
@@ -902,55 +1142,263 @@ impl Engine {
                 }
             }
         }
-
-        self.hit(HookPoint::SyncBeforeVerify)?;
-        self.set_strict_phase(mapping_id, StrictPhase::Verifying);
-        summary.verify_diff = self
-            .verify_mapping(session, mapping_id, mode, prepared.compare)
-            .await?;
-        summary.terminal = if summary.verify_diff > 0 {
-            SyncTerminal::Inconsistent
-        } else if summary.pending > 0 {
-            SyncTerminal::Pending
-        } else {
-            SyncTerminal::Consistent
-        };
-
-        if let Some(log_id) = log_id {
-            self.store_mut().add_sync_totals(
-                log_id,
-                summary.conflicts_resolved,
-                summary.pending,
-            )?;
-        }
-        Ok(summary)
+        Ok(())
     }
 
+    /// 为一条计划项准备 `FileOpen` 请求。
+    ///
+    /// - [`QueueOutcome::Queued`]：请求已发出（或本项已在窗口里）；
+    /// - [`QueueOutcome::Skip`]：目录 / 非拉取动作，直通；
+    /// - [`QueueOutcome::Fence`]：是文件拉取但**不可预取**（有续传前缀 / 超限 /
+    ///   缺哈希）。必须留给现场路径，且从它开始停止预取——续传失配会整文件重试，
+    ///   重试要重新发 `FileOpen`，只有窗口为空时先进先出对应才不会被打破。
+    #[allow(clippy::too_many_arguments)]
+    async fn queue_request(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        directory_id: Option<i64>,
+        root: &Path,
+        item: &PlannedItem,
+        index: usize,
+    ) -> Result<QueueOutcome> {
+        let planned_pull = matches!(
+            item.action,
+            Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal
+        );
+        let Some(remote) = item.remote.as_ref() else {
+            return Ok(QueueOutcome::Skip);
+        };
+        if !planned_pull || remote.is_dir() {
+            return Ok(QueueOutcome::Skip);
+        }
+        if remote.size > MAX_FILE_BYTES || remote.hash.is_none() {
+            return Ok(QueueOutcome::Fence);
+        }
+        let directory_id = directory_id.ok_or(EngineError::MappingNotAccepted(mapping_id))?;
+        // `prepare` 会建父目录与临时目录：本轮本来就要做，提前不影响语义。
+        //
+        // 失败一律当栅栏而不是报错：预取阶段目标可能暂时不合法——本机同名目录还
+        // 没入回收站（类型变化）、父路径此刻还是普通文件（目录 → 文件的类型变化），
+        // 这些都要等计划里更早的条目执行完。真正的路径错误由现场路径给出。
+        let Ok(target) = PullTarget::prepare(root, mapping_id, &remote.path) else {
+            return Ok(QueueOutcome::Fence);
+        };
+        if target.resume_len() > 0 {
+            return Ok(QueueOutcome::Fence);
+        }
+        self.send_file_open(session, mapping_id, remote, None)
+            .await?;
+        Ok(QueueOutcome::Queued(Box::new(PendingFile {
+            plan_index: index,
+            entry: remote.clone(),
+            digest: remote.hash.ok_or_else(|| EngineError::TransferState {
+                detail: format!("文件条目缺少哈希：{}", remote.path.display_lossy()),
+            })?,
+            target,
+            directory_id,
+        })))
+    }
+
+    /// 确保当前项的请求已就位；决定本项走窗口还是现场路径。
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_current(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        directory_id: Option<i64>,
+        root: &Path,
+        item: &PlannedItem,
+        index: usize,
+        inflight: &mut VecDeque<PendingFile>,
+    ) -> Result<CurrentRequest> {
+        // 目录 / 非拉取动作直通：窗口里的条目属于后续项，这里不做队首比对。
+        let planned_pull = matches!(
+            item.action,
+            Action::Pull | Action::PullOverwrite | Action::PullAfterArchivingLocal
+        );
+        let is_file_pull =
+            planned_pull && item.remote.as_ref().is_some_and(|remote| !remote.is_dir());
+        if !is_file_pull {
+            return Ok(CurrentRequest::NotAFile);
+        }
+        if let Some(head) = inflight.front() {
+            if head.plan_index == index {
+                return Ok(CurrentRequest::Queued);
+            }
+            let detail = format!(
+                "预取窗口与计划顺序失步：当前项 #{index} {}，窗口队首 #{} {}",
+                item.remote
+                    .as_ref()
+                    .map_or("<无源端条目>".to_owned(), |remote| remote
+                        .path
+                        .display_lossy()),
+                head.plan_index,
+                head.entry.path.display_lossy()
+            );
+            return Err(EngineError::TransferState { detail });
+        }
+        match self
+            .queue_request(session, mapping_id, directory_id, root, item, index)
+            .await?
+        {
+            QueueOutcome::Queued(pending) => {
+                inflight.push_back(*pending);
+                self.note_pipeline_depth(inflight.len());
+                Ok(CurrentRequest::Queued)
+            }
+            QueueOutcome::Skip => Ok(CurrentRequest::NotAFile),
+            QueueOutcome::Fence => Ok(CurrentRequest::Inline),
+        }
+    }
+
+    /// 把预取窗口补满：只覆盖「紧接当前项之后、连续可预取」的文件。
+    #[allow(clippy::too_many_arguments)]
+    async fn prefetch(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+        directory_id: Option<i64>,
+        root: &Path,
+        items: &[PlannedItem],
+        blocked: &[Vec<u8>],
+        index: usize,
+        cursor: &mut usize,
+        inflight: &mut VecDeque<PendingFile>,
+    ) -> Result<()> {
+        if !self
+            .capabilities()
+            .contains(Capabilities::PIPELINED_TRANSFER)
+            || inflight.len() >= PIPELINE_DEPTH
+        {
+            return Ok(());
+        }
+        if *cursor <= index {
+            *cursor = index + 1;
+        }
+        while inflight.len() < PIPELINE_DEPTH && *cursor < items.len() {
+            let candidate = &items[*cursor];
+            if is_blocked_descendant(candidate.key.as_bytes(), blocked) {
+                *cursor += 1;
+                continue;
+            }
+            match self
+                .queue_request(session, mapping_id, directory_id, root, candidate, *cursor)
+                .await?
+            {
+                QueueOutcome::Queued(pending) => {
+                    inflight.push_back(*pending);
+                    self.note_pipeline_depth(inflight.len());
+                }
+                QueueOutcome::Skip => {}
+                QueueOutcome::Fence => break,
+            }
+            *cursor += 1;
+        }
+        Ok(())
+    }
+
+    /// 消费一条文件拉取项：窗口命中就直接收，否则走现场路径（含续传重试）。
     #[allow(clippy::too_many_arguments)]
     async fn pull_remote(
         &mut self,
         session: &Session,
         mapping_id: MappingId,
+        directory_id: Option<i64>,
         root: &Path,
         remote: &ManifestEntry,
+        request: CurrentRequest,
         log_id: Option<SyncLogId>,
         progress: &mut dyn FnMut(PullProgress),
         summary: &mut PullSummary,
+        durability: &mut Durability,
+        inflight: &mut VecDeque<PendingFile>,
     ) -> Result<()> {
         if remote.is_dir() {
             ensure_directory(root, &remote.path)?;
             summary.created_dirs += 1;
             return Ok(());
         }
-        let outcome = self
-            .pull_file(session, mapping_id, remote, log_id, progress)
-            .await?;
+        let outcome = match request {
+            CurrentRequest::Queued => {
+                let pending = inflight
+                    .pop_front()
+                    .ok_or_else(|| EngineError::TransferState {
+                        detail: "预取窗口为空但当前项被标记为已排队".to_owned(),
+                    })?;
+                let attempt = self
+                    .receive_file(
+                        session,
+                        mapping_id,
+                        pending.directory_id,
+                        &pending.entry,
+                        pending.digest,
+                        pending.target,
+                        None,
+                        log_id,
+                        progress,
+                        durability,
+                    )
+                    .await?;
+                // 窗口里的条目都没有续传前缀（`known_size = None`），不会要求整文件重试。
+                let PullAttempt::Done(outcome) = attempt else {
+                    let detail = format!(
+                        "预取文件 {} 不应要求整文件重试",
+                        remote.path.display_lossy()
+                    );
+                    return Err(EngineError::TransferState { detail });
+                };
+                outcome
+            }
+            CurrentRequest::Inline => {
+                let directory_id =
+                    directory_id.ok_or(EngineError::MappingNotAccepted(mapping_id))?;
+                self.pull_file_inline(
+                    session,
+                    mapping_id,
+                    directory_id,
+                    root,
+                    remote,
+                    log_id,
+                    progress,
+                    durability,
+                )
+                .await?
+            }
+            CurrentRequest::NotAFile => {
+                let detail = format!("目录条目不能按文件拉取：{}", remote.path.display_lossy());
+                return Err(EngineError::TransferState { detail });
+            }
+        };
         summary.pulled_files += 1;
         summary.pulled_bytes = summary.pulled_bytes.saturating_add(outcome.transferred);
         if outcome.resumed_from > 0 {
             summary.resumed_files += 1;
         }
         Ok(())
+    }
+
+    /// 本轮失败时清空预取，让会话仍可继续使用。
+    ///
+    /// 没消费的 `FileAccept` 必须读掉，否则下一轮会把它们当成新请求的响应；
+    /// 收到后立刻 reset 数据流，对端据此跳过该文件（`TransportError::StreamAborted`），
+    /// 不会把整条会话拆掉。对端也已出错、不再响应时按 [`DRAIN_TIMEOUT`] 放弃。
+    async fn drain_inflight(&mut self, session: &Session, inflight: &mut VecDeque<PendingFile>) {
+        while inflight.pop_front().is_some() {
+            let message = tokio::time::timeout(DRAIN_TIMEOUT, session.recv_message()).await;
+            match message {
+                Ok(Ok(Msg::FileAccept(_))) => {
+                    let stream =
+                        tokio::time::timeout(DRAIN_TIMEOUT, session.accept_data_stream()).await;
+                    if let Ok(Ok(mut stream)) = stream {
+                        stream.reset();
+                    }
+                }
+                Ok(Ok(Msg::FileAbort(_))) => {}
+                _ => break,
+            }
+        }
+        inflight.clear();
     }
 
     /// 把本机条目移入回收站并写索引；条目已不在磁盘上时视为已完成。
@@ -1378,37 +1826,21 @@ impl Engine {
             };
             if let Err(error) = stream.send_frame(&buffer[..read]).await {
                 stream.reset();
+                if matches!(error, localsync_transport::TransportError::StreamAborted) {
+                    // 对端放弃了这一件（中止本轮 / 清空预取）：跳过它继续服务后续请求，
+                    // 不把整条会话拆掉。
+                    return Ok(());
+                }
                 return Err(error.into());
             }
             remaining = remaining.saturating_sub(read as u64);
         }
         stream.finish()?;
-
-        // 发送期间源文件若被改写，拉取方的落盘哈希校验会发现（`FileAccept.digest`
-        // 来自清单）。这里不再额外发 FileAbort：拉取方已开始等待确认，
-        // 迟到的 FileAbort 会与下一条请求的响应错位。
-        let expected = entry.size.saturating_sub(offset);
-        match session.recv_message().await? {
-            Msg::FileDone(done) => {
-                if done.received_bytes != expected {
-                    return Err(EngineError::Protocol(format!(
-                        "FileDone.received_bytes {} 与期望 {expected} 不符",
-                        done.received_bytes
-                    )));
-                }
-                Ok(())
-            }
-            Msg::FileAbort(_) => Ok(()),
-            Msg::Fault(fault) => Err(EngineError::PeerFault {
-                code: fault.code,
-                detail: fault.detail,
-            }),
-            Msg::Bye(bye) => Err(EngineError::PeerBye { reason: bye.reason }),
-            other => Err(EngineError::Protocol(format!(
-                "等待 FileDone 时收到 {}",
-                other.kind()
-            ))),
-        }
+        // **不在这里等 `FileDone`**：流水线拉取时拉取方可能在上一件还没确认时就发来
+        // 下一条 `FileOpen`，阻塞等待会让两端互相等（拉取方等 `FileAccept`、源端等
+        // `FileDone`）。`FileDone` / `FileAbort` 由 `serve_message` 当作水位事件处理；
+        // 接收侧自己会校验长度与整文件哈希，源端不需要它来判定成功。
+        Ok(())
     }
 
     fn authorize_mapping(
@@ -1569,6 +2001,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stale_temp_cleanup_is_throttled_per_root() {
+        let mut engine = Engine::with_scanning(
+            Store::open_in_memory().unwrap(),
+            Capabilities::STREAMING_MANIFEST,
+            localsync_proto::PathStyle::Sensitive,
+        );
+        let root = TempDir::new("temp-cleanup");
+        let other = TempDir::new("temp-cleanup-other");
+
+        assert!(
+            engine.cleanup_stale_temps_occasionally(&root.0),
+            "首次访问某个映射根时必须真的清理一次"
+        );
+        assert!(
+            !engine.cleanup_stale_temps_occasionally(&root.0),
+            "同一映射根在间隔内不得重复递归扫描"
+        );
+        assert!(
+            engine.cleanup_stale_temps_occasionally(&other.0),
+            "节流按映射根独立计算"
+        );
     }
 
     #[test]

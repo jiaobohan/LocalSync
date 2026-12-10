@@ -90,6 +90,7 @@ fn capabilities() -> Capabilities {
         .union(Capabilities::MANIFEST_SKIP)
         .union(Capabilities::RESUME_OFFSET)
         .union(Capabilities::DIRTY_HINTS)
+        .union(Capabilities::PIPELINED_TRANSFER)
 }
 
 #[derive(Debug, thiserror::Error)]

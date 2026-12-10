@@ -11,7 +11,7 @@
 use localsync_proto::{Digest, MappingId};
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::{Result, Store, StoreError, cache::upsert_hash_cache};
+use crate::{Result, Store, StoreError};
 
 /// 基线状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,15 +86,16 @@ impl Store {
         upsert_baseline(&self.connection, mapping_id, path_key, record)
     }
 
-    /// 拉取落盘事务：基线 upsert、哈希缓存更新与 `sync_log` 计数同事务。
+    /// 拉取落盘事务：基线 upsert 与 `sync_log` 计数同事务。
     ///
-    /// 调用前文件必须已经原子替换成功；本方法只持久化结果。哈希缓存必须与
-    /// 刚写入的内容一致，否则下一轮扫描可能复用旧哈希，把已经一致的文件
-    /// 误判成“对方已更新”并重复替换。`log_id` 非空时该行必须仍在进行中，
-    /// 否则整笔回滚（防止计数写到已结束的会话）。
+    /// 调用前文件必须已经原子替换成功；本方法只持久化结果。**哈希缓存不在这里写**：
+    /// 逐文件 `fsync` 移出关键路径后，缓存行必须晚于落盘成功写入，否则断电丢掉内容
+    /// 时缓存行还在，下一轮扫描会按 `size + mtime_ns` 命中旧哈希，把坏内容当成已同步。
+    /// 调用方在刷盘成功后用 [`Store::hash_cache_put_batch`] 补写（见 `engine::durability`）。
+    ///
+    /// `log_id` 非空时该行必须仍在进行中，否则整笔回滚（防止计数写到已结束的会话）。
     pub fn commit_pull(
         &mut self,
-        directory_id: i64,
         mapping_id: MappingId,
         path_key: &[u8],
         record: &BaselineRecord,
@@ -107,18 +108,8 @@ impl Store {
                 detail: "拉取落盘只能写入一致基线".to_owned(),
             });
         }
-
         let tx = self.connection.transaction()?;
         upsert_baseline(&tx, mapping_id, path_key, record)?;
-        upsert_hash_cache(
-            &tx,
-            directory_id,
-            path_key,
-            record.size,
-            record.mtime_ns,
-            record.hash,
-            record.synced_at,
-        )?;
         if let Some(log_id) = log_id {
             let bytes =
                 i64::try_from(transferred_bytes).map_err(|_| StoreError::InvalidMappingField {

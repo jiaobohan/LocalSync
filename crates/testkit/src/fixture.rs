@@ -19,12 +19,13 @@ use localsync_transport::{PeerEndpoint, Session};
 
 use crate::{TempDir, TestClock};
 
-/// 测试默认能力位：覆盖清单流式、跳过与续传。
+/// 测试默认能力位：覆盖清单流式、跳过、续传与请求流水线。
 #[must_use]
 pub fn capabilities() -> Capabilities {
     Capabilities::STREAMING_MANIFEST
         .union(Capabilities::MANIFEST_SKIP)
         .union(Capabilities::RESUME_OFFSET)
+        .union(Capabilities::PIPELINED_TRANSFER)
 }
 
 /// 回环地址：保留端点实际监听的端口。
@@ -115,12 +116,19 @@ impl std::fmt::Debug for DualEngine {
 impl DualEngine {
     /// 创建两个端点与引擎，不建连、不建映射。
     pub fn new(label: &str) -> Self {
+        Self::with_capabilities(label, capabilities())
+    }
+
+    /// 同 [`DualEngine::new`]，但显式指定两端声明的能力位。
+    ///
+    /// 用于验证能力位缺省时的退化路径（例如未协商 `PIPELINED_TRANSFER`）。
+    pub fn with_capabilities(label: &str, caps: Capabilities) -> Self {
         // 先建端点拿到设备 ID，再建对端信任库。
-        let a_endpoint = bind("a");
-        let b_endpoint = bind("b");
+        let a_endpoint = bind("a", caps);
+        let b_endpoint = bind("b", caps);
         let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
-        let a = peer_with_endpoint("a", label, b_id, a_endpoint);
-        let b = peer_with_endpoint("b", label, a_id, b_endpoint);
+        let a = peer_with_endpoint("a", label, b_id, a_endpoint, caps);
+        let b = peer_with_endpoint("b", label, a_id, b_endpoint, caps);
         Self {
             a,
             b,
@@ -286,24 +294,30 @@ async fn run_sync(
     result
 }
 
-fn bind(name: &str) -> PeerEndpoint {
+fn bind(name: &str, caps: Capabilities) -> PeerEndpoint {
     let identity = Identity::generate().expect("生成身份");
     let display = PeerName::new(name).expect("设备名");
     PeerEndpoint::bind(
         identity,
         display,
-        capabilities(),
+        caps,
         "0.0.0.0:0".parse().expect("通配地址"),
     )
     .expect("绑定端点")
 }
 
-fn peer_with_endpoint(name: &str, label: &str, other: DeviceId, endpoint: PeerEndpoint) -> Peer {
+fn peer_with_endpoint(
+    name: &str,
+    label: &str,
+    other: DeviceId,
+    endpoint: PeerEndpoint,
+    caps: Capabilities,
+) -> Peer {
     let device_id = endpoint.device_id();
     let clock = Arc::new(TestClock::default());
     let mut engine = Engine::with_scanning(
         store_with_peer(other),
-        capabilities(),
+        caps.intersection(Capabilities::SUPPORTED),
         localsync_platform::path_style(),
     );
     engine.set_clock(Arc::clone(&clock) as Arc<dyn localsync_engine::Clock>);

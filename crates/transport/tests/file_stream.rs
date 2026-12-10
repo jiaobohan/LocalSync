@@ -114,6 +114,109 @@ async fn empty_and_oversize_frames_are_rejected_before_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn recv_frame_into_reuses_one_buffer_across_sizes() {
+    let a = peer("a");
+    let b = peer("b");
+    let (a_session, b_session) = connect(&a, &b).await;
+
+    // 大小交替：复用缓冲区时最容易把上一帧的尾巴当成本帧内容。
+    let payloads: Vec<Vec<u8>> = vec![
+        vec![0x11; 1024],
+        vec![0x22; MAX_FILE_CHUNK_BYTES],
+        vec![0x33; 3],
+    ];
+    let expected = payloads.clone();
+
+    let mut sender = a_session.open_data_stream().await.unwrap();
+    let send = async move {
+        for payload in &payloads {
+            sender.send_frame(payload).await.unwrap();
+        }
+        sender.finish().unwrap();
+    };
+    let receive_session = Arc::clone(&b_session);
+    let receive = async move {
+        let mut receiver = receive_session.accept_data_stream().await.unwrap();
+        let mut buffer = Vec::new();
+        let mut lengths = Vec::new();
+        while let Some(len) = receiver.recv_frame_into(&mut buffer).await.unwrap() {
+            assert_eq!(&buffer[..len], expected[lengths.len()].as_slice());
+            lengths.push(len);
+        }
+        let capacity = buffer.capacity();
+        (lengths, capacity)
+    };
+    let ((), (lengths, capacity)) = tokio::join!(send, receive);
+
+    assert_eq!(lengths, vec![1024, MAX_FILE_CHUNK_BYTES, 3]);
+    assert!(
+        capacity >= MAX_FILE_CHUNK_BYTES,
+        "缓冲区应保留最大帧容量，实际 {capacity}"
+    );
+
+    a_session.close();
+    b_session.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn peer_reset_surfaces_as_stream_aborted_and_spares_the_session() {
+    let a = peer("a");
+    let b = peer("b");
+    let (a_session, b_session) = connect(&a, &b).await;
+
+    // 发送方持续写，接收方收下第一帧就放弃：写窗口被 reset 打断后必须能区分
+    // “这一件被取消”和“连接坏了”——流水线拉取中止本轮时会走这条路径。
+    let mut sender = a_session.open_data_stream().await.unwrap();
+    let frame = vec![0x7f_u8; MAX_FILE_CHUNK_BYTES];
+    let send = async move {
+        let mut abort_error = None;
+        for _ in 0..64 {
+            match sender.send_frame(&frame).await {
+                Ok(()) => {}
+                Err(error) => {
+                    abort_error = Some(error);
+                    break;
+                }
+            }
+        }
+        sender.reset();
+        abort_error
+    };
+    let receive_session = Arc::clone(&b_session);
+    let receive = async move {
+        let mut receiver = receive_session.accept_data_stream().await.unwrap();
+        let mut buffer = Vec::new();
+        assert!(
+            receiver
+                .recv_frame_into(&mut buffer)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        receiver.reset();
+    };
+    let (abort_error, ()) = tokio::join!(send, receive);
+
+    assert!(
+        matches!(abort_error, Some(TransportError::StreamAborted)),
+        "对端 reset 必须映射成 StreamAborted，实际 {abort_error:?}"
+    );
+
+    // 会话仍然可用：控制流照常收发。
+    b_session
+        .send_message(&localsync_proto::Msg::Bye(localsync_proto::Bye {
+            reason: localsync_proto::ByeReason::SessionEnd,
+        }))
+        .await
+        .unwrap();
+    let received = a_session.recv_message().await.unwrap();
+    assert_eq!(received.kind(), "Bye");
+
+    a_session.close();
+    b_session.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn each_file_gets_an_independent_stream() {
     let a = peer("a");
     let b = peer("b");

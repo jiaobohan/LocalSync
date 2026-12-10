@@ -13,6 +13,14 @@ use localsync_proto::{
 
 use crate::{Result, TransportError};
 
+/// 把 `quinn` 的写错误映射成传输错误：对端 reset 单独成一个变体。
+fn write_error(error: quinn::WriteError) -> TransportError {
+    match error {
+        quinn::WriteError::Stopped(_) => TransportError::StreamAborted,
+        other => TransportError::write(other),
+    }
+}
+
 /// 一条文件数据流。
 ///
 /// 两端都可以打开 / 接受双向流；M5 的拉取流程由源端打开、拉取方接受。
@@ -29,16 +37,13 @@ impl DataStream {
     }
 
     /// 发送一个数据帧。载荷长度必须在 `1..=` [`MAX_FILE_CHUNK_BYTES`]。
+    ///
+    /// 对端 reset / stop 这条流时返回 [`TransportError::StreamAborted`]：拉取方
+    /// 中止本轮后会清空预取，源端据此跳过该文件而不是拆掉整条会话。
     pub async fn send_frame(&mut self, payload: &[u8]) -> Result<()> {
         let header = encode_file_frame_header(payload.len())?;
-        self.send
-            .write_all(&header)
-            .await
-            .map_err(TransportError::write)?;
-        self.send
-            .write_all(payload)
-            .await
-            .map_err(TransportError::write)?;
+        self.send.write_all(&header).await.map_err(write_error)?;
+        self.send.write_all(payload).await.map_err(write_error)?;
         Ok(())
     }
 
@@ -47,6 +52,22 @@ impl DataStream {
     /// 帧头或载荷中途断开、声明长度为零 / 超限都返回错误，
     /// 调用方必须按传输失败处理，不得把已收到的部分当作完整文件。
     pub async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut buffer = Vec::new();
+        match self.recv_frame_into(&mut buffer).await? {
+            Some(len) => {
+                buffer.truncate(len);
+                Ok(Some(buffer))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// 同 [`DataStream::recv_frame`]，但把载荷写进调用方缓冲区。
+    ///
+    /// 返回的 `len` 之前的字节属于本帧。缓冲区只增不减（复用容量），
+    /// 循环收帧时避免每帧一次 1 MiB 的分配与清零：小文件与大批量拉取下，
+    /// 这部分是纯开销。
+    pub async fn recv_frame_into(&mut self, buffer: &mut Vec<u8>) -> Result<Option<usize>> {
         let mut header = [0_u8; FILE_FRAME_HEADER_BYTES];
         match self.recv.read_exact(&mut header).await {
             Ok(()) => {}
@@ -61,9 +82,11 @@ impl DataStream {
         }
 
         let len = decode_file_frame_header(header)?;
-        let mut payload = vec![0_u8; len];
-        match self.recv.read_exact(&mut payload).await {
-            Ok(()) => Ok(Some(payload)),
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        match self.recv.read_exact(&mut buffer[..len]).await {
+            Ok(()) => Ok(Some(len)),
             Err(quinn::ReadExactError::FinishedEarly(read)) => {
                 Err(TransportError::TruncatedFileFrame {
                     expected: len,

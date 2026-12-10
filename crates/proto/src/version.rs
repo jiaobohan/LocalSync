@@ -36,8 +36,14 @@ impl Capabilities {
     /// 二期分块哈希（v1 恒 0）。
     pub const CHUNKED_HASH: Self = Self(1 << 5);
 
+    /// 请求流水线：拉取方可以连续发多条 `FileOpen` 而不再等上一条的 `FileDone`。
+    ///
+    /// 只有双方都声明时拉取方才预取；对端未声明时退回逐文件往返（见
+    /// `doc/Protocol.md` 第六节）。
+    pub const PIPELINED_TRANSFER: Self = Self(1 << 6);
+
     /// 本版本定义的全部位。
-    pub const SUPPORTED: Self = Self((1 << 6) - 1);
+    pub const SUPPORTED: Self = Self((1 << 7) - 1);
 
     /// 必需位：对端缺失任一必需位即拒绝连接。
     pub const REQUIRED: Self = Self::STREAMING_MANIFEST;
@@ -82,13 +88,14 @@ impl Capabilities {
 
 impl fmt::Debug for Capabilities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const NAMED: [(u64, &str); 6] = [
+        const NAMED: [(u64, &str); 7] = [
             (Capabilities::STREAMING_MANIFEST.0, "STREAMING_MANIFEST"),
             (Capabilities::MANIFEST_SKIP.0, "MANIFEST_SKIP"),
             (Capabilities::RESUME_OFFSET.0, "RESUME_OFFSET"),
             (Capabilities::DIRTY_HINTS.0, "DIRTY_HINTS"),
             (Capabilities::FILE_ID.0, "FILE_ID"),
             (Capabilities::CHUNKED_HASH.0, "CHUNKED_HASH"),
+            (Capabilities::PIPELINED_TRANSFER.0, "PIPELINED_TRANSFER"),
         ];
 
         let mut list = f.debug_list();
@@ -151,6 +158,30 @@ mod tests {
             .union(Capabilities::MANIFEST_SKIP)
             .union(Capabilities::RESUME_OFFSET)
             .union(Capabilities::DIRTY_HINTS)
+    }
+
+    #[test]
+    fn pipelined_transfer_is_optional_and_negotiated_by_intersection() {
+        let local = Capabilities::STREAMING_MANIFEST.union(Capabilities::PIPELINED_TRANSFER);
+        // 对端未声明：协商结果不含该位，拉取方据此退回逐文件往返。
+        let old_peer = Capabilities::STREAMING_MANIFEST;
+        let agreed = negotiate(PROTO_VERSION, local, PROTO_VERSION, old_peer).unwrap();
+        assert!(!agreed.contains(Capabilities::PIPELINED_TRANSFER));
+
+        // 双方都声明：保留该位。
+        let agreed = negotiate(PROTO_VERSION, local, PROTO_VERSION, local).unwrap();
+        assert!(agreed.contains(Capabilities::PIPELINED_TRANSFER));
+
+        // 位图之外的能力位一律剔除（向前兼容）。
+        let unknown = Capabilities::from_bits(1 << 40);
+        let agreed = negotiate(
+            PROTO_VERSION,
+            local.union(unknown),
+            PROTO_VERSION,
+            local.union(unknown),
+        )
+        .unwrap();
+        assert_eq!(agreed, local);
     }
 
     #[test]

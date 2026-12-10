@@ -2362,6 +2362,7 @@ fn host_capabilities() -> Capabilities {
         .union(Capabilities::MANIFEST_SKIP)
         .union(Capabilities::RESUME_OFFSET)
         .union(Capabilities::DIRTY_HINTS)
+        .union(Capabilities::PIPELINED_TRANSFER)
 }
 
 fn encode_root(root: &Path) -> Result<Vec<u8>> {

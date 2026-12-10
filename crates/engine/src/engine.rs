@@ -16,7 +16,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -37,6 +37,9 @@ use crate::{
     NoHooks, Result, SharedClock, StoreHashCache, SystemClock,
     receiver::{ManifestReceiver, ManifestSummary},
 };
+
+/// 同一映射根两次残留临时文件清理之间的最小间隔。
+const STALE_TEMP_CLEAN_INTERVAL_MS: i64 = 60_000;
 
 /// 一次清单请求的终局。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +120,16 @@ pub struct Engine {
     watchers: HashMap<i64, Watcher>,
     /// 严格同步的方向租约（映射 → 租约）。宽松模式不仲裁。
     strict_leases: HashMap<MappingId, StrictLease>,
+    /// 本轮同步里预取窗口达到过的最大深度（诊断用）。
+    ///
+    /// 1 表示逐文件往返（未协商 `PIPELINED_TRANSFER` 或没有可预取的后续项）。
+    /// 测试用它证明流水线真的在工作，排障时也能区分"没预取"与"预取了但没快"。
+    pipeline_watermark: usize,
+    /// 每个映射根最近一次清理残留临时文件的时间（`now_ms`）。
+    ///
+    /// 拉取循环逐文件清理 `.localsync/tmp` 是纯开销（2000 个小文件 = 2000 次目录扫描），
+    /// 改为一轮同步开头清理、直调单文件接口时按间隔兜底。
+    temp_cleanup: HashMap<PathBuf, i64>,
     /// 时间源；测试可注入确定性时钟。
     clock: SharedClock,
     /// 持久化边界故障注入点；生产为空钩子。
@@ -144,6 +157,8 @@ impl Engine {
             scanning: None,
             watchers: HashMap::new(),
             strict_leases: HashMap::new(),
+            pipeline_watermark: 0,
+            temp_cleanup: HashMap::new(),
             clock: Arc::new(SystemClock),
             hooks: Arc::new(NoHooks),
         }
@@ -168,9 +183,44 @@ impl Engine {
             }),
             watchers: HashMap::new(),
             strict_leases: HashMap::new(),
+            pipeline_watermark: 0,
+            temp_cleanup: HashMap::new(),
             clock: Arc::new(SystemClock),
             hooks: Arc::new(NoHooks),
         }
+    }
+
+    /// 本轮同步的预取窗口最大深度；新一轮开始时归零。
+    #[must_use]
+    pub fn pipeline_watermark(&self) -> usize {
+        self.pipeline_watermark
+    }
+
+    /// 记一次预取窗口深度；只增不减，由新一轮开始时归零。
+    pub(crate) fn note_pipeline_depth(&mut self, depth: usize) {
+        self.pipeline_watermark = self.pipeline_watermark.max(depth);
+    }
+
+    /// 新一轮执行开始：清掉上一轮的水位。
+    pub(crate) fn reset_pipeline_watermark(&mut self) {
+        self.pipeline_watermark = 0;
+    }
+
+    /// 按间隔清理映射根下的残留临时文件。
+    ///
+    /// `fs::cleanup_stale_temps` 每次要递归遍历 `.localsync/tmp`；拉取循环里逐文件调用
+    /// 在 2000 个小文件上是 2000 次多余扫描。这里按映射根节流到
+    /// [`STALE_TEMP_CLEAN_INTERVAL_MS`]，返回是否真的执行了清理。
+    pub(crate) fn cleanup_stale_temps_occasionally(&mut self, root: &Path) -> bool {
+        let now = self.now_ms();
+        if let Some(last) = self.temp_cleanup.get(root)
+            && now.saturating_sub(*last) < STALE_TEMP_CLEAN_INTERVAL_MS
+        {
+            return false;
+        }
+        self.temp_cleanup.insert(root.to_path_buf(), now);
+        let _ = localsync_fs::cleanup_stale_temps(root);
+        true
     }
 
     /// 替换时间源。测试夹具在创建引擎后注入 `TestClock`。
@@ -1237,6 +1287,10 @@ impl Engine {
                 self.serve_file(session, open).await?;
                 Ok(ServeControl::Continue)
             }
+            // 流水线拉取（`PIPELINED_TRANSFER`）下这两条是水位事件：拉取方可以连续
+            // 发 `FileOpen`，源端不再逐文件阻塞等待确认。落盘成败由拉取方自己校验，
+            // 源端只需要不把它们当成"意外的响应"。
+            Msg::FileDone(_) | Msg::FileAbort(_) => Ok(ServeControl::Continue),
             Msg::Bye(_) => Ok(ServeControl::Closed),
             Msg::Fault(fault) => Err(EngineError::PeerFault {
                 code: fault.code,

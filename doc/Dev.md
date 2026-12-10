@@ -119,12 +119,27 @@ cargo test -p localsync-engine --test m4_scanning --offline  # 代数 / 监听 /
 M5 的针对性回归：
 
 ```bash
-cargo test -p localsync-transport --test file_stream --offline    # 数据流 / 帧 / 背压
+cargo test -p localsync-transport --test file_stream --offline    # 数据流 / 帧 / 背压 / 缓冲复用
 cargo test -p localsync-platform --offline                        # 原子替换 / mtime / 剩余空间
 cargo test -p localsync-engine --test m5_transfer --offline       # 端到端拉取 / 续传 / 断线
+cargo test -p localsync-engine --test m5_pipeline --offline       # 预取窗口 / 栅栏 / 失败后会话可复用
 cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocapture
                                                                    # 1 GiB 中断两次验收
 ```
+
+吞吐基准（不进四条门禁，手动执行）：
+
+```bash
+cargo test --release -p localsync-engine --test perf_transfer --offline -- --ignored --nocapture --test-threads=1
+cargo test --release -p localsync-engine --test perf_transfer --offline perf_many_small_files -- --ignored --nocapture
+                                                                   # 只跑小文件场景
+```
+
+- 两个用例：`perf_single_large_file`（192 MiB 单文件）、`perf_many_small_files`（2000 × 32 KiB）；
+- 必须用 `--release`：debug 下 BLAKE3 与拷贝慢一个数量级；
+- 只能同机前后对比（旧版 `git stash` + 另存构建产物，与新版交替跑 3–5 轮取中位），本机观测噪声可达 ±10%，不要拿单次结果下结论；
+- 断言只检查内容与计数，不设速度下限（机械盘 / 慢机器会误报）；
+- 数据面调参在 `crates/transport/src/lib.rs` 的 `Tuning`，改参数前先跑这对用例；
 
 M8 的 Android 构建（M8a）：
 
@@ -235,10 +250,10 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-09 | workspace | 通过 | 通过 | 451 passed / 0 failed / 7 ignored | 通过 |
+| 2026-12-10 | workspace | 通过 | 通过 | 461 passed / 0 failed / 9 ignored | 通过 |
 
 - UI 包单独计数：86 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
-- ignored 另含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效验收与 2 个 mDNS 突发离线验收（后者含 1 个子进程 helper，需多播回环）；
+- ignored 另含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效验收、2 个 mDNS 突发离线验收（后者含 1 个子进程 helper，需多播回环）与 2 个吞吐基准（`perf_transfer`，命令见第三节）；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
 
