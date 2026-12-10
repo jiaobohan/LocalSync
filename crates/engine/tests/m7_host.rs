@@ -429,7 +429,7 @@ async fn ignore_rules_skip_a_subtree_and_survive_preview_execute() {
     // 在文件结构面板选中 "cache"：规则随 Mappings 事件回到界面。
     b.send(HostCommand::SetIgnore {
         mapping_id,
-        path: PathBuf::from("cache"),
+        paths: vec![PathBuf::from("cache")],
         ignored: true,
     });
     let event = wait_for(&mut b, "忽略规则落库", |event| {
@@ -503,7 +503,7 @@ async fn ignore_rules_skip_a_subtree_and_survive_preview_execute() {
     // 取消忽略后重新计算：同一棵子树恢复为可拉取。
     b.send(HostCommand::SetIgnore {
         mapping_id,
-        path: PathBuf::from("cache"),
+        paths: vec![PathBuf::from("cache")],
         ignored: false,
     });
     wait_for(&mut b, "取消忽略", |event| {
@@ -545,6 +545,32 @@ async fn ignore_rules_skip_a_subtree_and_survive_preview_execute() {
         fs::read(b_root.join("cache/secret.bin")).unwrap(),
         b"secret"
     );
+
+    // 一条命令可同时提交多条规则；取消时同样按路径批量删除。
+    b.send(HostCommand::SetIgnore {
+        mapping_id,
+        paths: vec![PathBuf::from("cache"), PathBuf::from("keep.txt")],
+        ignored: true,
+    });
+    wait_for(&mut b, "批量忽略", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.ignored_paths.len() == 2)
+        })
+    })
+    .await;
+    b.send(HostCommand::SetIgnore {
+        mapping_id,
+        paths: vec![PathBuf::from("cache"), PathBuf::from("keep.txt")],
+        ignored: false,
+    });
+    wait_for(&mut b, "批量取消忽略", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.ignored_paths.is_empty())
+        })
+    })
+    .await;
 
     b.send(HostCommand::Disconnect);
     wait_for(&mut b, "B 断开", |event| {

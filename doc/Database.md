@@ -305,7 +305,7 @@ CREATE TABLE ignore_rules (
 | 删除关系 | `grants.revoked_at` 置位 → 删除 `mappings` → 清理无人引用的远端 / 本机目录节点，同事务 |
 | 修改镜像本机目录 | 旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
 | 修改本机设置 | 单条 `settings` upsert；握手广播在事务提交成功后进行 |
-| 新增 / 取消忽略规则 | 单条 `ignore_rules` insert / delete；预演结果在命令处理时作废 |
+| 新增 / 取消忽略规则 | 同一命令按路径逐条 `ignore_rules` insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废 |
 
 WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖补记规则与原子写。
 

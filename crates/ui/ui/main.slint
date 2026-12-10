@@ -8,7 +8,8 @@
 import { VerticalBox, HorizontalBox, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import {
     AppButton, Badge, BrandMark, Card, ClickableCard, DialogShell, Divider, EmptyState,
-    FieldLabel, Icon, NavTab, Notice, PageHeader, Segmented, SideNavItem, StatChip, SwitchRow,
+    FieldLabel, Icon, NavTab, Notice, PageHeader, Segmented, SelectBox, SideNavItem, StatChip,
+    SwitchRow,
 } from "components.slint";
 import { Theme } from "theme.slint";
 
@@ -108,8 +109,11 @@ export struct RemoteFileRow {
     ignored: bool,
     // 本行未被忽略，但子树里有规则；仅用于提示。
     contains-ignored: bool,
-    // 规则正好落在本行，可取消；上级忽略的行不提供取消按钮。
-    own-ignore: bool,
+    // 已被多选，等待顶部固定按钮批量操作。
+    selected: bool,
+    // 当前过滤器下可被选择：已忽略视图只允许规则正好落在本行、
+    // 且没有被祖先规则覆盖的行；其余行勾选框禁用。
+    selectable: bool,
 }
 
 // 本机身份明细：固定标签宽度，保证桌面 / 移动端数值列对齐。
@@ -623,6 +627,10 @@ export component MainWindow inherits Window {
     in property <bool> remote-has-entries: false;
     // 0 = 全部（不含已忽略），1 = 已忽略。
     in property <int> remote-filter: 0;
+    // 文件结构多选状态：顶部固定按钮按当前选择批量下发忽略规则。
+    in property <int> remote-selected-count: 0;
+    in property <int> remote-selectable-count: 0;
+    in property <bool> remote-all-selected: false;
     in property <bool> remote-truncated: false;
     in property <[string]> trusted-names;
     in property <string> selected-mapping: "";
@@ -785,7 +793,10 @@ export component MainWindow inherits Window {
     callback clear-mapping-selection();
     callback toggle-remote-open();
     callback toggle-remote-row(id: int);
-    callback toggle-remote-ignore(id: int);
+    callback remote-toggle-select(id: int);
+    callback remote-select-all();
+    callback remote-ignore-selected();
+    callback remote-unignore-selected();
     callback remote-filter-changed(index: int);
     callback preview-mapping();
     callback execute-sync();
@@ -1733,7 +1744,7 @@ export component MainWindow inherits Window {
                                 // 本机目录，也不触发扫描或写入。
                                 Card {
                                     VerticalBox {
-                                        padding: Theme.space-3;
+                                        padding: Theme.space-2;
                                         alignment: start;
                                         spacing: Theme.space-2;
                                         remote-header := Rectangle {
@@ -1813,11 +1824,43 @@ export component MainWindow inherits Window {
                                             alignment: start;
                                             spacing: Theme.space-2;
 
-                                            if !root.remote-loading && root.remote-error == "" && root.remote-has-entries : Segmented {
-                                                height: 30px;
-                                                options: ["全部", "已忽略"];
-                                                current-index: root.remote-filter;
-                                                changed(index) => { root.remote-filter-changed(index); }
+                                            // 固定操作栏：过滤器与批量按钮同一行，选择数量并入标题汇总，
+                                            // 不额外占用纵向空间；列表仍是唯一可滚动的部分。
+                                            if !root.remote-loading && root.remote-error == "" && root.remote-has-entries : HorizontalBox {
+                                                spacing: Theme.space-2;
+                                                Segmented {
+                                                    height: Theme.control-height-sm;
+                                                    horizontal-stretch: 1;
+                                                    options: ["全部", "已忽略"];
+                                                    current-index: root.remote-filter;
+                                                    changed(index) => { root.remote-filter-changed(index); }
+                                                }
+                                                AppButton {
+                                                    text: root.remote-all-selected ? "清除" : "全选";
+                                                    small: true;
+                                                    ghost: true;
+                                                    enabled: root.mapping-actions-enabled && root.remote-selectable-count > 0;
+                                                    tooltip: root.remote-all-selected ? "清除当前选择" : "全选当前可见且可操作的条目";
+                                                    accessible-label: root.remote-all-selected ? "清除文件结构选择" : "全选当前文件结构";
+                                                    clicked => { root.remote-select-all(); }
+                                                }
+                                                // 固定动作位：按过滤器只显示当前语义的一个动作，避免空格和永久禁用按钮。
+                                                if root.remote-filter == 0 : AppButton {
+                                                    text: "忽略";
+                                                    small: true;
+                                                    enabled: root.mapping-actions-enabled && root.remote-selected-count > 0;
+                                                    tooltip: "排除在本机同步之外；忽略目录会覆盖整棵子树，对方文件不会被修改。";
+                                                    accessible-label: "忽略选中的文件和文件夹";
+                                                    clicked => { root.remote-ignore-selected(); }
+                                                }
+                                                if root.remote-filter == 1 : AppButton {
+                                                    text: "恢复";
+                                                    small: true;
+                                                    enabled: root.mapping-actions-enabled && root.remote-selected-count > 0;
+                                                    tooltip: "移除忽略规则并恢复同步；下次预演会重新包含这些条目。";
+                                                    accessible-label: "恢复选中条目的同步";
+                                                    clicked => { root.remote-unignore-selected(); }
+                                                }
                                             }
 
                                             if root.remote-loading : Text {
@@ -1842,7 +1885,9 @@ export component MainWindow inherits Window {
                                                 for row in root.remote-files : Rectangle {
                                                     height: 30px;
                                                     border-radius: Theme.radius-sm;
-                                                    background: remote-touch.has-hover && row.is-dir ? Theme.surface-hover : transparent;
+                                                    background: row.selected ? Theme.surface-selected
+                                                        : remote-touch.has-hover && row.is-dir ? Theme.surface-hover
+                                                        : transparent;
                                                     accessible-role: button;
                                                     accessible-label: row.name;
                                                     accessible-enabled: row.is-dir;
@@ -1850,8 +1895,8 @@ export component MainWindow inherits Window {
                                                         if (row.is-dir) { root.toggle-remote-row(row.id); }
                                                     }
 
-                                                    // 触摸层放在内容下面：右侧“忽略 / 取消”按钮在上层，
-                                                    // 点按钮不会同时触发目录展开。
+                                                    // 触摸层放在内容下面：左侧勾选框在上层，
+                                                    // 点勾选框不会同时触发目录展开。
                                                     remote-touch := TouchArea {
                                                         enabled: row.is-dir;
                                                         clicked => {
@@ -1878,9 +1923,15 @@ export component MainWindow inherits Window {
                                                         padding-left: Theme.space-1 + row.depth * 14px;
                                                         padding-right: Theme.space-1;
                                                         spacing: Theme.space-1;
-                                                        // 图标、提示、大小与操作列位置固定：各行右侧始终对齐，
+                                                        // 勾选框、图标、提示与大小列位置固定：各行右侧始终对齐，
                                                         // 不因缺省提示或继承忽略而左右漂移。
                                                         cross-axis-alignment: center;
+                                                        SelectBox {
+                                                            checked: row.selected;
+                                                            enabled: root.mapping-actions-enabled && row.selectable;
+                                                            label: row.name;
+                                                            toggled => { root.remote-toggle-select(row.id); }
+                                                        }
                                                         Text {
                                                             width: 12px;
                                                             text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
@@ -1920,20 +1971,6 @@ export component MainWindow inherits Window {
                                                             horizontal-alignment: right;
                                                             vertical-alignment: center;
                                                             overflow: elide;
-                                                        }
-                                                        // 操作列固定宽度；没有按钮的行也占位，保证按钮列对齐。
-                                                        // “已忽略”视图只保留“取消”，不再提供“忽略”：
-                                                        // 该视图下的父目录只是入口，不能再把整棵子树加入规则。
-                                                        HorizontalBox {
-                                                            width: 44px;
-                                                            alignment: end;
-                                                            if row.own-ignore || (root.remote-filter != 1 && !row.ignored) : AppButton {
-                                                                text: row.own-ignore ? "取消" : "忽略";
-                                                                small: true;
-                                                                ghost: true;
-                                                                enabled: root.mapping-actions-enabled;
-                                                                clicked => { root.toggle-remote-ignore(row.id); }
-                                                            }
                                                         }
                                                     }
                                             }

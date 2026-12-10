@@ -444,6 +444,8 @@ struct RemoteBrowse {
     entries: Vec<RemoteFileView>,
     /// 已展开的目录（协议路径在本机的解码结果）。默认全部折叠。
     expanded: HashSet<PathBuf>,
+    /// 已勾选的行；批量忽略 / 取消忽略只作用于当前过滤器下可选的行。
+    selection: HashSet<PathBuf>,
     loading: bool,
     error: Option<String>,
 }
@@ -801,12 +803,11 @@ fn wire_callbacks(
         toggle_remote_row(&window, &mut st, &remote_models, row_id);
     });
 
-    // 文件结构面板内直接忽略 / 取消忽略：规则属于当前映射，只影响本机计划。
+    // 文件结构多选：勾选只改变本地列表状态，批量操作由顶部固定按钮触发。
     let weak = window.as_weak();
-    let handle = Rc::clone(host);
     let shared = Rc::clone(state);
-    let ignore_models = models.clone();
-    window.on_toggle_remote_ignore(move |row_id| {
+    let selection_models = models.clone();
+    window.on_remote_toggle_select(move |row_id| {
         let Some(window) = weak.upgrade() else {
             return;
         };
@@ -814,59 +815,46 @@ fn wire_callbacks(
         if st.syncing || st.previewing {
             return;
         }
-        let Some(mapping_id) = st.selected else {
+        toggle_remote_selection(&window, &mut st, &selection_models, row_id);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let select_all_models = models.clone();
+    window.on_remote_select_all(move || {
+        let Some(window) = weak.upgrade() else {
             return;
         };
-        let Ok(index) = usize::try_from(row_id) else {
+        let mut st = shared.borrow_mut();
+        if st.syncing || st.previewing {
             return;
-        };
-        let Some(entry) = st
-            .remote
-            .as_ref()
-            .filter(|remote| remote.mapping_id == Some(mapping_id))
-            .and_then(|remote| remote.entries.get(index))
-        else {
-            return;
-        };
-        let path = entry.path.clone();
-        let Some(key) = remote_entry_key(&path) else {
-            return;
-        };
-        let own_ignore = st
-            .mappings
-            .iter()
-            .find(|mapping| mapping.mapping_id == mapping_id)
-            .is_some_and(|mapping| {
-                mapping
-                    .ignored_paths
-                    .iter()
-                    .any(|rule| rule.path_key == key)
-            });
-        // 规则变化会让已预演的计划失效：先释放宿主的严格租约，再发命令。
-        if st.preview.is_some() {
-            let _ = handle.borrow().send(HostCommand::SyncCancel);
         }
-        clear_preview(&window, &mut st, &ignore_models);
-        let ignored = !own_ignore;
-        if handle.borrow().send(HostCommand::SetIgnore {
-            mapping_id,
-            path: path.clone(),
-            ignored,
-        }) {
-            let label = path.display();
-            if ignored {
-                show_toast(
-                    &window,
-                    &mut st,
-                    &format!("已忽略 {label}（仅本机）；同步与校验都会跳过"),
-                    false,
-                );
-            } else {
-                show_toast(&window, &mut st, &format!("已取消忽略 {label}"), false);
-            }
-        } else {
-            show_toast(&window, &mut st, "宿主已停止，忽略规则未保存", true);
-        }
+        select_all_remote(&window, &mut st, &select_all_models);
+    });
+
+    // 顶部固定按钮批量下发忽略规则：规则属于当前映射，只影响本机计划。
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let ignore_models = models.clone();
+    window.on_remote_ignore_selected(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        apply_remote_ignore(&window, &handle, &mut st, &ignore_models, true);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let unignore_models = models.clone();
+    window.on_remote_unignore_selected(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        apply_remote_ignore(&window, &handle, &mut st, &unignore_models, false);
     });
 
     // 文件结构过滤：只影响列表行，不重新拉清单，也不改变忽略规则。
@@ -878,8 +866,12 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        st.remote_filter = RemoteFilter::from_index(index);
-        refresh_remote_view(&window, &st, &filter_models);
+        set_remote_filter(
+            &window,
+            &mut st,
+            &filter_models,
+            RemoteFilter::from_index(index),
+        );
     });
 
     // 手机端单栏：从目录详情返回设备详情；不涉及宿主命令。
@@ -3348,6 +3340,89 @@ fn remote_entry_key(path: &Path) -> Option<PathKey> {
         .map(|bytes| bytes.key(localsync_platform::path_style()))
 }
 
+/// 当前映射的忽略规则集；选中映射缺失时返回空集。
+fn remote_ignore_sets(state: &UiState) -> (IgnoreRules, HashSet<PathKey>) {
+    state
+        .selected
+        .and_then(|mapping_id| state.mappings.iter().find(|m| m.mapping_id == mapping_id))
+        .map_or_else(
+            || (IgnoreRules::default(), HashSet::new()),
+            |mapping| {
+                (
+                    IgnoreRules::new(
+                        mapping
+                            .ignored_paths
+                            .iter()
+                            .map(|rule| rule.path_key.clone()),
+                    ),
+                    mapping
+                        .ignored_paths
+                        .iter()
+                        .map(|rule| rule.path_key.clone())
+                        .collect(),
+                )
+            },
+        )
+}
+
+/// 当前过滤器下某行能否进入多选：
+/// - “全部”视图只显示未忽略行，均可加入规则；
+/// - “已忽略”视图只允许规则正好落在本行且未被祖先规则覆盖的行，
+///   祖先目录只是入口，不能整棵子树加入或取消规则。
+fn remote_entry_selectable(
+    filter: RemoteFilter,
+    scope: IgnoreScope,
+    key: Option<&PathKey>,
+    exact_ignores: &HashSet<PathKey>,
+    ignores: &IgnoreRules,
+) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    match filter {
+        RemoteFilter::All => scope != IgnoreScope::Ignored,
+        RemoteFilter::Ignored => exact_ignores.contains(key) && !ignores.has_covering_ancestor(key),
+    }
+}
+
+/// 批量忽略前去掉被选中祖先覆盖的路径，避免为一个目录下的每个文件都写规则。
+fn collapse_selected_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut ordered: Vec<(usize, PathBuf)> = paths
+        .into_iter()
+        .map(|path| (path.components().count(), path))
+        .collect();
+    ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    ordered.dedup_by(|left, right| left.1 == right.1);
+
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for (_, path) in ordered {
+        if kept.iter().any(|ancestor| path.starts_with(ancestor)) {
+            continue;
+        }
+        kept.push(path);
+    }
+    kept
+}
+
+/// 当前过滤器下已勾选且可操作的行对应的路径（保持树中顺序）。
+fn remote_selected_paths(
+    entries: &[RemoteFileView],
+    expanded: &HashSet<PathBuf>,
+    selection: &HashSet<PathBuf>,
+    ignores: &IgnoreRules,
+    exact_ignores: &HashSet<PathKey>,
+    filter: RemoteFilter,
+) -> Vec<PathBuf> {
+    let tree = remote_tree_rows(entries, expanded, ignores, exact_ignores, selection, filter);
+    tree.rows
+        .iter()
+        .filter(|row| row.selected && row.selectable)
+        .filter_map(|row| usize::try_from(row.id).ok())
+        .filter_map(|index| entries.get(index))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
 /// 把宿主给的平铺清单组织成可展开的树行。
 ///
 /// 清单可能很大（协议上限 100 万条），因此只渲染已展开的目录，并设置行数上限；
@@ -3357,6 +3432,7 @@ fn remote_tree_rows(
     expanded: &HashSet<PathBuf>,
     ignores: &IgnoreRules,
     exact_ignores: &HashSet<PathKey>,
+    selection: &HashSet<PathBuf>,
     filter: RemoteFilter,
 ) -> RemoteTree {
     let keys: Vec<Option<PathKey>> = entries
@@ -3447,14 +3523,12 @@ fn remote_tree_rows(
             format_bytes(entry.size)
         };
         let expanded_here = is_dir && expanded.contains(&entry.path);
-        // `ignored` 表示自身或上级命中规则；`contains_ignored` 只表示本行是规则祖先；
-        // `own_ignore` 表示规则正好落在本行，且没有被祖先规则覆盖。
+        // `ignored` 表示自身或上级命中规则；`contains_ignored` 只表示本行是规则祖先。
         let scope = scopes[index];
         let ignored = scope == IgnoreScope::Ignored;
         let contains_ignored = scope == IgnoreScope::AncestorOfIgnored;
-        let own_ignore = keys[index]
-            .as_ref()
-            .is_some_and(|key| exact_ignores.contains(key) && !ignores.has_covering_ancestor(key));
+        let selectable =
+            remote_entry_selectable(filter, scope, keys[index].as_ref(), exact_ignores, ignores);
         rows.push(RemoteFileRow {
             id: i32::try_from(index).unwrap_or(i32::MAX),
             name: names[index].clone().into(),
@@ -3465,7 +3539,8 @@ fn remote_tree_rows(
             expanded: expanded_here,
             ignored,
             contains_ignored,
-            own_ignore,
+            selected: selectable && selection.contains(&entry.path),
+            selectable,
         });
         if expanded_here {
             let path = entry.path.clone();
@@ -3489,6 +3564,9 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
     window.set_remote_filter(state.remote_filter.index());
     window.set_remote_has_entries(false);
     window.set_remote_empty_text(state.remote_filter.empty_text().into());
+    window.set_remote_selected_count(0);
+    window.set_remote_selectable_count(0);
+    window.set_remote_all_selected(false);
     let Some(remote) = state
         .remote
         .as_ref()
@@ -3527,34 +3605,17 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
         .into(),
     );
 
-    let (ignores, exact_ignores) = state
-        .selected
-        .and_then(|mapping_id| state.mappings.iter().find(|m| m.mapping_id == mapping_id))
-        .map_or_else(
-            || (IgnoreRules::default(), HashSet::new()),
-            |mapping| {
-                (
-                    IgnoreRules::new(
-                        mapping
-                            .ignored_paths
-                            .iter()
-                            .map(|rule| rule.path_key.clone()),
-                    ),
-                    mapping
-                        .ignored_paths
-                        .iter()
-                        .map(|rule| rule.path_key.clone())
-                        .collect(),
-                )
-            },
-        );
+    let (ignores, exact_ignores) = remote_ignore_sets(state);
     let tree = remote_tree_rows(
         &remote.entries,
         &remote.expanded,
         &ignores,
         &exact_ignores,
+        &remote.selection,
         state.remote_filter,
     );
+    let selected_count = tree.rows.iter().filter(|row| row.selected).count();
+    let selectable_count = tree.rows.iter().filter(|row| row.selectable).count();
     window.set_remote_summary(
         if remote.entries.is_empty() {
             String::new()
@@ -3564,16 +3625,25 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
             } else {
                 String::new()
             };
-            format!(
+            let summary = format!(
                 "{} 个目录 · {} 个文件 · {}{ignored}",
                 tree.dir_count,
                 tree.file_count,
                 format_bytes(tree.total_bytes)
-            )
+            );
+            // 选择数量放进标题汇总，操作栏不再单独占一行文字。
+            if selected_count == 0 {
+                summary
+            } else {
+                format!("已选 {selected_count} 项 · {summary}")
+            }
         }
         .into(),
     );
     window.set_remote_truncated(tree.truncated);
+    window.set_remote_selected_count(i32::try_from(selected_count).unwrap_or(i32::MAX));
+    window.set_remote_selectable_count(i32::try_from(selectable_count).unwrap_or(i32::MAX));
+    window.set_remote_all_selected(selectable_count > 0 && selected_count == selectable_count);
     models.remote_files.set_vec(tree.rows);
 }
 
@@ -3690,11 +3760,216 @@ fn toggle_remote_row(window: &MainWindow, state: &mut UiState, models: &Models, 
         if entry.kind != EntryKind::Dir {
             return;
         }
-        if !remote.expanded.remove(&entry.path) {
-            remote.expanded.insert(entry.path.clone());
+        let path = entry.path.clone();
+        if remote.expanded.remove(&path) {
+            // 收起目录后，后代行不可见，不能再带着隐藏选择执行批量操作。
+            let hidden: Vec<PathBuf> = remote
+                .selection
+                .iter()
+                .filter(|selected| *selected != &path && selected.starts_with(&path))
+                .cloned()
+                .collect();
+            for selected in hidden {
+                remote.selection.remove(&selected);
+            }
+        } else {
+            remote.expanded.insert(path);
         }
     }
     refresh_remote_view(window, state, models);
+}
+
+/// 勾选 / 取消勾选一行；不可操作的行（已忽略视图里的祖先目录等）不改变选择。
+fn toggle_remote_selection(window: &MainWindow, state: &mut UiState, models: &Models, row_id: i32) {
+    let Ok(index) = usize::try_from(row_id) else {
+        return;
+    };
+    let filter = state.remote_filter;
+    let selected = state.selected;
+    let (ignores, exact_ignores) = remote_ignore_sets(state);
+    {
+        let Some(remote) = state.remote.as_mut() else {
+            return;
+        };
+        if remote.mapping_id != selected || remote.loading || remote.error.is_some() {
+            return;
+        }
+        let Some(entry) = remote.entries.get(index) else {
+            return;
+        };
+        let key = remote_entry_key(&entry.path);
+        let scope = key
+            .as_ref()
+            .map_or(IgnoreScope::None, |key| ignores.scope(key));
+        if !remote_entry_selectable(filter, scope, key.as_ref(), &exact_ignores, &ignores) {
+            return;
+        }
+        let path = entry.path.clone();
+        if !remote.selection.remove(&path) {
+            remote.selection.insert(path);
+        }
+    }
+    refresh_remote_view(window, state, models);
+}
+
+/// 全选 / 清除当前过滤器下所有可操作的行；只作用于可见行。
+fn select_all_remote(window: &MainWindow, state: &mut UiState, models: &Models) {
+    let filter = state.remote_filter;
+    let selected = state.selected;
+    let (ignores, exact_ignores) = remote_ignore_sets(state);
+    let (all_selected, selectable) = {
+        let Some(remote) = state
+            .remote
+            .as_ref()
+            .filter(|remote| remote.mapping_id == selected)
+        else {
+            return;
+        };
+        if remote.loading || remote.error.is_some() {
+            return;
+        }
+        let tree = remote_tree_rows(
+            &remote.entries,
+            &remote.expanded,
+            &ignores,
+            &exact_ignores,
+            &remote.selection,
+            filter,
+        );
+        let mut selectable = Vec::new();
+        let mut selected_count = 0_usize;
+        for row in &tree.rows {
+            if !row.selectable {
+                continue;
+            }
+            if row.selected {
+                selected_count += 1;
+            }
+            if let Ok(index) = usize::try_from(row.id)
+                && let Some(entry) = remote.entries.get(index)
+            {
+                selectable.push(entry.path.clone());
+            }
+        }
+        (
+            !selectable.is_empty() && selected_count == selectable.len(),
+            selectable,
+        )
+    };
+    let Some(remote) = state.remote.as_mut() else {
+        return;
+    };
+    if all_selected {
+        remote.selection.clear();
+    } else {
+        remote.selection.extend(selectable);
+    }
+    refresh_remote_view(window, state, models);
+}
+
+/// 切换忽略过滤器时清空选择：勾选只对当前可见列表有效。
+fn set_remote_filter(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+    filter: RemoteFilter,
+) {
+    state.remote_filter = filter;
+    if let Some(remote) = state.remote.as_mut() {
+        remote.selection.clear();
+    }
+    refresh_remote_view(window, state, models);
+}
+
+/// 批量新增 / 取消忽略规则。只处理当前过滤器下已勾选且可操作的行。
+fn apply_remote_ignore(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+    ignored: bool,
+) {
+    if state.syncing || state.previewing {
+        return;
+    }
+    let Some(mapping_id) = state.selected else {
+        return;
+    };
+    let expected = if ignored {
+        RemoteFilter::All
+    } else {
+        RemoteFilter::Ignored
+    };
+    if state.remote_filter != expected {
+        return;
+    }
+    let (ignores, exact_ignores) = remote_ignore_sets(state);
+    let (paths, selected_count) = {
+        let Some(remote) = state
+            .remote
+            .as_ref()
+            .filter(|remote| remote.mapping_id == Some(mapping_id))
+        else {
+            return;
+        };
+        if remote.loading || remote.error.is_some() {
+            return;
+        }
+        let paths = remote_selected_paths(
+            &remote.entries,
+            &remote.expanded,
+            &remote.selection,
+            &ignores,
+            &exact_ignores,
+            state.remote_filter,
+        );
+        if paths.is_empty() {
+            return;
+        }
+        let selected_count = paths.len();
+        let paths = if ignored {
+            // 选中目录时不再为它的每个后代重复写规则。
+            collapse_selected_paths(paths)
+        } else {
+            paths
+        };
+        (paths, selected_count)
+    };
+
+    // 规则变化会让已预演的计划失效：先释放宿主的严格租约，再发命令。
+    if state.preview.is_some() {
+        let _ = host.borrow().send(HostCommand::SyncCancel);
+    }
+    clear_preview(window, state, models);
+    let sent = host.borrow().send(HostCommand::SetIgnore {
+        mapping_id,
+        paths: paths.clone(),
+        ignored,
+    });
+    if sent {
+        if let Some(remote) = state.remote.as_mut() {
+            remote.selection.clear();
+        }
+        refresh_remote_view(window, state, models);
+        let label = paths
+            .first()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let message = if ignored {
+            if selected_count == 1 {
+                format!("已忽略 {label}（仅本机）。可在“已忽略”中恢复。")
+            } else {
+                format!("已忽略 {selected_count} 项（仅本机）。可在“已忽略”中恢复。")
+            }
+        } else if selected_count == 1 {
+            format!("已恢复 {label} 的同步；下次预演会重新包含。")
+        } else {
+            format!("已恢复 {selected_count} 项的同步；下次预演会重新包含。")
+        };
+        show_toast(window, state, &message, false);
+    } else {
+        show_toast(window, state, "宿主已停止，规则未保存", true);
+    }
 }
 
 /// 共享目录的状态：只反映本机是否暂停，不再借用设备的待配对状态。
@@ -5815,6 +6090,7 @@ mod tests {
             &expanded,
             &IgnoreRules::default(),
             &HashSet::new(),
+            &HashSet::new(),
             RemoteFilter::All,
         );
         assert_eq!(tree.dir_count, 3);
@@ -5841,6 +6117,7 @@ mod tests {
             &expanded,
             &IgnoreRules::default(),
             &HashSet::new(),
+            &HashSet::new(),
             RemoteFilter::All,
         );
         assert_eq!(
@@ -5861,6 +6138,7 @@ mod tests {
             &entries,
             &expanded,
             &IgnoreRules::default(),
+            &HashSet::new(),
             &HashSet::new(),
             RemoteFilter::All,
         );
@@ -5907,7 +6185,14 @@ mod tests {
         let exact: HashSet<PathKey> = [ignored_key].into_iter().collect();
 
         let mut expanded = HashSet::new();
-        let tree = remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::All);
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
         let docs = tree
             .rows
             .iter()
@@ -5918,7 +6203,7 @@ mod tests {
             docs.contains_ignored,
             "目录含被忽略的子项时必须提示，避免用户误以为会整体同步"
         );
-        assert!(!docs.own_ignore);
+        assert!(docs.selectable, "全部视图中的未忽略行都可勾选");
         let other = tree
             .rows
             .iter()
@@ -5927,20 +6212,33 @@ mod tests {
         assert!(!other.contains_ignored);
 
         expanded.insert(PathBuf::from("docs"));
-        let ignored_tree =
-            remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::Ignored);
+        let ignored_tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::Ignored,
+        );
         let a = ignored_tree
             .rows
             .iter()
             .find(|row| row.name == "a.txt")
             .expect("已忽略视图应看到规则行");
         assert!(a.ignored);
-        assert!(a.own_ignore, "规则正好落在该行，界面可取消忽略");
+        assert!(a.selectable, "规则正好落在该行，可勾选取消忽略");
         assert!(
             !ignored_tree.rows.iter().any(|row| row.name == "keep.txt"),
             "已忽略视图隐藏未忽略的兄弟文件"
         );
-        let all_tree = remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::All);
+        let all_tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
         let keep = all_tree
             .rows
             .iter()
@@ -5961,13 +6259,14 @@ mod tests {
             &expanded,
             &folder_rules,
             &folder_exact,
+            &HashSet::new(),
             RemoteFilter::Ignored,
         );
         let docs = tree.rows.iter().find(|row| row.name == "docs").unwrap();
-        assert!(docs.ignored && docs.own_ignore);
+        assert!(docs.ignored && docs.selectable);
         let keep = tree.rows.iter().find(|row| row.name == "keep.txt").unwrap();
         assert!(keep.ignored, "子项继承目录规则");
-        assert!(!keep.own_ignore, "子项没有自己的规则，不能直接取消");
+        assert!(!keep.selectable, "子项没有自己的规则，不能直接取消");
 
         // 父子规则同时存在（先忽略子项、再忽略整个目录）时，子项仍不可单独取消：
         // 取消后它还会被父规则覆盖，界面不应给出会失效的入口。
@@ -5978,11 +6277,12 @@ mod tests {
             &expanded,
             &folder_rules,
             &nested_exact,
+            &HashSet::new(),
             RemoteFilter::Ignored,
         );
         let keep = tree.rows.iter().find(|row| row.name == "keep.txt").unwrap();
         assert!(keep.ignored);
-        assert!(!keep.own_ignore, "父规则仍覆盖该行，不能显示取消");
+        assert!(!keep.selectable, "父规则仍覆盖该行，不能选择取消");
     }
 
     #[test]
@@ -6021,11 +6321,18 @@ mod tests {
         expanded.insert(PathBuf::from("docs"));
 
         let names = |filter| {
-            remote_tree_rows(&entries, &expanded, &ignores, &exact, filter)
-                .rows
-                .iter()
-                .map(|row| row.name.to_string())
-                .collect::<Vec<_>>()
+            remote_tree_rows(
+                &entries,
+                &expanded,
+                &ignores,
+                &exact,
+                &HashSet::new(),
+                filter,
+            )
+            .rows
+            .iter()
+            .map(|row| row.name.to_string())
+            .collect::<Vec<_>>()
         };
 
         assert_eq!(
@@ -6040,7 +6347,14 @@ mod tests {
         );
 
         // 汇总按完整清单统计，不随过滤器变化。
-        let tree = remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::All);
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
         assert_eq!(tree.dir_count, 2);
         assert_eq!(tree.file_count, 3);
         assert_eq!(tree.total_bytes, 6);
@@ -6123,6 +6437,160 @@ mod tests {
         assert_eq!(h.models.remote_files.row_count(), 0);
         assert!(h.window.get_remote_has_entries());
         assert_eq!(h.window.get_remote_empty_text(), "没有已忽略的条目");
+    }
+
+    #[test]
+    fn batch_ignore_collapses_selected_descendants() {
+        let paths = vec![
+            PathBuf::from("docs/keep.txt"),
+            PathBuf::from("docs"),
+            PathBuf::from("root.txt"),
+            PathBuf::from("docs/a.txt"),
+            PathBuf::from("root.txt"),
+        ];
+        assert_eq!(
+            collapse_selected_paths(paths),
+            vec![PathBuf::from("docs"), PathBuf::from("root.txt")],
+            "选中目录后不再为后代重复写规则，重复路径只保留一条"
+        );
+    }
+
+    #[test]
+    fn remote_selection_is_scoped_to_the_filter_and_visible_rows() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+
+        let ignored_key = PathBytes::from_utf8("docs/a.txt")
+            .unwrap()
+            .key(localsync_platform::path_style());
+        let mut mapping = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        mapping.ignored_paths = vec![localsync_engine::IgnoredPathView {
+            path: PathBuf::from("docs/a.txt"),
+            path_key: ignored_key,
+        }];
+        h.apply(HostEvent::Mappings(vec![mapping.clone()]));
+        h.state.selected = Some(mapping.mapping_id);
+        h.state.remote_open = true;
+        h.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: mapping.mapping_id,
+            entries: vec![
+                RemoteFileView {
+                    path: PathBuf::from("docs"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/a.txt"),
+                    kind: EntryKind::File,
+                    size: 2,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/keep.txt"),
+                    kind: EntryKind::File,
+                    size: 1,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("root.txt"),
+                    kind: EntryKind::File,
+                    size: 4,
+                },
+            ],
+            error: None,
+        }));
+        h.state
+            .remote
+            .as_mut()
+            .unwrap()
+            .expanded
+            .insert(PathBuf::from("docs"));
+        refresh_remote_view(&h.window, &h.state, &h.models);
+
+        let row_id = |name: &str| {
+            (0..h.models.remote_files.row_count())
+                .filter_map(|index| h.models.remote_files.row_data(index))
+                .find(|row| row.name == name)
+                .map_or_else(|| panic!("缺少行 {name}"), |row| row.id)
+        };
+        assert_eq!(h.window.get_remote_selected_count(), 0);
+        assert_eq!(h.window.get_remote_selectable_count(), 3);
+        assert!(!h.window.get_remote_all_selected());
+
+        // “全部”视图：勾选目录后，顶部按钮按选择个数批量操作。
+        toggle_remote_selection(&h.window, &mut h.state, &h.models, row_id("docs"));
+        assert_eq!(h.window.get_remote_selected_count(), 1);
+        assert!(
+            h.window.get_remote_summary().contains("已选 1 项"),
+            "选择数量并入标题汇总：{}",
+            h.window.get_remote_summary()
+        );
+        let docs = h
+            .models
+            .remote_files
+            .row_data(0)
+            .expect("docs 应在根级第一行");
+        assert!(docs.selected);
+        select_all_remote(&h.window, &mut h.state, &h.models);
+        assert_eq!(h.window.get_remote_selected_count(), 3);
+        assert!(h.window.get_remote_all_selected());
+        assert!(
+            h.window.get_remote_summary().contains("已选 3 项"),
+            "选择数量并入标题汇总：{}",
+            h.window.get_remote_summary()
+        );
+
+        // 收起目录后，后代选择失效；目录本身与同级的根文件仍然选中。
+        toggle_remote_row(&h.window, &mut h.state, &h.models, row_id("docs"));
+        assert_eq!(h.window.get_remote_selected_count(), 2);
+        assert!(
+            !h.state
+                .remote
+                .as_ref()
+                .unwrap()
+                .selection
+                .contains(Path::new("docs/keep.txt")),
+            "不可见的后代不能继续参与批量操作"
+        );
+        select_all_remote(&h.window, &mut h.state, &h.models);
+        assert_eq!(
+            h.window.get_remote_selected_count(),
+            0,
+            "已全选时再点一次应清除"
+        );
+
+        // 切换过滤器清空选择；已忽略视图只允许规则行被勾选。
+        set_remote_filter(&h.window, &mut h.state, &h.models, RemoteFilter::Ignored);
+        assert_eq!(h.window.get_remote_selected_count(), 0);
+        let ignored_docs = h.models.remote_files.row_data(0).expect("祖先目录仍保留");
+        assert_eq!(ignored_docs.name, "docs");
+        assert!(!ignored_docs.selectable, "祖先目录只是入口，不可取消");
+        toggle_remote_selection(&h.window, &mut h.state, &h.models, ignored_docs.id);
+        assert_eq!(h.window.get_remote_selected_count(), 0);
+        h.state
+            .remote
+            .as_mut()
+            .unwrap()
+            .expanded
+            .insert(PathBuf::from("docs"));
+        refresh_remote_view(&h.window, &h.state, &h.models);
+        toggle_remote_selection(&h.window, &mut h.state, &h.models, row_id("a.txt"));
+        assert_eq!(h.window.get_remote_selected_count(), 1);
+
+        let (ignores, exact) = remote_ignore_sets(&h.state);
+        let remote = h.state.remote.as_ref().unwrap();
+        assert_eq!(
+            remote_selected_paths(
+                &remote.entries,
+                &remote.expanded,
+                &remote.selection,
+                &ignores,
+                &exact,
+                RemoteFilter::Ignored,
+            ),
+            vec![PathBuf::from("docs/a.txt")],
+            "批量取消只提交规则正好落在选中行且未被祖先覆盖的路径"
+        );
     }
 
     /// 文件结构卡片默认折叠：选中映射只显示标题与汇总，展开后树行仍在；
@@ -8432,6 +8900,151 @@ mod tests {
         pair.window.set_discovery_open(true);
         pair.snapshot(&out.join("m8-mobile-pair-dialog-360x760.png"), 360.0, 760.0);
         pair.snapshot(&out.join("m8-mobile-pair-dialog-320x640.png"), 320.0, 640.0);
+    }
+
+    /// 生成文件结构多选 / 顶部固定操作栏截图（人工视觉验收用）：
+    /// `cargo test -p localsync-ui --offline render_remote_ignore_screenshots -- --ignored`。
+    #[test]
+    #[ignore = "生成文件结构多选截图；需要时手动运行"]
+    fn render_remote_ignore_screenshots() {
+        init_headless_backend();
+        let out =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/remote-ignore-screenshots");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let entries = || {
+            vec![
+                RemoteFileView {
+                    path: PathBuf::from("docs"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/reports"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/reports/2026-12-plan.md"),
+                    kind: EntryKind::File,
+                    size: 4096,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/cache"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/cache/tmp.bin"),
+                    kind: EntryKind::File,
+                    size: 1_258_291,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/notes.txt"),
+                    kind: EntryKind::File,
+                    size: 2048,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("media"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("media/photo.jpg"),
+                    kind: EntryKind::File,
+                    size: 2_516_582,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("README.md"),
+                    kind: EntryKind::File,
+                    size: 512,
+                },
+            ]
+        };
+        let key = |path: &str| {
+            PathBytes::from_utf8(path)
+                .unwrap()
+                .key(localsync_platform::path_style())
+        };
+
+        // “全部”视图：文件与文件夹混合多选，顶部“忽略”启用。
+        let mut all = Harness::new();
+        all.apply(ready_event());
+        all.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let accepted = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        all.apply(HostEvent::Mappings(vec![accepted.clone()]));
+        all.apply(connected_event(0xab, "laptop"));
+        all.open_device(DeviceId::from_bytes([0xab; 32]));
+        all.select(accepted.mapping_id);
+        all.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: accepted.mapping_id,
+            entries: entries(),
+            error: None,
+        }));
+        all.state.remote_open = true;
+        if let Some(remote) = all.state.remote.as_mut() {
+            remote
+                .expanded
+                .extend([PathBuf::from("docs"), PathBuf::from("docs/reports")]);
+            remote.selection.extend([
+                PathBuf::from("docs"),
+                PathBuf::from("docs/notes.txt"),
+                PathBuf::from("README.md"),
+            ]);
+        }
+        refresh_remote_view(&all.window, &all.state, &all.models);
+        all.snapshot(&out.join("m7ad-remote-all-1000x900.png"), 1000.0, 900.0);
+        all.snapshot(&out.join("m7ad-remote-all-640x700.png"), 640.0, 700.0);
+        all.window.set_mobile(true);
+        all.snapshot(
+            &out.join("m7ad-remote-all-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+
+        // “已忽略”视图：只有规则行可勾选；顶部“取消忽略”启用。
+        let mut ignored = Harness::new();
+        ignored.apply(ready_event());
+        ignored.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let mut ignored_mapping = mapping(0x03, 0xab, false, true, false, SyncMode::Loose);
+        ignored_mapping.ignored_paths = vec![
+            localsync_engine::IgnoredPathView {
+                path: PathBuf::from("docs/cache"),
+                path_key: key("docs/cache"),
+            },
+            localsync_engine::IgnoredPathView {
+                path: PathBuf::from("docs/notes.txt"),
+                path_key: key("docs/notes.txt"),
+            },
+        ];
+        ignored.apply(HostEvent::Mappings(vec![ignored_mapping.clone()]));
+        ignored.apply(connected_event(0xab, "laptop"));
+        ignored.open_device(DeviceId::from_bytes([0xab; 32]));
+        ignored.select(ignored_mapping.mapping_id);
+        ignored.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: ignored_mapping.mapping_id,
+            entries: entries(),
+            error: None,
+        }));
+        ignored.state.remote_open = true;
+        ignored.state.remote_filter = RemoteFilter::Ignored;
+        if let Some(remote) = ignored.state.remote.as_mut() {
+            remote
+                .expanded
+                .extend([PathBuf::from("docs"), PathBuf::from("docs/cache")]);
+            remote
+                .selection
+                .extend([PathBuf::from("docs/cache"), PathBuf::from("docs/notes.txt")]);
+        }
+        refresh_remote_view(&ignored.window, &ignored.state, &ignored.models);
+        ignored.snapshot(&out.join("m7ad-remote-ignored-1000x900.png"), 1000.0, 900.0);
+        ignored.snapshot(&out.join("m7ad-remote-ignored-640x700.png"), 640.0, 700.0);
+        ignored.window.set_mobile(true);
+        ignored.snapshot(
+            &out.join("m7ad-remote-ignored-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
     }
 
     /// 生成 M7c / M7d 布局截图（人工视觉验收用）：

@@ -190,12 +190,12 @@ pub enum HostCommand {
         /// 可见的设备；`None` 表示离开详情。
         peer: Option<DeviceId>,
     },
-    /// 为一条关系新增 / 取消忽略规则。规则只在本机生效，不进入清单。
+    /// 为一条关系批量新增 / 取消忽略规则。规则只在本机生效，不进入清单。
     SetIgnore {
         /// 映射。
         mapping_id: MappingId,
-        /// 相对共享目录根的路径（来自文件结构面板）。
-        path: PathBuf,
+        /// 相对共享目录根的路径（来自文件结构面板，可混合文件与目录）。
+        paths: Vec<PathBuf>,
         /// `true` 新增规则，`false` 删除同键规则。
         ignored: bool,
     },
@@ -1258,7 +1258,7 @@ impl Host {
             },
             HostCommand::SetIgnore {
                 mapping_id,
-                path,
+                paths,
                 ignored,
             } => {
                 // 忽略规则会改变计划；已预演的结果立即作废，严格租约也一起释放。
@@ -1267,22 +1267,31 @@ impl Host {
                 {
                     self.engine.cancel_sync(&prepared);
                 }
-                let result = (|| -> Result<()> {
-                    let bytes = platform::encode_relative_path(&path)?;
-                    let key = bytes.key(platform::path_style());
-                    if ignored {
-                        let encoded = platform::encode_path(&path)?;
-                        let now = self.engine.now_ms();
-                        self.engine
-                            .add_ignore(mapping_id, key.as_bytes(), &encoded, now)?;
-                    } else {
-                        self.engine.remove_ignore(mapping_id, key.as_bytes())?;
+                let mut first_error = None;
+                let now = self.engine.now_ms();
+                for path in &paths {
+                    let result = (|| -> Result<()> {
+                        let bytes = platform::encode_relative_path(path)?;
+                        let key = bytes.key(platform::path_style());
+                        if ignored {
+                            let encoded = platform::encode_path(path)?;
+                            self.engine
+                                .add_ignore(mapping_id, key.as_bytes(), &encoded, now)?;
+                        } else {
+                            self.engine.remove_ignore(mapping_id, key.as_bytes())?;
+                        }
+                        Ok(())
+                    })();
+                    // 单条失败不影响其余路径；界面按已落库的规则刷新。
+                    if let Err(error) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
                     }
-                    Ok(())
-                })();
-                match result {
-                    Ok(()) => self.emit_mappings(),
-                    Err(error) => self.error(&error),
+                }
+                self.emit_mappings();
+                if let Some(error) = first_error {
+                    self.error(&error);
                 }
             }
             HostCommand::TrashList { mapping_id } => self.emit_trash(mapping_id),

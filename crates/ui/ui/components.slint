@@ -78,6 +78,8 @@ export component AppButton inherits Rectangle {
     in property <bool> small: false;
     in property <bool> checked: false;
     in property <length> min-control-width: 0px;
+    // 桌面端悬停说明；空字符串不显示。移动端不依赖 hover，按钮文案本身需自解释。
+    in property <string> tooltip: "";
 
     callback clicked;
 
@@ -168,6 +170,16 @@ export component AppButton inherits Rectangle {
                 return accept;
             }
             return reject;
+        }
+    }
+
+    if root.tooltip != "" : Tooltip {
+        Text {
+            text: root.tooltip;
+            font-size: Theme.font-small;
+            color: Theme.text;
+            wrap: word-wrap;
+            max-width: 320px;
         }
     }
 }
@@ -788,6 +800,84 @@ export component Divider inherits Rectangle {
 export component FieldLabel inherits Text {
     font-size: Theme.font-caption;
     color: Theme.text-secondary;
+}
+
+// 多选框：文件结构批量选择使用；视觉方块 18 × 18，点击区 26 × 26。
+export component SelectBox inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    width: 26px;
+    height: 26px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    opacity: root.enabled ? 1.0 : 0.42;
+    forward-focus: focus;
+
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.checked;
+    accessible-action-default => { if (root.enabled) { root.toggled(); } }
+
+    box := Rectangle {
+        x: (root.width - 18px) / 2;
+        y: (root.height - 18px) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: root.checked ? Theme.accent
+            : touch.has-hover && root.enabled ? Theme.surface-hover
+            : Theme.surface;
+
+        if root.checked : Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            name: "check";
+            size: 12px;
+            stroke-width: 2.4px;
+            color: Theme.accent-foreground;
+        }
+    }
+
+    if focus.has-focus && root.enabled : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        border-radius: Theme.radius-sm;
+        border-width: 2px;
+        border-color: Theme.accent-strong;
+        background: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.toggled();
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
 }
 
 // 开关：滑块式开关（36 × 20），用于「按名称判断变化」这类按次生效的选项。
