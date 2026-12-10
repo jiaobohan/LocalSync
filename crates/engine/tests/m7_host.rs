@@ -904,6 +904,71 @@ async fn trusted_devices_are_reported_at_startup_and_after_pairing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn device_name_change_reaches_the_peer_and_survives_restart() {
+    let a_data = temp_dir("rename-a");
+    let b_data = temp_dir("rename-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+
+    // 就绪事件带当前展示名：没有保存过时用配置里的默认值。
+    let event = wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    let HostEvent::Ready { peer_name, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(peer_name.as_str(), "alpha");
+
+    pair(&mut a, &mut b).await;
+
+    let renamed = PeerName::new("工作机").unwrap();
+    a.send(HostCommand::SetDeviceName {
+        name: renamed.clone(),
+    });
+    let event = wait_for(&mut a, "设备名更新", |event| {
+        matches!(event, HostEvent::DeviceName(_))
+    })
+    .await;
+    let HostEvent::DeviceName(name) = event else {
+        unreachable!();
+    };
+    assert_eq!(name, renamed);
+
+    // 对端在下一次握手里拿到新名字（已建立的会话不受影响）。
+    b.send(HostCommand::Connect {
+        target: HostTarget::Direct(a.listen_addr()),
+    });
+    let event = wait_for(
+        &mut b,
+        "B 连接",
+        |event| matches!(event, HostEvent::Connected(connection) if connection.trusted),
+    )
+    .await;
+    let HostEvent::Connected(connection) = event else {
+        unreachable!();
+    };
+    assert_eq!(connection.name, "工作机");
+
+    // 重启后优先用库里保存的名字，而不是配置默认值。
+    a.shutdown();
+    let mut restarted = host(&a_data, "alpha");
+    let event = wait_for(&mut restarted, "重启就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    let HostEvent::Ready { peer_name, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(peer_name.as_str(), "工作机");
+
+    drop(restarted);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn conflict_choices_round_trip_through_the_channel() {
     let a_data = temp_dir("conflict-a");
     let b_data = temp_dir("conflict-b");

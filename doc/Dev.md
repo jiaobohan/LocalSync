@@ -235,9 +235,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-09 | workspace | 通过 | 通过 | 441 passed / 0 failed / 7 ignored | 通过 |
+| 2026-12-09 | workspace | 通过 | 通过 | 451 passed / 0 failed / 7 ignored | 通过 |
 
-- UI 包单独计数：81 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：86 passed / 3 ignored；3 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
 - ignored 另含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效验收与 2 个 mDNS 突发离线验收（后者含 1 个子进程 helper，需多播回环）；
 - Android NDK arm64 check 不在四条门禁内（需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`），改动 `ui` / `platform` / `fs` 时单独执行，命令见第三节；
 - **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据；真机与系统内验收以执行记录（哪台机器、哪些项、结论）为准。
@@ -258,6 +258,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | `preview_header_leaves_room_for_five_rows` | 900×600 下预演列表可见行数 ≥ 5 |
 | `local_page_scrolls_all_shares_as_one_page` | 本机页多个共享目录计入整页内容高度，滚动条属于整页 |
 | `device_page_scrolls_all_devices_as_one_page` | 设备列表页多个设备计入整页内容高度，滚动条属于整页 |
+| `device_avatar_initial_is_centered_in_its_block` | 设备列表首字母头像的字符在方块内水平 / 垂直居中 |
 | `mobile_column_fills_window_width` / `mobile_top_bar_centers_content` / `discover_action_button_stays_inside_card_on_phone` | 移动端单栏铺宽、顶栏居中、配对行按钮不越界 |
 | `preview_actions_respond_to_pointer` / `accept_path_input_focuses_on_click` | 进程内指针点击与焦点 |
 | `pair_request_dialog_renders_without_pairing_overlay` | 入站请求只进「添加设备」分组，不弹配对浮层 |

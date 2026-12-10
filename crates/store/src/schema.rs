@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::{Result, StoreError};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// 建表 DDL。与 `doc/Database.md` 第二节逐表对应。
 const DDL: &str = r#"
@@ -139,6 +139,11 @@ CREATE TABLE trash_index (
 ) STRICT;
 
 CREATE INDEX trash_pending ON trash_index(directory_id, expires_at) WHERE restored_at IS NULL;
+
+CREATE TABLE settings (
+    key   TEXT NOT NULL PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
+    value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
 "#;
 
 /// v1 → v2：只增列，旧行按“本端创建、已接受、无缺失”回填。
@@ -397,10 +402,16 @@ pub(crate) fn migrate(conn: &Connection) -> Result<u32> {
             }
             migrate_v4_to_v5(conn)?;
             migrate_v5_to_v6(conn)?;
+            migrate_v6_to_v7(conn)?;
             Ok(SCHEMA_VERSION)
         }
         5 => {
             migrate_v5_to_v6(conn)?;
+            migrate_v6_to_v7(conn)?;
+            Ok(SCHEMA_VERSION)
+        }
+        6 => {
+            migrate_v6_to_v7(conn)?;
             Ok(SCHEMA_VERSION)
         }
         version if version > SCHEMA_VERSION => Err(StoreError::SchemaTooNew {
@@ -447,7 +458,23 @@ ALTER TABLE sync_log
 fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(V5_TO_V6)?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", 6_u32)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v6 → v7：新增本机设置表（key/value），只增表，不动已有行。
+const V6_TO_V7: &str = r#"
+CREATE TABLE settings (
+    key   TEXT NOT NULL PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
+    value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+"#;
+
+fn migrate_v6_to_v7(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(V6_TO_V7)?;
+    tx.pragma_update(None, "user_version", 7_u32)?;
     tx.commit()?;
     Ok(())
 }
@@ -492,6 +519,7 @@ mod tests {
                 "grants",
                 "hash_cache",
                 "mappings",
+                "settings",
                 "sync_log",
                 "sync_state",
                 "trash_index",
@@ -633,6 +661,35 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v6_database_gains_the_settings_table() {
+        let conn = connection();
+        migrate(&conn).unwrap();
+        // 模拟 v6 库：没有 settings 表，user_version = 6。
+        conn.execute_batch("DROP TABLE settings; PRAGMA user_version = 6;")
+            .unwrap();
+
+        assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "v7 只建表，不写入默认值");
+
+        // key 长度受 CHECK 约束。
+        assert!(
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, 'x')",
+                ["k".repeat(65)],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('device_name', 'a')",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]

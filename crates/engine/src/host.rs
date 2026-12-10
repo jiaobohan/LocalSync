@@ -86,7 +86,7 @@ fn hex_prefix(text: &str) -> Option<[u8; 8]> {
 pub struct HostConfig {
     /// 数据目录（身份、`localsync.db`）。
     pub data_dir: PathBuf,
-    /// 本机展示名。
+    /// 默认本机展示名；用户保存过 `device_name` 设置时以数据库为准。
     pub peer_name: PeerName,
     /// UDP 监听地址；`0.0.0.0:0` 表示任意端口。
     pub listen: SocketAddr,
@@ -115,6 +115,11 @@ pub enum HostCommand {
     PairRespond {
         /// 两端短码一致时为 `true`。
         accept: bool,
+    },
+    /// 修改本机展示名；落库并用于后续握手。
+    SetDeviceName {
+        /// 新名字（已按协议限制校验）。
+        name: PeerName,
     },
     /// 取消出站配对 / 拒绝待处理的入站配对请求。
     CancelPair,
@@ -533,7 +538,11 @@ pub enum HostEvent {
         data_dir: PathBuf,
         /// 私钥保护方式。
         key_protection: KeyProtectionView,
+        /// 本机展示名（已设置过则取保存值，否则取默认值）。
+        peer_name: PeerName,
     },
+    /// 本机展示名已更新；后续握手向对端广播新名字。
+    DeviceName(PeerName),
     /// 发现列表变化。
     Peers(Vec<PeerView>),
     /// 已配对设备列表（启动、配对成功后与会话建立后下发）。
@@ -648,13 +657,14 @@ impl HostHandle {
             .spawn(move || {
                 // 身份 / Store 初始化是同步的（Linux 钥匙环可能弹窗），放在
                 // 运行时之外，避免阻塞 tokio worker。
-                let (engine, identity, key_protection) = match Host::prepare(&config.data_dir) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
+                let (engine, identity, key_protection, saved_name) =
+                    match Host::prepare(&config.data_dir) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
@@ -672,6 +682,7 @@ impl HostHandle {
                         engine,
                         identity,
                         key_protection,
+                        saved_name,
                         command_rx,
                         event_tx,
                     )
@@ -825,15 +836,21 @@ struct Host {
 impl Host {
     /// 同步初始化：身份、Store、引擎。必须在 tokio 运行时之外调用
     /// （Linux Secret Service 可能阻塞等待用户解锁钥匙环）。
-    fn prepare(data_dir: &Path) -> Result<(Engine, Identity, KeyProtectionView)> {
+    ///
+    /// 返回已保存的本机展示名（如果有）：它优先于 `HostConfig.peer_name` 的默认值。
+    fn prepare(data_dir: &Path) -> Result<(Engine, Identity, KeyProtectionView, Option<PeerName>)> {
         std::fs::create_dir_all(data_dir)?;
         let mut identity_store = IdentityStore::new(data_dir);
         let identity = identity_store.load_or_create()?;
         let key_protection = protection_view(identity_store.protection());
         let mut store = Store::open(data_dir.join("localsync.db"))?;
         store.interrupt_in_progress(now_ms())?;
+        // 库里的值可能被外部改坏：校验不过就忽略，回到默认名。
+        let saved_name = store
+            .device_name()?
+            .and_then(|name| PeerName::new(name).ok());
         let engine = Engine::with_scanning(store, host_capabilities(), platform::path_style());
-        Ok((engine, identity, key_protection))
+        Ok((engine, identity, key_protection, saved_name))
     }
 
     async fn start(
@@ -841,12 +858,14 @@ impl Host {
         engine: Engine,
         identity: Identity,
         key_protection: KeyProtectionView,
+        saved_name: Option<PeerName>,
         commands: mpsc::UnboundedReceiver<HostCommand>,
         events: mpsc::UnboundedSender<HostEvent>,
     ) -> Result<Self> {
+        let local_name = saved_name.unwrap_or(config.peer_name);
         let endpoint = Arc::new(PeerEndpoint::bind(
             identity,
-            config.peer_name,
+            local_name.clone(),
             host_capabilities(),
             config.listen,
         )?);
@@ -890,6 +909,7 @@ impl Host {
             listen,
             data_dir: host.data_dir.clone(),
             key_protection,
+            peer_name: local_name,
         });
         host.emit_mappings();
         host.emit_trusted();
@@ -1074,6 +1094,17 @@ impl Host {
 
     fn handle_local(&mut self, command: HostCommand) {
         match command {
+            HostCommand::SetDeviceName { name } => {
+                // 先落库再广播：写失败时端点保持旧名，界面拿到真实错误。
+                let saved = self.engine.store_mut().set_device_name(name.as_str());
+                match saved {
+                    Ok(()) => {
+                        self.endpoint.set_display_name(name.clone());
+                        self.emit(HostEvent::DeviceName(name));
+                    }
+                    Err(error) => self.error(&error),
+                }
+            }
             HostCommand::CreateMapping { peer, root } => match encode_root(&root) {
                 Ok(encoded) => match self.engine.create_mapping(peer, encoded) {
                     Ok(record) => {

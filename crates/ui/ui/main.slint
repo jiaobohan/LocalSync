@@ -97,12 +97,35 @@ export struct DirRow {
 
 // 本机身份明细：固定标签宽度，保证桌面 / 移动端数值列对齐。
 component SelfDetails inherits VerticalBox {
+    in property <string> name;
     in property <string> device-id;
     in property <string> device-id-full;
     in property <string> listen;
     in property <string> protection;
 
+    callback edit-name();
+
     spacing: Theme.space-2xs;
+
+    HorizontalBox {
+        spacing: Theme.space-2;
+        FieldLabel { text: "设备名"; width: 76px; vertical-alignment: center; }
+        Text {
+            text: root.name;
+            font-size: Theme.font-small;
+            color: Theme.text;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        AppButton {
+            text: "修改";
+            small: true;
+            min-control-width: 64px;
+            accessible-label: "修改本机设备名";
+            clicked => { root.edit-name(); }
+        }
+    }
 
     HorizontalBox {
         spacing: Theme.space-2;
@@ -513,6 +536,8 @@ export component MainWindow inherits Window {
 
     in property <string> device-id: "—";
     in property <string> device-id-full: "";
+    in property <string> device-name: "";
+    in-out property <string> device-name-input: "";
     in property <string> listen: "—";
     in property <string> protection: "—";
     in property <int> mapping-count: 0;
@@ -687,11 +712,15 @@ export component MainWindow inherits Window {
     in-out property <string> mapping-name: "";
     property <string> dialog-confirm-label: root.dialog == "create" ? "共享"
         : root.dialog == "change-root" || root.dialog == "change-share" ? "保存"
+        : root.dialog == "rename-device" ? "保存"
         : root.dialog == "delete" ? "删除"
         : root.dialog == "revoke" ? "撤销授权"
         : "确定";
     property <bool> dialog-confirm-enabled: !root.dialog-busy
-        && ((root.dialog != "create" && root.dialog != "change-root" && root.dialog != "change-share") || root.mapping-root != "");
+        && (root.dialog == "rename-device"
+            ? root.device-name-input != ""
+            : (root.dialog != "create" && root.dialog != "change-root" && root.dialog != "change-share")
+                || root.mapping-root != "");
 
     // 配对。
     in property <bool> pairing: false;
@@ -710,6 +739,7 @@ export component MainWindow inherits Window {
     // 退出确认。
     in property <bool> quit-confirm-open: false;
 
+    callback edit-device-name();
     callback request-quit();
     callback confirm-quit();
     callback cancel-quit();
@@ -1022,6 +1052,7 @@ export component MainWindow inherits Window {
                                                 font-weight: 600;
                                                 color: device.online ? Theme.accent : Theme.text-muted;
                                                 horizontal-alignment: center;
+                                                vertical-alignment: center;
                                             }
                                             Rectangle {
                                                 x: 34px;
@@ -1850,10 +1881,12 @@ export component MainWindow inherits Window {
                         VerticalBox {
                             padding: Theme.space-3;
                             SelfDetails {
+                                name: root.device-name;
                                 device-id: root.device-id;
                                 device-id-full: root.device-id-full;
                                 listen: root.listen;
                                 protection: root.protection;
+                                edit-name => { root.edit-device-name(); }
                             }
                         }
                     }
@@ -2576,12 +2609,28 @@ export component MainWindow inherits Window {
         danger: root.dialog == "delete" || root.dialog == "revoke";
         tall: root.dialog == "create" || root.dialog == "change-share";
         panel-height: root.dialog == "create" || root.dialog == "change-share" ? 480px
+            : root.dialog == "rename-device" ? 280px
             : (root.dialog == "delete" || root.dialog == "revoke") ? 360px
             : 460px;
         confirm-text: root.dialog-confirm-label;
         confirm-enabled: root.dialog-confirm-enabled;
         cancel => { root.mapping-dialog-cancel(); }
         confirm => { root.mapping-dialog-confirm(); }
+
+        if root.dialog == "rename-device" : VerticalBox {
+            spacing: Theme.space-2;
+            FieldLabel { text: "设备名"; }
+            LineEdit {
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                text <=> root.device-name-input;
+                accessible-label: "设备名";
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+        }
 
         if root.dialog == "create" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;

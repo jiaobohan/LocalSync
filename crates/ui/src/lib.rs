@@ -417,6 +417,16 @@ impl Models {
     }
 }
 
+/// 打开本机改名对话框：输入框预填当前名字，错误与忙碌状态清零。
+fn open_device_name_dialog(window: &MainWindow) {
+    window.set_device_name_input(window.get_device_name());
+    window.set_dialog("rename-device".into());
+    window.set_dialog_title("设备名".into());
+    window.set_dialog_hint("".into());
+    window.set_dialog_error("".into());
+    window.set_dialog_busy(false);
+}
+
 fn wire_callbacks(
     window: &MainWindow,
     host: &Rc<RefCell<HostHandle>>,
@@ -1133,9 +1143,21 @@ fn wire_callbacks(
             shared.borrow_mut().dialog_pending = true;
             window.set_dialog_error("".into());
             window.set_dialog_busy(true);
-            window.set_status("正在保存共享设置……".into());
+            let status = if window.get_dialog() == "rename-device" {
+                "正在保存设备名……"
+            } else {
+                "正在保存共享设置……"
+            };
+            window.set_status(status.into());
         } else {
             window.set_dialog_error("宿主已停止".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_edit_device_name(move || {
+        if let Some(window) = weak.upgrade() {
+            open_device_name_dialog(&window);
         }
     });
 
@@ -1416,6 +1438,16 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
         "revoke" => Ok(HostCommand::RevokeGrant {
             mapping_id: selected.ok_or("请选择一个映射")?,
         }),
+        "rename-device" => {
+            let name = window.get_device_name_input().trim().to_owned();
+            if name.is_empty() {
+                return Err("请输入设备名");
+            }
+            match PeerName::new(name) {
+                Ok(name) => Ok(HostCommand::SetDeviceName { name }),
+                Err(_) => Err("设备名最多 64 字节，且不能包含控制字符"),
+            }
+        }
         _ => Err("未知操作"),
     }
 }
@@ -1459,9 +1491,12 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             device_id,
             listen,
             key_protection,
+            peer_name,
             ..
         } => {
             let full_id = device_id.to_hex();
+            window.set_device_name(peer_name.to_string().into());
+            window.set_device_name_input(peer_name.to_string().into());
             window.set_device_id_full(full_id.clone().into());
             window.set_device_id(short_hex(&full_id).into());
             window.set_listen(listen.to_string().into());
@@ -1521,6 +1556,19 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.progress_started_at = None;
             window.set_status("正在搜索同一 WiFi 下的设备…".into());
             refresh_views(window, state, models);
+        }
+        HostEvent::DeviceName(name) => {
+            window.set_device_name(name.to_string().into());
+            window.set_device_name_input(name.to_string().into());
+            if state.dialog_pending && window.get_dialog() == "rename-device" {
+                state.dialog_pending = false;
+                window.set_dialog("".into());
+                window.set_dialog_busy(false);
+                window.set_dialog_error("".into());
+                let status = default_status(state);
+                window.set_status(status.into());
+                show_toast(window, state, "设备名已保存", false);
+            }
         }
         HostEvent::Peers(list) => {
             state.peers = list;
@@ -3753,6 +3801,7 @@ mod tests {
             listen: "192.168.1.5:47001".parse().unwrap(),
             data_dir: PathBuf::from("unused"),
             key_protection: KeyProtectionView::Dpapi,
+            peer_name: PeerName::new("laptop").unwrap(),
         }
     }
 
@@ -5352,6 +5401,95 @@ mod tests {
         );
     }
 
+    /// 找设备列表里的首字母头像块：背景是 `Theme.surface-muted`（离线设备）。
+    /// 先按宽度 46px 的整行色段定出左右边界，再用左右内侧各 1px 的列
+    /// 扫出方块的行范围——那两列不会被居中的字形盖住。
+    fn avatar_block(image: &image::RgbaImage) -> (u32, u32, u32, u32) {
+        let muted = |x: u32, y: u32| {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            (r as i32 - 240).abs() <= 3
+                && (g as i32 - 240).abs() <= 3
+                && (b as i32 - 236).abs() <= 3
+        };
+        // 头像块是 46×46：取内容区（侧栏右侧）里宽度正好 46 的整行色段。
+        let mut candidate: Option<(u32, u32, u32)> = None;
+        for y in 0..image.height() {
+            let mut x = 200;
+            while x < image.width() {
+                if !muted(x, y) {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < image.width() && muted(x, y) {
+                    x += 1;
+                }
+                let (left, right) = (start, x - 1);
+                if right - left + 1 == 46 {
+                    candidate = Some((left, right, y));
+                    break;
+                }
+            }
+            if candidate.is_some() {
+                break;
+            }
+        }
+        let (left, right, middle) = candidate.expect("设备列表里没有找到首字母头像块");
+        let inside = |y: u32| muted(left + 1, y) && muted(right - 1, y);
+        let mut top = middle;
+        while top > 0 && inside(top - 1) {
+            top -= 1;
+        }
+        let mut bottom = middle;
+        while bottom + 1 < image.height() && inside(bottom + 1) {
+            bottom += 1;
+        }
+        (left, right, top, bottom)
+    }
+
+    #[test]
+    fn device_avatar_initial_is_centered_in_its_block() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_tab(0);
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "Laptop")]));
+        let image = h.render(900.0, 600.0);
+
+        let (left, right, top, bottom) = avatar_block(&image);
+        let block_center_x = (left + right + 1) as i32 / 2;
+        let block_center_y = (top + bottom + 1) as i32 / 2;
+
+        // 字母墨水：块内明显暗于底色的像素；剔掉右下角的状态点区域。
+        let mut ink = (u32::MAX, 0, u32::MAX, 0);
+        for y in top + 2..=bottom.saturating_sub(2) {
+            for x in left + 2..=right.saturating_sub(2) {
+                if x + 14 > right && y + 14 > bottom {
+                    continue;
+                }
+                let [r, g, b, _] = image.get_pixel(x, y).0;
+                if u32::from(r) + u32::from(g) + u32::from(b) > 600 {
+                    continue;
+                }
+                ink.0 = ink.0.min(x);
+                ink.1 = ink.1.max(x);
+                ink.2 = ink.2.min(y);
+                ink.3 = ink.3.max(y);
+            }
+        }
+        assert!(ink.0 <= ink.1, "头像块里没有找到首字母");
+        let ink_center_x = (ink.0 + ink.1 + 1) as i32 / 2;
+        let ink_center_y = (ink.2 + ink.3 + 1) as i32 / 2;
+        assert!(
+            (ink_center_x - block_center_x).abs() <= 2,
+            "首字母水平方向未居中：块中心 {block_center_x}，墨水中心 {ink_center_x}"
+        );
+        assert!(
+            (ink_center_y - block_center_y).abs() <= 2,
+            "首字母垂直方向未居中：块中心 {block_center_y}，墨水中心 {ink_center_y}"
+        );
+    }
+
     #[test]
     fn selecting_unset_peer_mapping_offers_local_directory() {
         init_headless_backend();
@@ -6917,6 +7055,71 @@ mod tests {
         let name = default_peer_name();
         assert!(!name.trim().is_empty());
         assert!(name.len() <= 64);
+    }
+
+    #[test]
+    fn ready_carries_the_local_device_name() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        assert_eq!(h.window.get_device_name(), "laptop");
+    }
+
+    #[test]
+    fn edit_device_name_opens_the_dialog_with_the_current_name() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_dialog_error("旧的错误".into());
+        open_device_name_dialog(&h.window);
+        assert_eq!(h.window.get_dialog(), "rename-device");
+        assert_eq!(h.window.get_device_name_input(), "laptop");
+        assert_eq!(h.window.get_dialog_error(), "");
+        assert!(!h.window.get_dialog_busy());
+    }
+
+    #[test]
+    fn device_name_dialog_trims_and_rejects_invalid_input() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_dialog("rename-device".into());
+
+        h.window.set_device_name_input("   ".into());
+        assert_eq!(
+            dialog_command(&h.window, &h.state).unwrap_err(),
+            "请输入设备名"
+        );
+
+        // 协议上限是 64 字节：32 个汉字已超限。
+        h.window.set_device_name_input("名字".repeat(16).into());
+        assert_eq!(
+            dialog_command(&h.window, &h.state).unwrap_err(),
+            "设备名最多 64 字节，且不能包含控制字符"
+        );
+
+        h.window.set_device_name_input("客厅主机".into());
+        match dialog_command(&h.window, &h.state).unwrap() {
+            HostCommand::SetDeviceName { name } => assert_eq!(name.as_str(), "客厅主机"),
+            other => panic!("期望 SetDeviceName，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn device_name_event_updates_the_row_and_closes_the_dialog() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.state.dialog_pending = true;
+        h.window.set_dialog("rename-device".into());
+        h.window.set_device_name_input("旧名字".into());
+
+        h.apply(HostEvent::DeviceName(PeerName::new("新名字").unwrap()));
+
+        assert_eq!(h.window.get_device_name(), "新名字");
+        assert_eq!(h.window.get_dialog(), "");
+        assert!(!h.state.dialog_pending);
+        assert_eq!(h.window.get_toast(), "设备名已保存");
     }
 
     /// 生成全屏 / 宽窗口布局截图：

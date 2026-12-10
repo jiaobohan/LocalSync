@@ -189,7 +189,8 @@ pub struct SessionInfo {
 pub struct PeerEndpoint {
     endpoint: Endpoint,
     identity: Identity,
-    display_name: PeerName,
+    /// 展示名可在运行期修改（本机改名），后续握手使用新值。
+    display_name: std::sync::RwLock<PeerName>,
     capabilities: Capabilities,
     transport: Arc<TransportConfig>,
 }
@@ -237,10 +238,26 @@ impl PeerEndpoint {
         Ok(Self {
             endpoint,
             identity,
-            display_name,
+            display_name: std::sync::RwLock::new(display_name),
             capabilities,
             transport,
         })
+    }
+
+    /// 修改本端展示名；用于握手广播，已建立的连接不受影响。
+    pub fn set_display_name(&self, name: PeerName) {
+        match self.display_name.write() {
+            Ok(mut guard) => *guard = name,
+            Err(poisoned) => *poisoned.into_inner() = name,
+        }
+    }
+
+    /// 当前展示名。
+    fn display_name(&self) -> PeerName {
+        match self.display_name.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// 本端设备 ID。
@@ -270,7 +287,7 @@ impl PeerEndpoint {
         Session::from_connection(
             connection,
             self.identity.device_id(),
-            self.display_name.clone(),
+            self.display_name(),
             self.identity.spki().to_vec(),
             self.capabilities,
         )
@@ -287,7 +304,7 @@ impl PeerEndpoint {
         Session::from_connection(
             connection,
             self.identity.device_id(),
-            self.display_name.clone(),
+            self.display_name(),
             self.identity.spki().to_vec(),
             self.capabilities,
         )
