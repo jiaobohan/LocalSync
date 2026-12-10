@@ -279,6 +279,98 @@ async fn hosts_pair_and_sync_over_the_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn browse_reads_peer_tree_before_local_root_is_chosen() {
+    let a_data = temp_dir("browse-data-a");
+    let b_data = temp_dir("browse-data-b");
+    let a_root = temp_dir("browse-root-a");
+    let b_root = temp_dir("browse-root-b");
+
+    fs::create_dir_all(a_root.join("docs/nested")).unwrap();
+    fs::write(a_root.join("readme.txt"), b"root file").unwrap();
+    fs::write(a_root.join("docs/nested/note.txt"), b"nested file").unwrap();
+
+    let mut a = host(&a_data, "browse-a");
+    let mut b = host(&b_data, "browse-b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    // B 只连接、不选择本机目录：浏览是只读的，不应被 accepted 拦住。
+    connect(&mut b, a.listen_addr()).await;
+    let event = wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    assert!(mappings(&event).unwrap()[0].root.is_none());
+
+    b.send(HostCommand::BrowseMapping { mapping_id });
+    let event = wait_for(
+        &mut b,
+        "B 浏览对方目录",
+        |event| matches!(event, HostEvent::RemoteFiles(view) if view.mapping_id == mapping_id),
+    )
+    .await;
+    let HostEvent::RemoteFiles(view) = event else {
+        unreachable!();
+    };
+    assert!(view.error.is_none(), "浏览不应失败：{view:?}");
+
+    let find = |text: &str| {
+        view.entries
+            .iter()
+            .find(|entry| entry.path == Path::new(text))
+            .unwrap_or_else(|| panic!("清单缺少 {text}：{:?}", view.entries))
+    };
+    assert_eq!(find("readme.txt").kind, localsync_proto::EntryKind::File);
+    assert_eq!(find("readme.txt").size, 9);
+    assert_eq!(find("docs").kind, localsync_proto::EntryKind::Dir);
+    assert_eq!(find("docs/nested").kind, localsync_proto::EntryKind::Dir);
+    assert_eq!(
+        find("docs/nested/note.txt").kind,
+        localsync_proto::EntryKind::File
+    );
+
+    // 浏览不写本机目录；B 仍未选择目标目录。
+    assert_eq!(
+        fs::read_dir(&b_root).unwrap().count(),
+        0,
+        "浏览不得向本机目标目录写入任何文件"
+    );
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn inbound_side_can_preview_and_execute_over_the_same_session() {
     let a_data = temp_dir("duplex-a");
     let b_data = temp_dir("duplex-b");

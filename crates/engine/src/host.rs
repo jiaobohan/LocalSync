@@ -33,8 +33,8 @@ use localsync_pairing::{
 };
 use localsync_platform::{self as platform, IdentityStore};
 use localsync_proto::{
-    Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, MappingId, Msg,
-    PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
+    Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, ManifestEntry,
+    MappingId, Msg, PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
 };
 use localsync_store::{NewDevice, Store, SyncStatus, TrustState};
 use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportError};
@@ -177,6 +177,11 @@ pub enum HostCommand {
         /// 映射。
         mapping_id: MappingId,
     },
+    /// 只读浏览对方共享目录：拉取对端清单，不要求本机已选择目录。
+    BrowseMapping {
+        /// 映射。
+        mapping_id: MappingId,
+    },
     /// 预演：全扫 + 取清单 + 计划，零用户数据写入。
     SyncPreview {
         /// 映射。
@@ -270,6 +275,28 @@ pub struct ShareView {
     pub peer_count: usize,
     /// 已物化的映射数。
     pub mapping_count: usize,
+}
+
+/// 对方共享目录的一条清单条目（只读浏览）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFileView {
+    /// 相对共享目录根的路径。
+    pub path: PathBuf,
+    /// 文件或目录。
+    pub kind: EntryKind,
+    /// 文件字节数；目录为 0。
+    pub size: u64,
+}
+
+/// 对方共享目录的清单快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFilesView {
+    /// 映射。
+    pub mapping_id: MappingId,
+    /// 条目；按路径排列，展示层的树形结构由边界层组织。
+    pub entries: Vec<RemoteFileView>,
+    /// 读取失败原因；成功时为 `None`。
+    pub error: Option<String>,
 }
 
 /// 差异分类（用户面 DTO，来源是 `diff::DiffClass`）。
@@ -600,6 +627,8 @@ pub enum HostEvent {
     Mappings(Vec<MappingView>),
     /// 本地共享目录变化；不依赖任何设备或连接。
     Shares(Vec<ShareView>),
+    /// 对方共享目录的只读清单；失败时 `entries` 为空并带 `error`。
+    RemoteFiles(RemoteFilesView),
     /// 预演完成。
     Preview(SyncPreviewView),
     /// 同步进度（允许合并丢弃）。
@@ -1014,7 +1043,8 @@ impl Host {
                     self.error_detail("当前没有与对端的会话；请先连接");
                 }
             }
-            HostCommand::SyncPreview { .. }
+            HostCommand::BrowseMapping { .. }
+            | HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {
                 self.error_detail("当前没有与对端的会话；请先连接");
@@ -1205,6 +1235,7 @@ impl Host {
             | HostCommand::Pair { .. }
             | HostCommand::PairRespond { .. }
             | HostCommand::CancelPair
+            | HostCommand::BrowseMapping { .. }
             | HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {}
@@ -1354,6 +1385,11 @@ impl Host {
                     // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
                     return self.finish_stop(session, SessionStop::Disconnect).await;
                 }
+                Wake::Command(Some(HostCommand::BrowseMapping { mapping_id })) => {
+                    if let Some(stop) = self.browse(session, mapping_id).await {
+                        return self.finish_stop(session, stop).await;
+                    }
+                }
                 Wake::Command(Some(HostCommand::SyncPreview {
                     mapping_id,
                     mode,
@@ -1496,6 +1532,43 @@ impl Host {
                 self.engine.abort_prepare(mapping_id, mode);
                 Some(SessionStop::Closed)
             }
+        }
+    }
+
+    /// 只读浏览对方共享目录。失败时用专用事件回报，界面可以在目录卡片内
+    /// 显示原因，不会把整个会话当成同步失败。
+    async fn browse(&mut self, session: &Session, mapping_id: MappingId) -> Option<SessionStop> {
+        let outcome = {
+            let commands = &mut self.commands;
+            let deferred = &mut self.deferred;
+            await_urgent(
+                self.engine.fetch_manifest_for_browse(session, mapping_id),
+                commands,
+                deferred,
+            )
+            .await
+        };
+        match outcome {
+            Urgent::Done(Ok((_summary, entries))) => {
+                self.emit(HostEvent::RemoteFiles(remote_files_view(
+                    mapping_id, &entries,
+                )));
+                None
+            }
+            Urgent::Done(Err(error)) if is_expected_session_end(&error) => {
+                Some(expected_end_stop(&error))
+            }
+            Urgent::Done(Err(error)) => {
+                self.emit(HostEvent::RemoteFiles(RemoteFilesView {
+                    mapping_id,
+                    entries: Vec::new(),
+                    error: Some(error.to_string()),
+                }));
+                None
+            }
+            Urgent::Disconnect => Some(SessionStop::Disconnect),
+            Urgent::Shutdown => Some(SessionStop::Shutdown),
+            Urgent::Closed => Some(SessionStop::Closed),
         }
     }
 
@@ -2480,6 +2553,21 @@ fn decode_or_bytes(bytes: &[u8]) -> PathBuf {
     platform::decode_path(bytes).unwrap_or_else(|_| PathBuf::from("<路径损坏>"))
 }
 
+fn remote_files_view(mapping_id: MappingId, entries: &[ManifestEntry]) -> RemoteFilesView {
+    RemoteFilesView {
+        mapping_id,
+        entries: entries
+            .iter()
+            .map(|entry| RemoteFileView {
+                path: decode_or_label(&entry.path),
+                kind: entry.kind,
+                size: entry.size,
+            })
+            .collect(),
+        error: None,
+    }
+}
+
 fn preview_view(prepared: &PreparedSync) -> SyncPreviewView {
     let plan = &prepared.plan;
     // 预演只展示差异：`Same` 条目保留在 `PreparedSync.plan` 里供执行阶段补写基线，
@@ -2683,7 +2771,8 @@ fn discard_stale_commands(deferred: &mut VecDeque<HostCommand>) {
     deferred.retain(|command| {
         !matches!(
             command,
-            HostCommand::SyncPreview { .. }
+            HostCommand::BrowseMapping { .. }
+                | HostCommand::SyncPreview { .. }
                 | HostCommand::SyncExecute { .. }
                 | HostCommand::SyncCancel
                 | HostCommand::Disconnect

@@ -1310,7 +1310,7 @@ impl Engine {
         mapping_id: MappingId,
     ) -> Result<ManifestOutcome> {
         let (outcome, _) = self
-            .fetch_manifest_inner(session, mapping_id, false)
+            .fetch_manifest_inner(session, mapping_id, false, true)
             .await?;
         Ok(outcome)
     }
@@ -1326,23 +1326,26 @@ impl Engine {
         session: &Session,
         mapping_id: MappingId,
     ) -> Result<(ManifestSummary, Arc<Vec<ManifestEntry>>)> {
-        let (outcome, entries) = self.fetch_manifest_inner(session, mapping_id, true).await?;
-        let summary = match outcome {
-            ManifestOutcome::Received(summary) => summary,
-            ManifestOutcome::NotModified { generation, digest } => ManifestSummary {
-                mapping_id,
-                generation,
-                digest,
-                // NotModified 只在条目缓存命中时才会返回；计数按缓存条目回填。
-                entry_count: u64::try_from(entries.len()).unwrap_or(u64::MAX),
-                total_bytes: entries
-                    .iter()
-                    .filter(|entry| !entry.is_dir())
-                    .map(|entry| entry.size)
-                    .sum(),
-            },
-        };
-        Ok((summary, entries))
+        let (outcome, entries) = self
+            .fetch_manifest_inner(session, mapping_id, true, true)
+            .await?;
+        Ok((manifest_summary(mapping_id, outcome, &entries), entries))
+    }
+
+    /// 拉取对端清单用于只读浏览。
+    ///
+    /// 与 [`Self::fetch_manifest_with_entries`] 的区别只在授权前提：浏览是只读的，
+    /// 不要求本机已经为该镜像选择目录（`accepted`）；仍要求映射属于当前对端且
+    /// 本端授权未被撤销。对端公开目录不会因此被写入，协议消息也不变。
+    pub async fn fetch_manifest_for_browse(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+    ) -> Result<(ManifestSummary, Arc<Vec<ManifestEntry>>)> {
+        let (outcome, entries) = self
+            .fetch_manifest_inner(session, mapping_id, true, false)
+            .await?;
+        Ok((manifest_summary(mapping_id, outcome, &entries), entries))
     }
 
     async fn fetch_manifest_inner(
@@ -1350,6 +1353,7 @@ impl Engine {
         session: &Session,
         mapping_id: MappingId,
         collect_entries: bool,
+        require_accepted: bool,
     ) -> Result<(ManifestOutcome, Arc<Vec<ManifestEntry>>)> {
         let mapping = self
             .store
@@ -1359,7 +1363,7 @@ impl Engine {
         if mapping.peer_device_id != session.peer_device_id() {
             return Err(EngineError::UnauthorizedMapping(mapping_id));
         }
-        if !mapping.accepted {
+        if require_accepted && !mapping.accepted {
             return Err(EngineError::MappingNotAccepted(mapping_id));
         }
         if mapping.grant_revoked {
@@ -1694,6 +1698,28 @@ async fn send_fault(session: &Session, code: FaultCode, detail: &str) -> Result<
         }))
         .await?;
     Ok(())
+}
+
+fn manifest_summary(
+    mapping_id: MappingId,
+    outcome: ManifestOutcome,
+    entries: &[ManifestEntry],
+) -> ManifestSummary {
+    match outcome {
+        ManifestOutcome::Received(summary) => summary,
+        ManifestOutcome::NotModified { generation, digest } => ManifestSummary {
+            mapping_id,
+            generation,
+            digest,
+            // NotModified 只在条目缓存命中时才会返回；计数按缓存条目回填。
+            entry_count: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+            total_bytes: entries
+                .iter()
+                .filter(|entry| !entry.is_dir())
+                .map(|entry| entry.size)
+                .sum(),
+        },
+    }
 }
 
 pub fn generate_mapping_id() -> Result<MappingId> {

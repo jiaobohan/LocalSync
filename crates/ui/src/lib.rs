@@ -10,8 +10,8 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,8 +19,8 @@ use std::{
 use localsync_engine::{
     CompareMode, ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle,
     HostTarget, KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass,
-    PreviewItemView, ShareView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView,
-    TrustedDeviceView,
+    PreviewItemView, RemoteFileView, ShareView, SyncPreviewView, SyncSummaryView, SyncTerminalView,
+    TrashView, TrustedDeviceView,
 };
 use localsync_proto::{DeviceId, EntryKind, MappingId, PathKey, PeerName, SyncMode};
 use slint::{ComponentHandle as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -39,7 +39,7 @@ mod generated {
 
 use generated::{
     ConflictRow, DeleteRow, DirRow, MainWindow, MappingRow, PairRequestRow, PeerRow, PreviewRow,
-    SummaryStat, TrashRow, TrustedRow,
+    RemoteFileRow, SummaryStat, TrashRow, TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
@@ -50,6 +50,8 @@ const COMPACT_WIDTH: f32 = 720.0;
 const COMPACT_HEIGHT: f32 = 560.0;
 /// 窗口高度低于该值：页面收起副标题与概览，把纵向空间留给列表。
 const SHORT_HEIGHT: f32 = 560.0;
+/// 对方目录树一次最多渲染的行数；超出的部分提示用户收起目录后再看。
+const REMOTE_ROW_LIMIT: usize = 5000;
 
 /// 按窗口逻辑尺寸刷新布局断点；运行期轮询与测试夹具共用同一份判定。
 fn apply_layout_flags(window: &MainWindow, width: f32, height: f32) {
@@ -112,6 +114,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
     window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
     window.set_published(ModelRc::from(Rc::clone(&models.published)));
+    window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
     window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
     window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
     window.set_trash(ModelRc::from(Rc::clone(&models.trash)));
@@ -211,6 +214,13 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     window.set_status("宿主已停止，无法连接".into());
                     window.set_status_error(true);
                 }
+            }
+            let pending_remote = {
+                let mut st = state.borrow_mut();
+                take_ready_remote(&mut st)
+            };
+            if let Some(mapping_id) = pending_remote {
+                request_remote_browse(&window, &host, &mut state.borrow_mut(), &models, mapping_id);
             }
             let mut state = state.borrow_mut();
             if let Some(until) = state.toast_until
@@ -329,6 +339,10 @@ struct UiState {
     auto_connect_peer: Option<DeviceId>,
     /// 事件处理完成后由 UI 定时器发送一次 `Connect`。
     pending_auto_connect: Option<HostTarget>,
+    /// 对方共享目录的只读浏览状态；只随当前选中映射存在。
+    remote: Option<RemoteBrowse>,
+    /// 已选中映射、等会话可用后再发浏览命令。
+    pending_remote: Option<MappingId>,
     selected: Option<MappingId>,
     /// 当前操作的本地共享项目；与 `selected` 互斥，用于共享目录对话框。
     selected_share: Option<i64>,
@@ -365,6 +379,26 @@ struct PairRequestView {
     code: String,
 }
 
+/// 对方共享目录的浏览状态。条目来自宿主事件，树形结构只由 UI 组织。
+#[derive(Default)]
+struct RemoteBrowse {
+    mapping_id: Option<MappingId>,
+    entries: Vec<RemoteFileView>,
+    /// 已展开的目录（协议路径在本机的解码结果）。默认全部折叠。
+    expanded: HashSet<PathBuf>,
+    loading: bool,
+    error: Option<String>,
+}
+
+/// 一次目录树刷新结果。`id` 是宿主条目下标，展开回调不经路径字符串。
+struct RemoteTree {
+    rows: Vec<RemoteFileRow>,
+    dir_count: usize,
+    file_count: usize,
+    total_bytes: u64,
+    truncated: bool,
+}
+
 struct ConflictState {
     key: PathKey,
     path: PathBuf,
@@ -387,6 +421,7 @@ struct Models {
     trusted: Rc<VecModel<TrustedRow>>,
     mappings: Rc<VecModel<MappingRow>>,
     published: Rc<VecModel<MappingRow>>,
+    remote_files: Rc<VecModel<RemoteFileRow>>,
     preview: Rc<VecModel<PreviewRow>>,
     trusted_names: Rc<VecModel<SharedString>>,
     trash: Rc<VecModel<TrashRow>>,
@@ -405,6 +440,7 @@ impl Models {
             trusted: Rc::new(VecModel::default()),
             mappings: Rc::new(VecModel::default()),
             published: Rc::new(VecModel::default()),
+            remote_files: Rc::new(VecModel::default()),
             preview: Rc::new(VecModel::default()),
             trusted_names: Rc::new(VecModel::default()),
             trash: Rc::new(VecModel::default()),
@@ -592,6 +628,7 @@ fn wire_callbacks(
             let _ = handle.borrow().send(HostCommand::SyncCancel);
         }
         clear_preview(&window, &mut st, &device_models);
+        clear_remote(&window, &mut st, &device_models);
         st.selected_device = Some(device_id);
         st.selected = None;
         st.selected_share = None;
@@ -658,7 +695,22 @@ fn wire_callbacks(
                 window.set_mapping_root(root.into());
             }
             refresh_views(&window, &st, &select_models);
+            request_remote_browse(&window, &handle, &mut st, &select_models, mapping_id);
         }
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let remote_models = models.clone();
+    window.on_toggle_remote_row(move |row_id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        if st.syncing || st.previewing {
+            return;
+        }
+        toggle_remote_row(&window, &mut st, &remote_models, row_id);
     });
 
     // 手机端单栏：从目录详情返回设备详情；不涉及宿主命令。
@@ -1526,6 +1578,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.auto_connect_peer = None;
             state.pending_auto_connect = None;
             clear_preview(window, state, models);
+            clear_remote(window, state, models);
             clear_selected(window);
             state.trash.clear();
             state.trash_reset_pending = false;
@@ -1632,6 +1685,21 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 "对方发起".into()
             });
             window.set_status_kind(0);
+            if let Some(mapping_id) = state.selected
+                && state.mappings.iter().any(|mapping| {
+                    mapping.mapping_id == mapping_id
+                        && mapping.peer == connection.peer
+                        && !mapping.grant_revoked
+                })
+            {
+                state.pending_remote = Some(mapping_id);
+                state.remote = Some(RemoteBrowse {
+                    mapping_id: Some(mapping_id),
+                    loading: true,
+                    ..RemoteBrowse::default()
+                });
+                refresh_remote_view(window, state, models);
+            }
             refresh_views(window, state, models);
             window.set_status(default_status(state).into());
         }
@@ -1655,6 +1723,16 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
             clear_preview(window, state, models);
+            clear_remote(window, state, models);
+            if let Some(mapping_id) = state.selected {
+                state.pending_remote = Some(mapping_id);
+                state.remote = Some(RemoteBrowse {
+                    mapping_id: Some(mapping_id),
+                    error: Some("设备未连接；连接后可查看对方文件结构。".to_owned()),
+                    ..RemoteBrowse::default()
+                });
+            }
+            refresh_remote_view(window, state, models);
             refresh_views(window, state, models);
             window.set_status_kind(2);
             window.set_status(format!("已断开：{detail}").into());
@@ -1758,8 +1836,22 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                     .any(|mapping| mapping.mapping_id == id)
             }) {
                 state.selected = None;
+                clear_remote(window, state, models);
                 clear_selected(window);
                 clear_preview(window, state, models);
+            } else if let Some(mapping_id) = state.selected
+                && state
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.mapping_id == mapping_id && mapping.grant_revoked)
+            {
+                state.pending_remote = None;
+                state.remote = Some(RemoteBrowse {
+                    mapping_id: Some(mapping_id),
+                    error: Some("授权已撤销；不能再查看对方目录。".to_owned()),
+                    ..RemoteBrowse::default()
+                });
+                refresh_remote_view(window, state, models);
             }
             state.trash.retain(|entry| {
                 state
@@ -1796,6 +1888,20 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 clear_selected(window);
             }
             refresh_views(window, state, models);
+        }
+        HostEvent::RemoteFiles(view) => {
+            if state.selected != Some(view.mapping_id) {
+                return;
+            }
+            state.remote = Some(RemoteBrowse {
+                mapping_id: Some(view.mapping_id),
+                entries: view.entries,
+                loading: false,
+                error: view.error,
+                ..RemoteBrowse::default()
+            });
+            state.pending_remote = None;
+            refresh_remote_view(window, state, models);
         }
         HostEvent::Preview(preview) => {
             state.previewing = false;
@@ -1932,6 +2038,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         HostEvent::Finished(summary) => {
             state.syncing = false;
             window.set_syncing(false);
+            if state.selected == Some(summary.mapping_id) {
+                state.pending_remote = Some(summary.mapping_id);
+            }
             if let Some(preview) = state.preview.as_mut() {
                 preview.executed = true;
             }
@@ -2071,6 +2180,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.shares.clear();
             models.trash.set_vec(Vec::new());
             clear_preview(window, state, models);
+            clear_remote(window, state, models);
             clear_selected(window);
             refresh_views(window, state, models);
             window.set_dialog("".into());
@@ -2335,6 +2445,7 @@ fn close_preview(
 fn leave_device_detail(window: &MainWindow, state: &mut UiState, models: &Models) -> bool {
     let needs_cancel = state.preview.is_some();
     clear_preview(window, state, models);
+    clear_remote(window, state, models);
     state.selected = None;
     state.selected_device = None;
     state.selected_share = None;
@@ -2524,6 +2635,7 @@ fn refresh_shares(_window: &MainWindow, state: &UiState, models: &Models) {
 fn clear_mapping_selection(window: &MainWindow, state: &mut UiState, models: &Models) {
     state.selected = None;
     state.selected_share = None;
+    clear_remote(window, state, models);
     clear_selected(window);
     refresh_mapping_models(window, state, models);
     refresh_shares(window, state, models);
@@ -3044,6 +3156,271 @@ fn device_mapping_rows(
             selected: selected == Some(mapping.mapping_id),
         })
         .collect()
+}
+
+fn remote_entry_name(entry: &RemoteFileView) -> String {
+    entry.path.file_name().map_or_else(
+        || entry.path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// 把宿主给的平铺清单组织成可展开的树行。
+///
+/// 清单可能很大（协议上限 100 万条），因此只渲染已展开的目录，并设置行数上限；
+/// `id` 始终指向原始条目，展开 / 收起不依赖路径字符串。
+fn remote_tree_rows(entries: &[RemoteFileView], expanded: &HashSet<PathBuf>) -> RemoteTree {
+    let mut dir_count = 0_usize;
+    let mut file_count = 0_usize;
+    let mut total_bytes = 0_u64;
+    for entry in entries {
+        if entry.kind == EntryKind::Dir {
+            dir_count += 1;
+        } else {
+            file_count += 1;
+            total_bytes = total_bytes.saturating_add(entry.size);
+        }
+    }
+
+    let names: Vec<String> = entries.iter().map(remote_entry_name).collect();
+    let lower_names: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    let mut children: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let parent = entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_default();
+        children.entry(parent).or_default().push(index);
+    }
+    for list in children.values_mut() {
+        list.sort_by(|&left, &right| {
+            let left_dir = entries[left].kind == EntryKind::Dir;
+            let right_dir = entries[right].kind == EntryKind::Dir;
+            // 目录在前；同名比较用不区分大小写的展示名，最后用路径兜底保证稳定。
+            right_dir
+                .cmp(&left_dir)
+                .then_with(|| lower_names[left].cmp(&lower_names[right]))
+                .then_with(|| names[left].cmp(&names[right]))
+                .then_with(|| entries[left].path.cmp(&entries[right].path))
+        });
+    }
+
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    // 迭代 DFS：对端可构造很深的路径，递归会冒栈风险。
+    let mut stack: Vec<(PathBuf, usize, usize)> = vec![(PathBuf::new(), 0, 0)];
+    while let Some(frame) = stack.last_mut() {
+        let parent = frame.0.clone();
+        let depth = frame.1;
+        let next = frame.2;
+        let Some(index) = children
+            .get(&parent)
+            .and_then(|list| list.get(next))
+            .copied()
+        else {
+            stack.pop();
+            continue;
+        };
+        frame.2 += 1;
+        if rows.len() >= REMOTE_ROW_LIMIT {
+            truncated = true;
+            break;
+        }
+
+        let entry = &entries[index];
+        let is_dir = entry.kind == EntryKind::Dir;
+        let detail = if is_dir {
+            format!("{} 项", children.get(&entry.path).map_or(0, Vec::len))
+        } else {
+            format_bytes(entry.size)
+        };
+        let expanded_here = is_dir && expanded.contains(&entry.path);
+        rows.push(RemoteFileRow {
+            id: i32::try_from(index).unwrap_or(i32::MAX),
+            name: names[index].clone().into(),
+            detail: detail.into(),
+            // 对端可构造极深路径；缩进只用于展示，封顶避免行内容被挤出可视区。
+            depth: i32::try_from(depth.min(24)).unwrap_or(i32::MAX),
+            is_dir,
+            expanded: expanded_here,
+        });
+        if expanded_here {
+            let path = entry.path.clone();
+            stack.push((path, depth + 1, 0));
+        }
+    }
+
+    RemoteTree {
+        rows,
+        dir_count,
+        file_count,
+        total_bytes,
+        truncated,
+    }
+}
+
+/// 用当前状态刷新对方目录卡片；没有选中映射或状态不属于当前映射时清空。
+fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
+    let Some(remote) = state
+        .remote
+        .as_ref()
+        .filter(|remote| remote.mapping_id == state.selected)
+    else {
+        window.set_remote_loading(false);
+        window.set_remote_error("".into());
+        window.set_remote_summary("".into());
+        window.set_remote_truncated(false);
+        models.remote_files.set_vec(Vec::new());
+        return;
+    };
+
+    window.set_remote_loading(remote.loading);
+    if let Some(error) = &remote.error {
+        window.set_remote_error(error.clone().into());
+        window.set_remote_summary("".into());
+        window.set_remote_truncated(false);
+        models.remote_files.set_vec(Vec::new());
+        return;
+    }
+    window.set_remote_error("".into());
+    if remote.loading {
+        window.set_remote_summary("".into());
+        window.set_remote_truncated(false);
+        models.remote_files.set_vec(Vec::new());
+        return;
+    }
+
+    let tree = remote_tree_rows(&remote.entries, &remote.expanded);
+    window.set_remote_summary(
+        if remote.entries.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{} 个目录 · {} 个文件 · {}",
+                tree.dir_count,
+                tree.file_count,
+                format_bytes(tree.total_bytes)
+            )
+        }
+        .into(),
+    );
+    window.set_remote_truncated(tree.truncated);
+    models.remote_files.set_vec(tree.rows);
+}
+
+fn clear_remote(window: &MainWindow, state: &mut UiState, models: &Models) {
+    state.remote = None;
+    state.pending_remote = None;
+    refresh_remote_view(window, state, models);
+}
+
+/// 选中映射后请求对方清单；离线时只记下待办，连接建立后由定时器补发。
+fn request_remote_browse(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+    mapping_id: MappingId,
+) {
+    let Some(mapping) = state
+        .mappings
+        .iter()
+        .find(|mapping| mapping.mapping_id == mapping_id)
+    else {
+        clear_remote(window, state, models);
+        return;
+    };
+
+    let error = if mapping.grant_revoked {
+        Some("授权已撤销；不能再查看对方目录。")
+    } else if state.connected_peer != Some(mapping.peer) {
+        Some("设备未连接；连接后可查看对方文件结构。")
+    } else {
+        None
+    };
+    if let Some(error) = error {
+        state.pending_remote = if state.connected_peer != Some(mapping.peer) {
+            Some(mapping_id)
+        } else {
+            None
+        };
+        state.remote = Some(RemoteBrowse {
+            mapping_id: Some(mapping_id),
+            error: Some(error.to_owned()),
+            ..RemoteBrowse::default()
+        });
+        refresh_remote_view(window, state, models);
+        return;
+    }
+
+    if host
+        .borrow()
+        .send(HostCommand::BrowseMapping { mapping_id })
+    {
+        state.pending_remote = None;
+        state.remote = Some(RemoteBrowse {
+            mapping_id: Some(mapping_id),
+            loading: true,
+            ..RemoteBrowse::default()
+        });
+    } else {
+        state.pending_remote = None;
+        state.remote = Some(RemoteBrowse {
+            mapping_id: Some(mapping_id),
+            error: Some("宿主已停止，无法读取对方目录。".to_owned()),
+            ..RemoteBrowse::default()
+        });
+    }
+    refresh_remote_view(window, state, models);
+}
+
+/// 定时器只在会话与映射都就绪时取走待办，离线时保留，避免每 100ms 重试。
+fn take_ready_remote(state: &mut UiState) -> Option<MappingId> {
+    if state.previewing || state.syncing {
+        return None;
+    }
+    let mapping_id = state.pending_remote?;
+    if state.selected != Some(mapping_id) {
+        state.pending_remote = None;
+        return None;
+    }
+    let ready = state.mappings.iter().any(|mapping| {
+        mapping.mapping_id == mapping_id
+            && state.connected_peer == Some(mapping.peer)
+            && !mapping.grant_revoked
+    });
+    if ready {
+        state.pending_remote = None;
+        Some(mapping_id)
+    } else {
+        None
+    }
+}
+
+fn toggle_remote_row(window: &MainWindow, state: &mut UiState, models: &Models, row_id: i32) {
+    let Ok(index) = usize::try_from(row_id) else {
+        return;
+    };
+    {
+        let Some(remote) = state.remote.as_mut() else {
+            return;
+        };
+        if remote.loading || remote.error.is_some() {
+            return;
+        }
+        let Some(entry) = remote.entries.get(index) else {
+            return;
+        };
+        if entry.kind != EntryKind::Dir {
+            return;
+        }
+        if !remote.expanded.remove(&entry.path) {
+            remote.expanded.insert(entry.path.clone());
+        }
+    }
+    refresh_remote_view(window, state, models);
 }
 
 /// 共享目录的状态：只反映本机是否暂停，不再借用设备的待配对状态。
@@ -3661,7 +4038,7 @@ fn default_peer_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use localsync_engine::{ConnectionView, DeletePreviewView, PreviewCounts};
+    use localsync_engine::{ConnectionView, DeletePreviewView, PreviewCounts, RemoteFilesView};
     use slint::Model as _;
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
@@ -3694,6 +4071,7 @@ mod tests {
             window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
             window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
             window.set_published(ModelRc::from(Rc::clone(&models.published)));
+            window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
             window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
             window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
             window.set_trash(ModelRc::from(Rc::clone(&models.trash)));
@@ -5066,6 +5444,140 @@ mod tests {
         let revoked = mapping(0x03, 0xab, false, true, true, SyncMode::Loose);
         let rows = device_mapping_rows(std::slice::from_ref(&revoked), peer, None);
         assert_eq!(rows[0].state, "已暂停");
+    }
+
+    #[test]
+    fn remote_files_event_fills_the_selected_mapping_only() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let selected = MappingId::from_bytes([0x02; 16]);
+        let other = MappingId::from_bytes([0x03; 16]);
+        harness.state.selected = Some(selected);
+
+        harness.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: selected,
+            entries: vec![
+                RemoteFileView {
+                    path: PathBuf::from("docs"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/plan.md"),
+                    kind: EntryKind::File,
+                    size: 2048,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("readme.txt"),
+                    kind: EntryKind::File,
+                    size: 12,
+                },
+            ],
+            error: None,
+        }));
+        let remote = harness.state.remote.as_ref().expect("应保存对方清单");
+        assert_eq!(remote.entries.len(), 3);
+        assert!(!remote.loading);
+        assert!(remote.error.is_none());
+        assert!(
+            harness.models.remote_files.row_count() == 2,
+            "默认只展开根级"
+        );
+        assert!(harness.window.get_remote_summary().as_str() == "1 个目录 · 2 个文件 · 2.0 KiB");
+
+        // 迟到的其他映射事件不得覆盖当前详情。
+        harness.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: other,
+            entries: vec![RemoteFileView {
+                path: PathBuf::from("stale.txt"),
+                kind: EntryKind::File,
+                size: 1,
+            }],
+            error: None,
+        }));
+        assert_eq!(
+            harness
+                .state
+                .remote
+                .as_ref()
+                .expect("仍保留当前清单")
+                .entries
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn remote_tree_rows_expand_collapse_and_count() {
+        fn dir(path: &str) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::Dir,
+                size: 0,
+            }
+        }
+        fn file(path: &str, size: u64) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::File,
+                size,
+            }
+        }
+
+        let entries = vec![
+            file("readme.txt", 5),
+            dir("docs"),
+            file("docs/guide.md", 10),
+            dir("docs/nested"),
+            file("docs/nested/note.txt", 3),
+            file("a.txt", 1),
+            dir("empty"),
+        ];
+        let mut expanded = HashSet::new();
+        let tree = remote_tree_rows(&entries, &expanded);
+        assert_eq!(tree.dir_count, 3);
+        assert_eq!(tree.file_count, 4);
+        assert_eq!(tree.total_bytes, 19);
+        assert!(!tree.truncated);
+        assert_eq!(
+            tree.rows
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["docs", "empty", "a.txt", "readme.txt"],
+            "根级先目录后文件，默认全部折叠"
+        );
+        assert!(tree.rows.iter().all(|row| row.depth == 0));
+        assert_eq!(tree.rows[0].id, 1, "目录行的 id 指向原始清单条目");
+        assert_eq!(tree.rows[0].detail, "2 项");
+        assert_eq!(tree.rows[1].detail, "0 项");
+        assert_eq!(tree.rows[2].detail, "1 B");
+
+        expanded.insert(PathBuf::from("docs"));
+        let tree = remote_tree_rows(&entries, &expanded);
+        assert_eq!(
+            tree.rows
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["docs", "nested", "guide.md", "empty", "a.txt", "readme.txt"]
+        );
+        assert_eq!(tree.rows[0].depth, 0);
+        assert!(tree.rows[0].expanded);
+        assert_eq!(tree.rows[1].depth, 1);
+        assert_eq!(tree.rows[2].depth, 1);
+        assert_eq!(tree.rows[3].depth, 0);
+
+        expanded.insert(PathBuf::from("docs/nested"));
+        let tree = remote_tree_rows(&entries, &expanded);
+        let note = tree
+            .rows
+            .iter()
+            .find(|row| row.name == "note.txt")
+            .expect("展开嵌套目录后应出现 note.txt");
+        assert_eq!(note.depth, 2);
+        assert_eq!(note.detail, "3 B");
     }
 
     #[test]

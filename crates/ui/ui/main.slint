@@ -95,6 +95,17 @@ export struct DirRow {
     parent: bool,
 }
 
+// 对方共享目录的只读树行。id 是宿主清单里的条目下标，用于展开 / 收起，
+// 不把路径字符串当身份。
+export struct RemoteFileRow {
+    id: int,
+    name: string,
+    detail: string,
+    depth: int,
+    is-dir: bool,
+    expanded: bool,
+}
+
 // 本机身份明细：固定标签宽度，保证桌面 / 移动端数值列对齐。
 component SelfDetails inherits VerticalBox {
     in property <string> name;
@@ -596,6 +607,12 @@ export component MainWindow inherits Window {
     in property <int> peer-mapping-count: 0;
     in property <[MappingRow]> mappings;
     in property <[MappingRow]> published;
+    // 对方共享目录的只读树；点目录行展开 / 收起。
+    in property <[RemoteFileRow]> remote-files;
+    in property <bool> remote-loading: false;
+    in property <string> remote-error: "";
+    in property <string> remote-summary: "";
+    in property <bool> remote-truncated: false;
     in property <[string]> trusted-names;
     in property <string> selected-mapping: "";
     in property <string> selected-title: "";
@@ -755,6 +772,7 @@ export component MainWindow inherits Window {
     callback clear-device-selection();
     callback select-mapping(id: string);
     callback clear-mapping-selection();
+    callback toggle-remote-row(id: int);
     callback preview-mapping();
     callback execute-sync();
     callback leave-preview();
@@ -1693,6 +1711,136 @@ export component MainWindow inherits Window {
                                     Badge {
                                         text: root.selected-state;
                                         tone: root.selected-ready ? 2 : root.selected-revoked ? 4 : 0;
+                                    }
+                                }
+
+                                // 对方共享目录的文件结构：点击目录行展开 / 收起。
+                                // 只读浏览，不要求已选择本机目录，也不触发扫描或写入。
+                                Card {
+                                    VerticalBox {
+                                        padding: Theme.space-3;
+                                        alignment: start;
+                                        spacing: Theme.space-2;
+                                        HorizontalBox {
+                                            spacing: Theme.space-2;
+                                            Icon {
+                                                name: "folder";
+                                                size: 15px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            Text {
+                                                text: "对方目录";
+                                                font-size: Theme.font-small;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            if root.remote-loading : Text {
+                                                text: "读取中…";
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                            if !root.remote-loading && root.remote-summary != "" : Text {
+                                                text: root.remote-summary;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        if root.remote-loading : Text {
+                                            text: "正在读取对方共享目录…";
+                                            font-size: Theme.font-small;
+                                            color: Theme.text-muted;
+                                        }
+                                        if !root.remote-loading && root.remote-error != "" : Text {
+                                            text: root.remote-error;
+                                            font-size: Theme.font-small;
+                                            color: Theme.danger;
+                                            wrap: word-wrap;
+                                        }
+                                        if !root.remote-loading && root.remote-error == "" && root.remote-files.length == 0 : Text {
+                                            text: "对方目录为空";
+                                            font-size: Theme.font-small;
+                                            color: Theme.text-muted;
+                                        }
+                                        if !root.remote-loading && root.remote-error == "" && root.remote-files.length > 0 : ListView {
+                                            width: 100%;
+                                            height: min(240px, root.remote-files.length * 30px);
+                                            for row in root.remote-files : Rectangle {
+                                                height: 30px;
+                                                border-radius: Theme.radius-sm;
+                                                background: remote-touch.has-hover && row.is-dir ? Theme.surface-hover : transparent;
+                                                accessible-role: button;
+                                                accessible-label: row.name;
+                                                accessible-enabled: row.is-dir;
+                                                accessible-action-default => {
+                                                    if (row.is-dir) { root.toggle-remote-row(row.id); }
+                                                }
+
+                                                HorizontalBox {
+                                                    padding-left: Theme.space-1 + row.depth * 14px;
+                                                    padding-right: Theme.space-1;
+                                                    spacing: Theme.space-1;
+                                                    Text {
+                                                        width: 12px;
+                                                        text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Icon {
+                                                        name: row.is-dir ? "folder" : "file";
+                                                        size: 14px;
+                                                        color: row.is-dir ? Theme.text-secondary : Theme.text-muted;
+                                                    }
+                                                    Text {
+                                                        text: row.name;
+                                                        font-size: Theme.font-small;
+                                                        color: row.is-dir ? Theme.text : Theme.text-secondary;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: row.detail;
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                remote-touch := TouchArea {
+                                                    enabled: row.is-dir;
+                                                    clicked => {
+                                                        remote-focus.focus();
+                                                        root.toggle-remote-row(row.id);
+                                                    }
+                                                }
+                                                remote-focus := FocusScope {
+                                                    x: 0;
+                                                    y: 0;
+                                                    width: 0;
+                                                    height: 0;
+                                                    enabled: row.is-dir;
+                                                    key-pressed(event) => {
+                                                        if (row.is-dir && (event.text == Key.Space || event.text == Key.Return)) {
+                                                            root.toggle-remote-row(row.id);
+                                                            return accept;
+                                                        }
+                                                        return reject;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if root.remote-truncated : Text {
+                                            text: "仅显示前 5000 项；收起部分目录后再查看。";
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-muted;
+                                        }
                                     }
                                 }
 
