@@ -369,6 +369,8 @@ struct UiState {
     preview_filter: i32,
     /// 对方目录树的忽略过滤器：全部 / 已忽略。
     remote_filter: RemoteFilter,
+    /// 文件结构卡片是否展开；默认折叠，切换映射或离开详情时回到折叠。
+    remote_open: bool,
     /// Toast 自动消失时间。
     toast_until: Option<Instant>,
     /// 目录选择器当前路径；选中后写入 `mapping-root`。
@@ -724,6 +726,8 @@ fn wire_callbacks(
             st.selected_share = None;
             // 过滤器按目录重置，避免在“已忽略”视图下打开一个没有任何规则的新目录。
             st.remote_filter = RemoteFilter::All;
+            // 文件结构默认折叠：先显示标题与汇总，用户需要时再展开。
+            st.remote_open = false;
             window.set_tech_open(false);
             if let Some((peer, mode, root)) = st
                 .mappings
@@ -748,6 +752,17 @@ fn wire_callbacks(
             refresh_views(&window, &st, &select_models);
             request_remote_browse(&window, &handle, &mut st, &select_models, mapping_id);
         }
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let remote_open_models = models.clone();
+    window.on_toggle_remote_open(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        toggle_remote_open(&window, &mut st, &remote_open_models);
     });
 
     let weak = window.as_weak();
@@ -3445,6 +3460,7 @@ fn remote_tree_rows(
 
 /// 用当前状态刷新对方目录卡片；没有选中映射或状态不属于当前映射时清空。
 fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
+    window.set_remote_open(state.remote_open);
     window.set_remote_filter(state.remote_filter.index());
     window.set_remote_has_entries(false);
     window.set_remote_empty_text(state.remote_filter.empty_text().into());
@@ -3539,6 +3555,13 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
 fn clear_remote(window: &MainWindow, state: &mut UiState, models: &Models) {
     state.remote = None;
     state.pending_remote = None;
+    state.remote_open = false;
+    refresh_remote_view(window, state, models);
+}
+
+/// 文件结构卡片的展开 / 收起只改变面板可见性，不影响已拉取的清单。
+fn toggle_remote_open(window: &MainWindow, state: &mut UiState, models: &Models) {
+    state.remote_open = !state.remote_open;
     refresh_remote_view(window, state, models);
 }
 
@@ -6075,6 +6098,56 @@ mod tests {
         assert_eq!(h.models.remote_files.row_count(), 0);
         assert!(h.window.get_remote_has_entries());
         assert_eq!(h.window.get_remote_empty_text(), "没有已忽略的条目");
+    }
+
+    /// 文件结构卡片默认折叠：选中映射只显示标题与汇总，展开后树行仍在；
+    /// 离开目录详情时重新回到折叠。
+    #[test]
+    fn remote_panel_defaults_collapsed_and_toggles_without_dropping_rows() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+
+        let mapping = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![mapping.clone()]));
+        h.state.selected = Some(mapping.mapping_id);
+        h.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: mapping.mapping_id,
+            entries: vec![
+                RemoteFileView {
+                    path: PathBuf::from("docs"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("readme.txt"),
+                    kind: EntryKind::File,
+                    size: 12,
+                },
+            ],
+            error: None,
+        }));
+
+        assert!(!h.window.get_remote_open(), "选中映射后文件结构应默认折叠");
+        let rows = h.models.remote_files.row_count();
+        assert_eq!(rows, 2, "折叠只隐藏面板，清单仍已就绪");
+
+        toggle_remote_open(&h.window, &mut h.state, &h.models);
+        assert!(h.window.get_remote_open(), "点标题应展开文件结构");
+        assert_eq!(
+            h.models.remote_files.row_count(),
+            rows,
+            "展开 / 收起不重建清单"
+        );
+
+        toggle_remote_open(&h.window, &mut h.state, &h.models);
+        assert!(!h.window.get_remote_open());
+
+        h.state.remote_open = true;
+        refresh_remote_view(&h.window, &h.state, &h.models);
+        clear_remote(&h.window, &mut h.state, &h.models);
+        assert!(!h.window.get_remote_open(), "离开目录详情后回到折叠");
     }
 
     #[test]
