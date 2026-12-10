@@ -98,6 +98,33 @@ impl PullTarget {
         }
 
         let temp_dir = temp_dir(&root, mapping_id)?;
+        // 落盘靠同卷 `rename`：目标在根外的卷上时，等整文件传完才在替换处失败就是白传。
+        if let Some(error) = (VolumeCheck {
+            root: localsync_platform::volume_id(
+                &fs::symlink_metadata(&root).map_err(|source| io_error(&root, source))?,
+            ),
+            source: (
+                &canonical_parent,
+                localsync_platform::volume_id(
+                    &fs::symlink_metadata(&canonical_parent)
+                        .map_err(|source| io_error(&canonical_parent, source))?,
+                ),
+                "目标目录",
+            ),
+            base: (
+                &temp_dir,
+                localsync_platform::volume_id(
+                    &fs::symlink_metadata(&temp_dir)
+                        .map_err(|source| io_error(&temp_dir, source))?,
+                ),
+                "临时目录",
+            ),
+            action: "无法把文件写入目标路径",
+        })
+        .error()
+        {
+            return Err(error);
+        }
         let name = format!("{}{}", path_hash(path), TEMP_SUFFIX);
         let temp = temp_dir.join(name);
         let resume_len = match fs::symlink_metadata(&temp) {
@@ -469,6 +496,57 @@ fn validate_path(path: &PathBytes) -> Result<(), FsError> {
     Ok(())
 }
 
+/// 排除区（`.localsync`）的三种占位状态：文案要说明“为什么不行 / 怎么办”。
+pub(crate) const EXCLUDED_LINK_DETAIL: &str = "映射根下的 `.localsync` 是符号链接：同步工具要用这个目录保存回收站、冲突副本与拉取临时文件，\
+     不能重定向到别处。请先把它换回普通目录，再重试";
+/// 排除区被同名普通文件占位。
+pub(crate) const EXCLUDED_FILE_DETAIL: &str = "映射根下已有一个名为 `.localsync` 的文件：同步工具需要用它保存回收站、冲突副本与拉取临时文件。\
+     请把它改名或移走后重试";
+/// 排除区在另一个卷上（Unix 嵌套挂载点）。
+pub(crate) const EXCLUDED_VOLUME_DETAIL: &str = "映射根下的 `.localsync` 位于另一个卷（嵌套挂载点）：回收站与临时文件必须与映射根同卷，\
+     跨卷时不会退化或复制。请把这个挂载点移出共享目录";
+
+/// 检查 `.localsync` 可用：必须是普通目录（或尚不存在），且与映射根同卷。
+///
+/// `root_volume` 为 `None` 时跳过卷判定（Windows 没有卷标识；此时目录联接已在
+/// 符号链接分支被拒绝）。
+pub(crate) fn check_excluded_area(root: &Path, root_volume: Option<u64>) -> Result<(), FsError> {
+    let excluded = root.join(EXCLUDED_DIR);
+    let reject = |detail: &str| FsError::PathRejected {
+        path: excluded.display().to_string(),
+        detail: detail.to_owned(),
+    };
+    match fs::symlink_metadata(&excluded) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(reject(EXCLUDED_LINK_DETAIL)),
+        Ok(metadata) if !metadata.is_dir() => Err(reject(EXCLUDED_FILE_DETAIL)),
+        Ok(metadata) => {
+            let volume = localsync_platform::volume_id(&metadata);
+            if localsync_platform::volumes_differ(root_volume, volume) {
+                return Err(reject(EXCLUDED_VOLUME_DETAIL));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(io_error(&excluded, source)),
+    }
+}
+
+/// 选择本机目录时的预检：该目录里的 `.localsync` 能不能用。
+///
+/// 不存在的路径直接放过（创建共享 / 接受映射由后续流程校验存在性）；这里只负责
+/// 在用户**选定目录的那一刻**把布局问题说清楚，而不是等到第一次同步才失败。
+pub fn check_reserved_area(root: &Path) -> Result<(), FsError> {
+    let metadata = match fs::metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io_error(root, source)),
+    };
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    check_excluded_area(root, localsync_platform::volume_id(&metadata))
+}
+
 /// 逐段创建目录链；已存在的段必须是普通目录，绝不跟随符号链接。
 pub(crate) fn ensure_directories(root: &Path, relative: &Path) -> Result<(), FsError> {
     let mut current = root.to_path_buf();
@@ -514,20 +592,11 @@ pub(crate) fn ensure_directories(root: &Path, relative: &Path) -> Result<(), FsE
 /// `.localsync/tmp/<mapping_id>/`，排除区不会进入清单。
 fn temp_dir(root: &Path, mapping_id: MappingId) -> Result<PathBuf, FsError> {
     let excluded = root.join(EXCLUDED_DIR);
+    // 这里不传卷标识：拉取目标的跨卷判定由 `PullTarget::prepare` 统一做，
+    // 这里只负责把“排除区被文件 / 链接占位”说清楚。
+    check_excluded_area(root, None)?;
     match fs::symlink_metadata(&excluded) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(FsError::PathRejected {
-                path: excluded.display().to_string(),
-                detail: "排除区是符号链接".to_owned(),
-            });
-        }
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(FsError::PathRejected {
-                path: excluded.display().to_string(),
-                detail: "排除区不是目录".to_owned(),
-            });
-        }
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir(&excluded).map_err(|source| io_error(&excluded, source))?;
         }
@@ -613,6 +682,67 @@ fn io_error(path: &Path, source: std::io::Error) -> FsError {
     FsError::Io {
         path: path.display().to_string(),
         source,
+    }
+}
+
+/// 一次跨卷判定的输入。
+///
+/// 卷标识可以注入是刻意的：无特权测试造不出第二个卷，只能把判定逻辑单独抽出来测。
+/// 文案要说清"哪一侧在根外的卷上"，而不是笼统地说两句不同卷。
+pub(crate) struct VolumeCheck<'a> {
+    /// 映射根所在卷。
+    pub root: Option<u64>,
+    /// 被搬运的一侧：(路径, 卷标识, 文案里的叫法)。
+    pub source: (&'a Path, Option<u64>, &'a str),
+    /// 落点一侧：(路径, 卷标识, 文案里的叫法)。
+    pub base: (&'a Path, Option<u64>, &'a str),
+    /// 动作描述，例如「无法把条目移入回收站」。
+    pub action: &'a str,
+}
+
+impl VolumeCheck<'_> {
+    /// 同卷返回 `None`；否则返回指出具体哪一侧在根外卷上的错误。
+    pub(crate) fn error(self) -> Option<FsError> {
+        if !localsync_platform::volumes_differ(self.source.1, self.base.1) {
+            return None;
+        }
+        let source_outside = localsync_platform::volumes_differ(self.root, self.source.1);
+        let base_outside = localsync_platform::volumes_differ(self.root, self.base.1);
+        let (path, detail) = match (source_outside, base_outside) {
+            (true, true) => (
+                self.source.0,
+                format!(
+                    "{}：{}与{}分别位于映射根之外的不同卷：{} / {}。请先把这些挂载点移出共享目录；跨卷不做复制兜底",
+                    self.action,
+                    self.source.2,
+                    self.base.2,
+                    self.source.0.display(),
+                    self.base.0.display()
+                ),
+            ),
+            (false, true) => (
+                self.base.0,
+                format!(
+                    "{}：{}位于映射根之外的卷（嵌套挂载点）：{}。请把这个挂载点移出共享目录，或改回普通目录；跨卷不做复制兜底",
+                    self.action,
+                    self.base.2,
+                    self.base.0.display()
+                ),
+            ),
+            _ => (
+                self.source.0,
+                format!(
+                    "{}：{}位于映射根之外的卷（嵌套挂载点）：{}。请把它移出共享目录，或在本机加一条忽略规则；跨卷不做复制兜底",
+                    self.action,
+                    self.source.2,
+                    self.source.0.display()
+                ),
+            ),
+        };
+        Some(FsError::CrossDevice {
+            path: path.display().to_string(),
+            detail,
+        })
     }
 }
 
@@ -850,6 +980,111 @@ mod tests {
             .unwrap();
         assert_eq!(cleanup_stale_temps(&root).unwrap(), 1);
         assert!(!target.temp().exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn volume_check_names_the_side_outside_the_root_volume() {
+        let entry = Path::new("/maps/docs/mnt/a.bin");
+        let base = Path::new("/maps/docs/.localsync/trash");
+
+        let check = |root: Option<u64>, source: Option<u64>, base_volume: Option<u64>| {
+            VolumeCheck {
+                root,
+                source: (entry, source, "条目"),
+                base: (base, base_volume, "回收站"),
+                action: "无法把条目移入回收站",
+            }
+            .error()
+        };
+
+        assert!(check(Some(1), Some(1), Some(1)).is_none(), "同卷不报错");
+        assert!(
+            check(None, None, None).is_none(),
+            "Windows 无卷标识时一律不报错"
+        );
+
+        // 条目在根外的卷上：点名「条目」，并给出忽略规则这条处置方式。
+        match check(Some(1), Some(2), Some(1)) {
+            Some(FsError::CrossDevice { path, detail }) => {
+                assert_eq!(path, "/maps/docs/mnt/a.bin");
+                assert!(detail.contains("条目位于映射根之外的卷"), "{detail}");
+                assert!(detail.contains("忽略规则"), "{detail}");
+            }
+            other => panic!("期望 CrossDevice，得到 {other:?}"),
+        }
+
+        // `.localsync` 本身是挂载点：不能只怪条目，要点名保留区。
+        match check(Some(1), Some(1), Some(2)) {
+            Some(FsError::CrossDevice { path, detail }) => {
+                assert_eq!(path, "/maps/docs/.localsync/trash");
+                assert!(detail.contains("回收站位于映射根之外的卷"), "{detail}");
+                assert!(detail.contains("移出共享目录"), "{detail}");
+            }
+            other => panic!("期望 CrossDevice，得到 {other:?}"),
+        }
+
+        // 两侧都在根外的不同卷：两个路径都要点名，不能只说“不在同一卷”。
+        match check(Some(1), Some(2), Some(3)) {
+            Some(FsError::CrossDevice { detail, .. }) => {
+                assert!(detail.contains("分别位于映射根之外的不同卷"), "{detail}");
+                assert!(detail.contains("/maps/docs/mnt/a.bin"), "{detail}");
+                assert!(detail.contains("/maps/docs/.localsync/trash"), "{detail}");
+            }
+            other => panic!("期望 CrossDevice，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reserved_area_must_be_a_plain_directory() {
+        let root = temp_dir("reserved");
+
+        // 尚不存在：可以使用，用到时才创建。
+        assert!(check_reserved_area(&root).is_ok());
+
+        // 同名普通文件占位：说清它挡了什么、要怎么做。
+        fs::write(root.join(".localsync"), b"occupied").unwrap();
+        let text = check_reserved_area(&root).unwrap_err().to_string();
+        assert!(text.contains(".localsync"), "{text}");
+        assert!(text.contains("改名或移走"), "{text}");
+        fs::remove_file(root.join(".localsync")).unwrap();
+
+        // 普通目录：通过，子区照建。
+        fs::create_dir(root.join(".localsync")).unwrap();
+        assert!(check_reserved_area(&root).is_ok());
+        fs::create_dir_all(root.join(".localsync/trash/1")).unwrap();
+        assert!(check_reserved_area(&root).is_ok());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_area_rejects_a_symlinked_excluded_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("reserved-link");
+        let elsewhere = temp_dir("reserved-target");
+        symlink(&elsewhere, root.join(".localsync")).unwrap();
+
+        let text = check_reserved_area(&root).unwrap_err().to_string();
+        assert!(text.contains("符号链接"), "{text}");
+        assert!(text.contains("换回普通目录"), "{text}");
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(elsewhere).unwrap();
+    }
+
+    #[test]
+    fn pull_target_explains_a_blocked_localsync_area() {
+        let root = temp_dir("pull-blocked");
+        fs::write(root.join(".localsync"), b"occupied").unwrap();
+
+        let error = PullTarget::prepare(&root, mapping(), &path("a.bin")).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(".localsync"), "{text}");
+        assert!(text.contains("改名或移走"), "{text}");
 
         fs::remove_dir_all(root).unwrap();
     }

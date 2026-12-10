@@ -284,3 +284,32 @@ fn digest_changes_when_content_changes_even_if_size_same() {
     assert_ne!(first.digest, second.digest);
     assert_ne!(first.entries[0].hash, second.entries[0].hash);
 }
+
+#[test]
+fn a_single_volume_root_reports_no_other_volume_issue() {
+    let dir = TempDir::new("one-volume");
+    dir.write("a.txt", b"a");
+    dir.write("nested/b.txt", b"b");
+
+    let report = scan(dir.path(), &options(), None).unwrap();
+    assert!(report.complete);
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == localsync_fs::ScanIssueKind::OtherVolume),
+        "普通临时目录不会出现跨卷条目"
+    );
+}
+
+#[test]
+fn other_volume_issue_never_blocks_completeness() {
+    // 跨卷条目仍可读、可比较、可拉取：置 complete = false 会让一个无关挂载点
+    // 连带宽松模式一起失败。跨卷只在写回处（fs::trash）拒绝。
+    use localsync_fs::ScanIssueKind;
+    assert!(!ScanIssueKind::OtherVolume.blocks_completeness());
+    assert!(!ScanIssueKind::Symlink.blocks_completeness());
+    assert!(ScanIssueKind::Unreadable.blocks_completeness());
+    assert!(ScanIssueKind::UnsupportedType.blocks_completeness());
+    assert!(ScanIssueKind::Unrepresentable.blocks_completeness());
+}

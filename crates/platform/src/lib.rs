@@ -32,7 +32,9 @@ pub use roots::{
     root_bytes, root_from_bytes, root_key, roots_overlap,
 };
 pub use storage::{IdentityStore, KEY_FILE_NAME};
-pub use transfer::{atomic_replace, available_space, requires_windows_compat, set_mtime};
+pub use transfer::{
+    atomic_replace, available_space, requires_windows_compat, set_mtime, volume_id, volumes_differ,
+};
 pub use watch::{WATCH_FALLBACK_INTERVAL, Watcher, watch};
 pub use window::set_dark_title_bar;
 

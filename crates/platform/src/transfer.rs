@@ -7,7 +7,9 @@
 //! - Windows：`ReplaceFileW`，目标不存在或失败时退回
 //!   `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`；
 //! - mtime 用标准库 `File::set_modified`（底层 `utimensat` / `SetFileTime`）；
-//! - 剩余空间：Unix `statvfs`，Windows `GetDiskFreeSpaceExW`。
+//! - 剩余空间：Unix `statvfs`，Windows `GetDiskFreeSpaceExW`；
+//! - 卷归属：Unix 用 `st_dev`，Windows 不做判定（目录联接与卷挂载点与符号链接
+//!   同属 reparse point，已在扫描与回收站入口按"链接不跟随"拒绝）。
 
 use std::{
     fs,
@@ -69,6 +71,42 @@ pub fn available_space(path: &Path) -> Result<u64> {
     {
         let _ = path;
         Err(PlatformError::UnsupportedOs)
+    }
+}
+
+/// 元数据所属卷的标识；同一卷上的所有对象返回同一个值。
+///
+/// `None` 表示本平台无法或不需要区分卷：
+///
+/// - Unix 返回 `st_dev`；不同文件系统（含 bind mount、单独分区）必然不同；
+/// - Windows 返回 `None`。目录联接与卷挂载点带 `IO_REPARSE_TAG_MOUNT_POINT`，
+///   Rust 的 `symlink_metadata().file_type().is_symlink()` 对其返回 `true`，
+///   因此扫描（`fs::scan`）与回收站入口（`fs::trash`）已在更早的位置按
+///   "链接不跟随" 拒绝，不需要再比卷号。
+#[must_use]
+pub fn volume_id(metadata: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(metadata.dev())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// 两个卷标识是否属于不同的卷。
+///
+/// 只有两侧都拿得到标识且不相等才算跨卷；任一侧是 `None`（Windows）一律视为同卷，
+/// 不让平台能力差异把主路径变成失败。
+#[must_use]
+pub const fn volumes_differ(left: Option<u64>, right: Option<u64>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left != right,
+        _ => false,
     }
 }
 
@@ -258,6 +296,37 @@ mod tests {
     #[test]
     fn windows_compat_flag_matches_target() {
         assert_eq!(requires_windows_compat(), cfg!(windows));
+    }
+
+    #[test]
+    fn volumes_differ_only_reports_two_known_different_ids() {
+        assert!(!volumes_differ(Some(7), Some(7)));
+        assert!(!volumes_differ(None, Some(7)));
+        assert!(!volumes_differ(Some(7), None));
+        assert!(!volumes_differ(None, None));
+        assert!(volumes_differ(Some(7), Some(8)));
+    }
+
+    #[test]
+    fn volume_id_is_uniform_inside_one_directory() {
+        let dir = temp_dir("volume-id");
+        let file = dir.join("a.bin");
+        fs::write(&file, b"x").unwrap();
+
+        let directory_volume = volume_id(&fs::metadata(&dir).unwrap());
+        let file_volume = volume_id(&fs::metadata(&file).unwrap());
+        assert_eq!(directory_volume, file_volume);
+        assert!(!volumes_differ(directory_volume, file_volume));
+
+        #[cfg(unix)]
+        assert!(directory_volume.is_some(), "Unix 用 st_dev 判定卷归属");
+        #[cfg(windows)]
+        assert!(
+            directory_volume.is_none(),
+            "Windows 不做卷判定：目录联接 / 卷挂载点由符号链接拒绝覆盖"
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

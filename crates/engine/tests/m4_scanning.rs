@@ -613,3 +613,37 @@ fn normalized_path_variant_reuses_the_same_directory() {
     assert_eq!(engine.store().local_directories().unwrap().len(), 1);
     assert_eq!(share.root_path, dir.encoded());
 }
+
+#[test]
+fn choosing_a_directory_explains_a_blocked_localsync_area() {
+    let dir = TempDir::new("blocked-area");
+    dir.write("a.txt", b"kept");
+    dir.write(".localsync", b"not a directory");
+
+    let peer = DeviceId::from_bytes([2; 32]);
+    let mut engine = engine_for(peer);
+
+    // 创建共享：在用户选定目录的那一刻失败，并说明该怎么处理。
+    let text = engine
+        .create_share(dir.encoded(), "docs".to_owned())
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains(".localsync"), "{text}");
+    assert!(text.contains("改名或移走"), "{text}");
+
+    // 接受镜像同样在选目录时拒绝，而不是等到第一次同步 / 第一次删除。
+    let mirror = localsync_proto::MappingId::from_bytes([9; 16]);
+    let text = engine
+        .accept_mapping(mirror, dir.encoded(), SyncMode::Loose)
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains(".localsync"), "{text}");
+
+    // 换成普通目录后同样的操作照旧通过：预检只拦真正的布局问题。
+    fs::remove_file(dir.path.join(".localsync")).unwrap();
+    fs::create_dir(dir.path.join(".localsync")).unwrap();
+    let share = engine
+        .create_share(dir.encoded(), "docs".to_owned())
+        .unwrap();
+    assert_eq!(share.root_path, dir.encoded());
+}

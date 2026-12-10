@@ -10,6 +10,8 @@
 //! - **扫描必须完整**：任何读不了的目录 / 文件、无法表示的路径都记 issue 并置
 //!   `complete = false`；严格模式的删除决策只能基于 `complete = true` 的结果；
 //! - 符号链接不跟随、不进入清单；根下的 `.localsync/` 是排除区；
+//! - 位于另一个卷的目录（Unix 嵌套挂载点）只记一条问题，条目仍进清单：
+//!   拿掉它会被对端严格模式当成"源端不存在"而删掉对端副本（与忽略规则同一取舍）。
 //! - 折叠碰撞（同一归一化键下多条路径）整键报告；条目**保留在清单里**，由计划
 //!   标记 `PathCollision` 并跳过。绝不能悄悄从清单里删掉——对端的镜像模式会把
 //!   "源端没有"当成"本机独有"，从而误删自己的同名文件。
@@ -23,7 +25,7 @@ use std::{
 };
 
 use blake3::Hasher;
-use localsync_platform::encode_relative_path;
+use localsync_platform::{encode_relative_path, volume_id, volumes_differ};
 use localsync_proto::{
     Digest, EntryKind, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, ManifestEntry, PathBytes, PathKey,
     PathStyle,
@@ -55,6 +57,9 @@ pub enum FsError {
 
     #[error("路径被拒绝（{path}）：{detail}")]
     PathRejected { path: String, detail: String },
+
+    #[error("跨卷不支持（{path}）：{detail}")]
+    CrossDevice { path: String, detail: String },
 
     #[error("落盘前哈希校验失败：{path}")]
     DigestMismatch { path: String },
@@ -139,10 +144,16 @@ pub enum ScanIssueKind {
     UnsupportedType,
     /// 路径无法无损表示（超长、含控制字符、非法段）。
     Unrepresentable,
+    /// 位于映射根之外的卷（Unix 嵌套挂载点）：条目不跨卷搬运，但仍进清单。
+    OtherVolume,
 }
 
 impl ScanIssueKind {
     /// 是否代表"本机视图不完整"。
+    ///
+    /// `OtherVolume` 不算：它虽然不能入回收站，但条目本身可读、可比较、可拉取，
+    /// 若在这里置 `complete = false`，一个无关的挂载点会让整场同步（含宽松模式）
+    /// 失败。跨卷只在写回处（`fs::trash`）拒绝。
     #[must_use]
     pub const fn blocks_completeness(self) -> bool {
         matches!(
@@ -259,6 +270,7 @@ pub fn scan(
 
     let mut issues = Vec::new();
     let mut complete = true;
+    let root_volume = volume_id(&metadata);
     let mut entries: Vec<ManifestEntry> = Vec::new();
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
 
@@ -355,6 +367,17 @@ pub fn scan(
                     continue;
                 }
             };
+            // 跨卷目录（Unix bind mount / 单独分区）仍要被扫描：条目可读、可比较，
+            // 只是不能在删除 / 覆盖时 `rename` 进回收站。这里只记一条，不阻断完整性。
+            if file_type.is_dir() && volumes_differ(root_volume, volume_id(&metadata)) {
+                issues.push(ScanIssue {
+                    path: abs.clone(),
+                    kind: ScanIssueKind::OtherVolume,
+                    detail:
+                        "位于映射根之外的卷（嵌套挂载点）：不跨卷搬运，请移出共享目录或加入忽略规则"
+                            .to_owned(),
+                });
+            }
             let mtime_ns = match mtime_ns(&abs, &metadata) {
                 Ok(value) => value,
                 Err(error) => {

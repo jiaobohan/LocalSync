@@ -111,7 +111,7 @@ M4 的针对性回归：
 
 ```bash
 cargo test -p localsync-diff --offline                       # 判定矩阵 + 计划
-cargo test -p localsync-fs --offline                         # 扫描 / 缓存 / 碰撞 / 落盘原语
+cargo test -p localsync-fs --offline                         # 扫描 / 缓存 / 碰撞 / 落盘原语 / 跨卷拒绝
 cargo test -p localsync-engine --test m4_model --offline     # 模型对照 + 幂等 / 收敛
 cargo test -p localsync-engine --test m4_scanning --offline  # 代数 / 监听 / 真实清单
 ```
@@ -120,7 +120,7 @@ M5 的针对性回归：
 
 ```bash
 cargo test -p localsync-transport --test file_stream --offline    # 数据流 / 帧 / 背压 / 缓冲复用
-cargo test -p localsync-platform --offline                        # 原子替换 / mtime / 剩余空间
+cargo test -p localsync-platform --offline                        # 原子替换 / mtime / 剩余空间 / 卷标识
 cargo test -p localsync-engine --test m5_transfer --offline       # 端到端拉取 / 续传 / 断线
 cargo test -p localsync-engine --test m5_pipeline --offline       # 预取窗口 / 栅栏 / 失败后会话可复用
 cargo test -p localsync-engine --test m5_transfer --offline -- --ignored --nocapture

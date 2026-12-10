@@ -94,6 +94,21 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
   真实强杀仍是手工验收项（自动化只覆盖断连续传），不属于 T2 交付。
 - 新增注入点必须同时更新本表，并增加"崩溃后重跑可恢复"的测试；只加表不加测试视为未完成。
 
+### 跨卷（嵌套挂载点）的测试边界
+
+仓库内的测试必须能在无特权环境下跑：无法 `mount --bind`，也无法保证存在第二个卷。
+因此跨卷只测两层：
+
+- `platform`：`volumes_differ` 的纯判定（四个组合）与 `volume_id` 在同一目录内的一致性
+  （Unix 断言 `Some`，Windows 断言 `None`，固定"Windows 靠链接拒绝"这一取舍）；
+- `fs`：`VolumeCheck` 的“哪一侧在根外卷上”（条目 / 保留区 / 两侧）用注入的卷标识逐条断言；
+  `ScanIssueKind::OtherVolume` 不阻断完整性的表格；`.localsync` 三种占位（普通文件 / 符号链接 /
+  根外卷）的文案；同卷路径仍是移动 → 恢复的字节 roundtrip，且时间戳目录里只有元数据与结构；
+- `engine`：在带 `.localsync` 文件的目录上创建共享 / 接受镜像被拒绝，换成普通目录后通过。
+
+真实的嵌套挂载点只做真机手工验收（Debian `mount --bind` 一个目录到映射根下，
+确认预演 → 执行为 `Failed`、源文件不动、已入回收站的条目仍可撤销）。
+
 ## 五、恶意清单语料
 
 `localsync_testkit::corpus` 分两层：

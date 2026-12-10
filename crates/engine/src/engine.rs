@@ -23,7 +23,7 @@ use std::{
 use localsync_diff::{
     Baseline, CompareMode, ConflictChoice, IgnoreRules, MappingPlan, plan_mapping_with_ignores,
 };
-use localsync_fs::{ScanOptions, ScanReport, scan};
+use localsync_fs::{ScanOptions, ScanReport, check_reserved_area, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
     Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
@@ -933,6 +933,10 @@ impl Engine {
         local_root: &[u8],
         except_share: Option<i64>,
     ) -> Result<()> {
+        let root = platform::root_from_bytes(local_root)?;
+        // 选定目录的那一刻就解释 `.localsync` 的问题（同名文件 / 符号链接 / 根外卷），
+        // 而不是等到第一次同步才在写回收站或拉取临时文件时失败。
+        check_reserved_area(&root)?;
         let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
         for directory in self.store.local_directories()? {
             if Some(directory.directory_id) == except_share {
@@ -966,7 +970,10 @@ impl Engine {
         local_root: &[u8],
         except: Option<MappingId>,
     ) -> Result<()> {
-        let key = platform::root_key(&platform::root_from_bytes(local_root)?)?;
+        let root = platform::root_from_bytes(local_root)?;
+        // 同 `ensure_share_root_available`：选择目录时就把 `.localsync` 的问题说清楚。
+        check_reserved_area(&root)?;
+        let key = platform::root_key(&root)?;
         for directory in self.store.local_directories()? {
             let Some(path) = directory.local_path.as_ref() else {
                 continue;

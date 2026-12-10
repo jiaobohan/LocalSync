@@ -26,7 +26,11 @@ use std::{
 use localsync_platform as platform;
 use localsync_proto::{EntryKind, PathBytes, PathStyle};
 
-use crate::{FsError, scan::EXCLUDED_DIR, transfer::ensure_directories};
+use crate::{
+    FsError,
+    scan::EXCLUDED_DIR,
+    transfer::{VolumeCheck, check_excluded_area, ensure_directories},
+};
 
 /// 回收站目录名（`.localsync/` 下一层）。
 pub const TRASH_DIR: &str = "trash";
@@ -73,7 +77,7 @@ pub struct MovedEntry {
 /// 调用方必须先确认该条目属于"本机独有"或"覆盖前旧版"，并在成功后写
 /// `trash_index`。本函数不碰数据库。
 pub fn move_to_trash(root: &Path, path: &PathBytes, now_ms: i64) -> Result<MovedEntry, FsError> {
-    let root = canonical_root(root)?;
+    let (root, root_metadata) = canonical_root(root)?;
     let relative = platform::decode_relative_path(path)?;
     reject_excluded(&relative)?;
     let source = root.join(&relative);
@@ -92,7 +96,14 @@ pub fn move_to_trash(root: &Path, path: &PathBytes, now_ms: i64) -> Result<Moved
     } else {
         0
     };
-    let base = ensure_directory_area(&root, TRASH_DIR)?;
+    let base = ensure_directory_area(&root, &root_metadata, TRASH_DIR)?;
+    // 回收站靠同卷 `rename` 保存内容：跨卷时不能"复制一份"退化，只能拒绝。
+    ensure_same_volume(
+        &root_metadata,
+        (&source, &metadata, "条目"),
+        (&base, "回收站"),
+        "无法把条目移入回收站",
+    )?;
     let directory = create_unique_dir(&base, now_ms)?;
     let destination = directory.join(&relative);
     ensure_parent(&root, &destination)?;
@@ -126,7 +137,7 @@ pub fn move_to_trash(root: &Path, path: &PathBytes, now_ms: i64) -> Result<Moved
 /// 冲突归档不写 `trash_index`（规格只要求删除 / 覆盖进回收站）；文件名仍保留
 /// 原相对路径，便于人工找回。
 pub fn archive_conflict(root: &Path, path: &PathBytes, now_ms: i64) -> Result<PathBuf, FsError> {
-    let root = canonical_root(root)?;
+    let (root, root_metadata) = canonical_root(root)?;
     let relative = platform::decode_relative_path(path)?;
     reject_excluded(&relative)?;
     let source = root.join(&relative);
@@ -135,7 +146,13 @@ pub fn archive_conflict(root: &Path, path: &PathBytes, now_ms: i64) -> Result<Pa
         return Err(rejected(&source, "条目是符号链接，拒绝归档"));
     }
 
-    let base = ensure_directory_area(&root, CONFLICT_DIR)?;
+    let base = ensure_directory_area(&root, &root_metadata, CONFLICT_DIR)?;
+    ensure_same_volume(
+        &root_metadata,
+        (&source, &metadata, "条目"),
+        (&base, "冲突归档目录"),
+        "无法把本机版本归档到冲突目录",
+    )?;
     let directory = create_unique_dir(&base, now_ms)?;
     let destination = directory.join(&relative);
     ensure_parent(&root, &destination)?;
@@ -158,12 +175,12 @@ pub fn restore_from_trash(
     original_relative: &Path,
     trash_relative: &Path,
 ) -> Result<(), FsError> {
-    let root = canonical_root(root)?;
+    let (root, root_metadata) = canonical_root(root)?;
     ensure_normal(original_relative)?;
     reject_excluded(original_relative)?;
     ensure_trash_path(trash_relative)?;
 
-    ensure_directory_area(&root, TRASH_DIR)?;
+    ensure_directory_area(&root, &root_metadata, TRASH_DIR)?;
     let source = root.join(trash_relative);
     let target = root.join(original_relative);
 
@@ -186,6 +203,18 @@ pub fn restore_from_trash(
 
     let parent = original_relative.parent().unwrap_or_else(|| Path::new(""));
     ensure_directories(&root, parent)?;
+    // 恢复同样是一条 `rename`：目标所在卷必须与回收站副本一致。
+    let parent_path = if parent.as_os_str().is_empty() {
+        root.clone()
+    } else {
+        root.join(parent)
+    };
+    ensure_same_volume(
+        &root_metadata,
+        (&source, &metadata, "回收站副本"),
+        (&parent_path, "恢复目标所在目录"),
+        "无法把条目恢复回原路径",
+    )?;
     fs::rename(&source, &target).map_err(|source_error| FsError::Io {
         path: format!("{} → {}", source.display(), target.display()),
         source: source_error,
@@ -196,9 +225,9 @@ pub fn restore_from_trash(
 ///
 /// 调用方成功后再删除 `trash_index` 行；删除失败不得删行。
 pub fn remove_trash(root: &Path, trash_relative: &Path) -> Result<bool, FsError> {
-    let root = canonical_root(root)?;
+    let (root, root_metadata) = canonical_root(root)?;
     ensure_trash_path(trash_relative)?;
-    ensure_directory_area(&root, TRASH_DIR)?;
+    ensure_directory_area(&root, &root_metadata, TRASH_DIR)?;
     let source = root.join(trash_relative);
     let metadata = match fs::symlink_metadata(&source) {
         Ok(metadata) => metadata,
@@ -236,7 +265,7 @@ pub fn restore_available(root: &Path, original_relative: &Path, trash_relative: 
 /// 只读取带元数据的目录；损坏 / 旧版目录跳过，不影响其它条目。
 #[must_use = "回收站条目需要被索引或展示"]
 pub fn list_trash(root: &Path) -> Result<Vec<TrashItem>, FsError> {
-    let root = canonical_root(root)?;
+    let (root, _root_metadata) = canonical_root(root)?;
     let base = root.join(EXCLUDED_DIR).join(TRASH_DIR);
     let entries = match fs::read_dir(&base) {
         Ok(entries) => entries,
@@ -339,7 +368,7 @@ fn decode_trash_meta(bytes: &[u8]) -> Option<TrashMeta> {
     })
 }
 
-fn canonical_root(root: &Path) -> Result<PathBuf, FsError> {
+fn canonical_root(root: &Path) -> Result<(PathBuf, fs::Metadata), FsError> {
     let root = fs::canonicalize(root).map_err(|source| io_error(root, source))?;
     let metadata = fs::symlink_metadata(&root).map_err(|source| io_error(&root, source))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -347,14 +376,41 @@ fn canonical_root(root: &Path) -> Result<PathBuf, FsError> {
             path: root.display().to_string(),
         });
     }
-    Ok(root)
+    Ok((root, metadata))
 }
 
-/// 确认 `.localsync/<area>/` 存在且父目录链没有符号链接。
-fn ensure_directory_area(root: &Path, area: &str) -> Result<PathBuf, FsError> {
+/// 确认 `.localsync/<area>/` 存在且可以写入。
+///
+/// 先单独看排除区，是为了把"用户目录里已有一个叫 `.localsync` 的文件 / 链接"
+/// 变成一句能照着做的说明，而不是 `父路径不是目录` 这种内部术语。
+fn ensure_directory_area(
+    root: &Path,
+    root_metadata: &fs::Metadata,
+    area: &str,
+) -> Result<PathBuf, FsError> {
+    check_excluded_area(root, platform::volume_id(root_metadata))?;
     let relative = Path::new(EXCLUDED_DIR).join(area);
     ensure_directories(root, &relative)?;
     Ok(root.join(relative))
+}
+
+/// 源与落点必须同卷：回收站 / 冲突归档 / 恢复都只靠 `rename`，不存在复制兜底。
+fn ensure_same_volume(
+    root_metadata: &fs::Metadata,
+    source: (&Path, &fs::Metadata, &str),
+    base: (&Path, &str),
+    action: &str,
+) -> Result<(), FsError> {
+    let base_metadata =
+        fs::symlink_metadata(base.0).map_err(|source_error| io_error(base.0, source_error))?;
+    VolumeCheck {
+        root: platform::volume_id(root_metadata),
+        source: (source.0, platform::volume_id(source.1), source.2),
+        base: (base.0, platform::volume_id(&base_metadata), base.1),
+        action,
+    }
+    .error()
+    .map_or(Ok(()), Err)
 }
 
 /// 独占创建一个时间戳目录；同一毫秒内重复删除用 `-1`、`-2` 区分。
@@ -668,5 +724,51 @@ mod tests {
         root.write(".localsync/secret", b"x");
         assert!(move_to_trash(&root.0, &path(".localsync"), 1).is_err());
         assert!(archive_conflict(&root.0, &path(".localsync/secret"), 1).is_err());
+    }
+
+    #[test]
+    fn a_file_named_localsync_is_explained_at_move_time() {
+        let root = TempRoot::new("blocked-area");
+        root.write("a.txt", b"hello");
+        root.write(".localsync", b"occupied");
+
+        let text = move_to_trash(&root.0, &path("a.txt"), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains(".localsync"), "{text}");
+        assert!(
+            text.contains("改名或移走"),
+            "必须是能照做的说明，而不是父路径不是目录：{text}"
+        );
+    }
+
+    #[test]
+    fn same_volume_entries_keep_using_rename_only() {
+        // 同卷是唯一支持的情形：移动 → 恢复全程不碰字节，也不产生临时副本。
+        let root = TempRoot::new("same-volume");
+        root.write("nested/big.bin", b"0123456789");
+        let moved = move_to_trash(&root.0, &path("nested/big.bin"), 9_000).unwrap();
+        let trash_dir = root.0.join(&moved.trash_relative);
+        assert_eq!(fs::read(&trash_dir).unwrap(), b"0123456789");
+        // 时间戳目录里只有元数据与原路径结构：没有 `.part` 之类的复制暂存。
+        let trash_base = root.0.join(EXCLUDED_DIR).join(TRASH_DIR);
+        let timestamp_dirs: Vec<_> = fs::read_dir(&trash_base).unwrap().collect();
+        assert_eq!(timestamp_dirs.len(), 1, "一次移动只建一个时间戳目录");
+        let mut names: Vec<String> = fs::read_dir(timestamp_dirs[0].as_ref().unwrap().path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [TRASH_META_FILE.to_owned(), "nested".to_owned()],
+            "{names:?}"
+        );
+
+        restore_from_trash(&root.0, &moved.original_relative, &moved.trash_relative).unwrap();
+        assert_eq!(
+            fs::read(root.0.join("nested/big.bin")).unwrap(),
+            b"0123456789"
+        );
     }
 }

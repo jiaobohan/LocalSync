@@ -25,7 +25,7 @@ pub use scan::{
 };
 pub use transfer::{
     FileSink, MAX_FILE_BYTES, PullReceipt, PullTarget, STALE_TEMP_AGE, TEMP_DIR, TEMP_SUFFIX,
-    cleanup_stale_temps, ensure_directory, sync_replaced,
+    check_reserved_area, cleanup_stale_temps, ensure_directory, sync_replaced,
 };
 pub use trash::{
     CONFLICT_DIR, MovedEntry, TRASH_DIR, TRASH_META_FILE, TrashItem, archive_conflict, list_trash,
