@@ -34,7 +34,7 @@ use localsync_pairing::{
 use localsync_platform::{self as platform, IdentityStore};
 use localsync_proto::{
     Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, ManifestEntry,
-    MappingId, Msg, PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
+    MappingId, MappingsChanged, Msg, PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
 };
 use localsync_store::{NewDevice, Store, SyncStatus, TrustState};
 use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportError};
@@ -181,6 +181,14 @@ pub enum HostCommand {
     BrowseMapping {
         /// 映射。
         mapping_id: MappingId,
+    },
+    /// 界面当前正在查看的设备详情；`None` 表示已离开详情页。
+    ///
+    /// 对端映射变化时只在详情可见时立即拉取，不在看时只置过期标记，
+    /// 避免为不可见的列表变化触发源端全量扫描。
+    SetDetailPeer {
+        /// 可见的设备；`None` 表示离开详情。
+        peer: Option<DeviceId>,
     },
     /// 为一条关系新增 / 取消忽略规则。规则只在本机生效，不进入清单。
     SetIgnore {
@@ -850,6 +858,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT_DETAIL: &str = "连接超时：对端无响应，设备可能已离线";
 /// 只拿到冗余连接时，等待另一条（规范方向）连接的竞争窗口。
 const PAIR_RACE_WINDOW: Duration = Duration::from_millis(500);
+/// 共享 / 映射变更通知的去抖窗口：连续编辑只合并成一次对端拉取。
+const LISTING_NOTICE_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 竞争窗口到期、本机出站仍在拨号时的一次短宽限；避免为一条不会被接受的
 /// 出站连接等满 10 秒，同时给即将到达的拨号结果留出调度时间。
 const PAIR_DIAL_GRACE: Duration = Duration::from_millis(300);
@@ -866,6 +876,14 @@ struct Host {
     commands: mpsc::UnboundedReceiver<HostCommand>,
     gate: AttemptGate,
     prepared: Option<PreparedSync>,
+    /// 界面当前正在查看的设备详情；对端列表变化时决定是否立即拉取。
+    detail_peer: Option<DeviceId>,
+    /// 本条会话协商出的能力位；会话结束后回到空集。
+    session_caps: Capabilities,
+    /// 待发送的 `MappingsChanged` 最早发送时间（去抖）。
+    listing_notice_at: Option<Instant>,
+    /// 进入详情时的一次性补拉（对端不支持通知时兜底）。
+    refresh_requested: bool,
     pair_request_ttl: Duration,
     pending_pair: Option<PendingPair>,
     next_pending_id: u64,
@@ -939,6 +957,10 @@ impl Host {
             commands,
             gate: AttemptGate::default(),
             prepared: None,
+            detail_peer: None,
+            session_caps: Capabilities::NONE,
+            listing_notice_at: None,
+            refresh_requested: false,
             pair_request_ttl,
             pending_pair: None,
             next_pending_id: 1,
@@ -1069,6 +1091,7 @@ impl Host {
             | HostCommand::SyncCancel => {
                 self.error_detail("当前没有与对端的会话；请先连接");
             }
+            HostCommand::SetDetailPeer { peer } => self.set_detail_peer(peer, None),
             other => self.handle_local(other),
         }
     }
@@ -1284,6 +1307,7 @@ impl Host {
             | HostCommand::Pair { .. }
             | HostCommand::PairRespond { .. }
             | HostCommand::CancelPair
+            | HostCommand::SetDetailPeer { .. }
             | HostCommand::BrowseMapping { .. }
             | HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
@@ -1360,6 +1384,9 @@ impl Host {
     async fn run_connected(&mut self, session: Session, info: SessionInfo, outbound: bool) {
         let peer = info.peer_device_id;
         self.last_peer = Some(peer);
+        self.session_caps = info.capabilities;
+        self.listing_notice_at = None;
+        self.refresh_requested = false;
         self.emit(HostEvent::Connected(connection_view(
             &session, &info, true, outbound,
         )));
@@ -1381,6 +1408,10 @@ impl Host {
             ReconcileOutcome::Stop(stop) => self.finish_stop(&session, stop).await,
         };
         session.close();
+        self.session_caps = Capabilities::NONE;
+        self.listing_notice_at = None;
+        self.refresh_requested = false;
+        self.engine.clear_listing_flags();
         if let Some(prepared) = self.prepared.take() {
             self.engine.cancel_sync(&prepared);
         }
@@ -1412,27 +1443,50 @@ impl Host {
             Command(Option<HostCommand>),
             Message(std::result::Result<Msg, TransportError>),
             Inbound(Box<std::result::Result<Session, TransportError>>),
+            ListingNotice,
+            ListingRefresh,
+            ListingDeadline,
         }
 
         loop {
             let wake = if let Some(command) = self.deferred.pop_front() {
                 Wake::Command(Some(command))
+            } else if self.listing_notice_due() {
+                Wake::ListingNotice
+            } else if self.listing_refresh_due(session) {
+                Wake::ListingRefresh
             } else {
                 tokio::select! {
                     command = self.commands.recv() => Wake::Command(command),
                     // 传输层由独立任务读控制流；这里取消 future 不会丢半条帧。
                     message = session.recv_message() => Wake::Message(message),
                     accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+                    () = wait_until(self.listing_notice_at) => Wake::ListingDeadline,
                 }
             };
             match wake {
                 Wake::Command(None) => return Some("宿主已停止".to_owned()),
+                Wake::ListingNotice => {
+                    if let Some(stop) = self.send_listing_notice(session).await {
+                        return self.finish_stop(session, stop).await;
+                    }
+                }
+                Wake::ListingRefresh => {
+                    if let Some(stop) = self.refresh_mappings(session).await {
+                        return self.finish_stop(session, stop).await;
+                    }
+                }
+                // 去抖到期只是唤醒：下一轮循环顶部会发通知或发现已无待发送项。
+                Wake::ListingDeadline => {}
                 Wake::Command(Some(HostCommand::Shutdown)) => {
                     return self.finish_stop(session, SessionStop::Shutdown).await;
                 }
                 Wake::Command(Some(HostCommand::Disconnect)) => {
                     // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
                     return self.finish_stop(session, SessionStop::Disconnect).await;
+                }
+                Wake::Command(Some(HostCommand::SetDetailPeer { peer })) => {
+                    self.set_detail_peer(peer, Some(session));
                 }
                 Wake::Command(Some(HostCommand::BrowseMapping { mapping_id })) => {
                     if let Some(stop) = self.browse(session, mapping_id).await {
@@ -1462,7 +1516,10 @@ impl Host {
                 }
                 // 会话开始时已经取消待处理请求；这里只可能是界面迟到的重复回应。
                 Wake::Command(Some(HostCommand::PairRespond { .. } | HostCommand::CancelPair)) => {}
-                Wake::Command(Some(command)) => self.handle_local(command),
+                Wake::Command(Some(command)) => {
+                    self.handle_local(command);
+                    self.note_listing_dirty();
+                }
                 Wake::Message(result) => {
                     let control = match result {
                         Ok(message) => {
@@ -1531,6 +1588,108 @@ impl Host {
             SessionStop::Closed => Some("宿主已停止".to_owned()),
             SessionStop::PeerEnded => Some("对端结束会话".to_owned()),
             SessionStop::ConnectionLost => Some("连接断开".to_owned()),
+        }
+    }
+
+    /// 界面进入 / 离开设备详情。
+    ///
+    /// 进入详情时只有两种情况需要补拉：收到过对端变更事件（标记过期），
+    /// 或对端不支持 `MAPPINGS_NOTIFY`（旧版本不会通知，靠进入详情兜底）。
+    fn set_detail_peer(&mut self, peer: Option<DeviceId>, session: Option<&Session>) {
+        self.detail_peer = peer;
+        // 离开详情或换到另一台设备时，取消为上一台设备排队的补拉。
+        self.refresh_requested = false;
+        let (Some(peer), Some(session)) = (peer, session) else {
+            return;
+        };
+        if session.peer_device_id() == peer
+            && !self.session_caps.contains(Capabilities::MAPPINGS_NOTIFY)
+        {
+            self.refresh_requested = true;
+        }
+    }
+
+    /// 去抖窗口已到：取走本端变更标记并告知对端。
+    fn listing_notice_due(&self) -> bool {
+        self.listing_notice_at
+            .is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// 是否需要在本轮循环刷新对端列表。
+    fn listing_refresh_due(&self, session: &Session) -> bool {
+        let peer = session.peer_device_id();
+        self.refresh_requested
+            || (self.engine.peer_listing_stale() && self.detail_peer == Some(peer))
+    }
+
+    /// 本端共享 / 映射变更后启动去抖计时；对端不支持通知时直接丢弃标记。
+    fn note_listing_dirty(&mut self) {
+        if !self.engine.listing_dirty() {
+            return;
+        }
+        if !self.session_caps.contains(Capabilities::MAPPINGS_NOTIFY) {
+            // 旧对端不会用这条事件：丢弃标记，等它下一次对账时自然看到。
+            let _ = self.engine.take_listing_dirty();
+            return;
+        }
+        self.listing_notice_at
+            .get_or_insert_with(|| Instant::now() + LISTING_NOTICE_DEBOUNCE);
+    }
+
+    /// 发送 `MappingsChanged`；失败按连接结束处理。
+    async fn send_listing_notice(&mut self, session: &Session) -> Option<SessionStop> {
+        self.listing_notice_at = None;
+        if !self.engine.take_listing_dirty() {
+            return None;
+        }
+        if !self.session_caps.contains(Capabilities::MAPPINGS_NOTIFY) {
+            return None;
+        }
+        let outcome = {
+            let commands = &mut self.commands;
+            let deferred = &mut self.deferred;
+            await_urgent(
+                session.send_message(&Msg::MappingsChanged(MappingsChanged)),
+                commands,
+                deferred,
+            )
+            .await
+        };
+        match outcome {
+            Urgent::Done(Ok(())) => None,
+            Urgent::Done(Err(error)) => {
+                self.error(&error);
+                Some(SessionStop::ConnectionLost)
+            }
+            Urgent::Disconnect => Some(SessionStop::Disconnect),
+            Urgent::Shutdown => Some(SessionStop::Shutdown),
+            Urgent::Closed => Some(SessionStop::Closed),
+        }
+    }
+
+    /// 会话内重新拉取对端列表；失败只在非预期结束时中止会话。
+    async fn refresh_mappings(&mut self, session: &Session) -> Option<SessionStop> {
+        self.refresh_requested = false;
+        let outcome = {
+            let commands = &mut self.commands;
+            let deferred = &mut self.deferred;
+            await_urgent(self.engine.refresh_listing(session), commands, deferred).await
+        };
+        match outcome {
+            Urgent::Done(Ok(_change)) => {
+                self.emit_mappings();
+                None
+            }
+            Urgent::Done(Err(error)) if is_expected_session_end(&error) => {
+                Some(expected_end_stop(&error))
+            }
+            Urgent::Done(Err(error)) => {
+                self.error(&error);
+                None
+            }
+            Urgent::Disconnect => Some(SessionStop::Disconnect),
+            Urgent::Shutdown => Some(SessionStop::Shutdown),
+            Urgent::Closed => Some(SessionStop::Closed),
         }
     }
 
@@ -2485,6 +2644,7 @@ fn host_capabilities() -> Capabilities {
         .union(Capabilities::RESUME_OFFSET)
         .union(Capabilities::DIRTY_HINTS)
         .union(Capabilities::PIPELINED_TRANSFER)
+        .union(Capabilities::MAPPINGS_NOTIFY)
 }
 
 fn encode_root(root: &Path) -> Result<Vec<u8>> {

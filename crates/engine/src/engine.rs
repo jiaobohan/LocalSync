@@ -136,6 +136,10 @@ pub struct Engine {
     clock: SharedClock,
     /// 持久化边界故障注入点；生产为空钩子。
     hooks: Arc<dyn EngineHooks>,
+    /// 本端发布的映射集合 / 名称 / 授权状态已变化，等待告知在线对端。
+    listing_dirty: bool,
+    /// 收到对端 `MappingsChanged`：对端列表可能已过期，空闲点重新拉取。
+    peer_listing_stale: bool,
 }
 
 impl fmt::Debug for Engine {
@@ -163,6 +167,8 @@ impl Engine {
             temp_cleanup: HashMap::new(),
             clock: Arc::new(SystemClock),
             hooks: Arc::new(NoHooks),
+            listing_dirty: false,
+            peer_listing_stale: false,
         }
     }
 
@@ -189,6 +195,8 @@ impl Engine {
             temp_cleanup: HashMap::new(),
             clock: Arc::new(SystemClock),
             hooks: Arc::new(NoHooks),
+            listing_dirty: false,
+            peer_listing_stale: false,
         }
     }
 
@@ -378,6 +386,7 @@ impl Engine {
                 self.store
                     .add_share_mapping(share.share_id, peer, mapping_id, self.now_ms())?;
             self.ensure_share_mappings()?;
+            self.note_listing_dirty();
             return Ok(record);
         }
         self.ensure_share_root_available(&local_root, None)?;
@@ -397,6 +406,7 @@ impl Engine {
         let name = self.default_share_name(&local_root)?;
         self.store
             .create_share(&local_root, &name, &mappings, self.now_ms())?;
+        self.note_listing_dirty();
         self.store
             .mapping(target_id)?
             .ok_or(EngineError::UnknownMapping(target_id))
@@ -412,9 +422,11 @@ impl Engine {
         for peer in peers {
             mappings.push((peer, generate_mapping_id()?));
         }
-        Ok(self
+        let share = self
             .store
-            .create_share(&local_root, &name, &mappings, self.now_ms())?)
+            .create_share(&local_root, &name, &mappings, self.now_ms())?;
+        self.note_listing_dirty();
+        Ok(share)
     }
 
     /// 本地共享项目列表。
@@ -460,6 +472,9 @@ impl Engine {
                 }
             }
         }
+        if created > 0 {
+            self.note_listing_dirty();
+        }
         Ok(created)
     }
 
@@ -499,6 +514,7 @@ impl Engine {
         if root_changed {
             self.clear_directory_state(share_id);
         }
+        self.note_listing_dirty();
         Ok(share)
     }
 
@@ -510,12 +526,15 @@ impl Engine {
         }
         self.store.delete_share(share_id, self.now_ms())?;
         self.clear_directory_state(share_id);
+        self.note_listing_dirty();
         Ok(())
     }
 
     /// 暂停共享：撤销全部对端授权，保留映射供对端看到降级状态。
     pub fn revoke_share(&mut self, share_id: i64) -> Result<()> {
-        Ok(self.store.revoke_share(share_id, self.now_ms())?)
+        self.store.revoke_share(share_id, self.now_ms())?;
+        self.note_listing_dirty();
+        Ok(())
     }
 
     /// 接受镜像映射。
@@ -578,9 +597,13 @@ impl Engine {
         if let Some(share_id) = record.share_id {
             return self.delete_share(share_id);
         }
+        let created = record.is_created();
         let directory = record.local_directory_id;
         self.clear_mapping_state(mapping_id);
         self.store.delete_mapping(mapping_id, self.now_ms())?;
+        if created {
+            self.note_listing_dirty();
+        }
         if let Some(directory) = directory {
             self.clear_directory_state(directory);
         }
@@ -597,7 +620,12 @@ impl Engine {
         if let Some(share_id) = record.share_id {
             return self.revoke_share(share_id);
         }
-        Ok(self.store.revoke_mapping_grant(mapping_id, self.now_ms())?)
+        let created = record.is_created();
+        self.store.revoke_mapping_grant(mapping_id, self.now_ms())?;
+        if created {
+            self.note_listing_dirty();
+        }
+        Ok(())
     }
 
     fn clear_mapping_state(&mut self, mapping_id: MappingId) {
@@ -1246,10 +1274,79 @@ impl Engine {
         Ok(self.store.apply_listing(peer, listing, self.now_ms())?)
     }
 
+    /// 本端对外可见的映射列表已变化（集合 / 名称 / 授权状态）。
+    ///
+    /// 只置脏标记，不在变更点发消息：宿主在命令处理完后统一去抖发送，
+    /// 避免连续编辑共享目录时产生多次对账。
+    fn note_listing_dirty(&mut self) {
+        self.listing_dirty = true;
+    }
+
+    /// 是否有待告知对端的列表变更（不清除标记）。
+    #[must_use]
+    pub fn listing_dirty(&self) -> bool {
+        self.listing_dirty
+    }
+
+    /// 取走“待告知对端”标记。
+    pub fn take_listing_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.listing_dirty)
+    }
+
+    /// 对端列表是否可能已过期（收到过 `MappingsChanged`）。
+    #[must_use]
+    pub fn peer_listing_stale(&self) -> bool {
+        self.peer_listing_stale
+    }
+
+    /// 收到对端列表变更事件；事件可随时到达，不占请求槽。
+    pub(crate) fn note_peer_listing_stale(&mut self) {
+        self.peer_listing_stale = true;
+    }
+
+    /// 会话结束 / 新会话开始时丢弃上一轮的列表状态。
+    pub(crate) fn clear_listing_flags(&mut self) {
+        self.listing_dirty = false;
+        self.peer_listing_stale = false;
+    }
+
     /// 建立会话后的对账：双方对称发送 `MappingsGet`，各自回列表。
     ///
     /// 两个条件都满足才返回：本端收到列表、本端已回复对端的列表请求。
     pub async fn reconcile(&mut self, session: &Session) -> Result<localsync_store::ListingChange> {
+        // 本轮完整列表会覆盖两侧的变更，先清掉上一轮遗留的标记。
+        self.clear_listing_flags();
+        self.exchange_listing(session, true).await
+    }
+
+    /// 会话内按需重新对账（由对端 `MappingsChanged` 或进入设备详情触发）。
+    ///
+    /// 与 [`Self::reconcile`] 共用接收循环，对端同时发起对账时也能正常完成。
+    /// 若本轮有镜像进入缺失计数，再拉一轮：完整列表连续两次缺失才删除，
+    /// 让删除 / 暂停在同一会话内收敛，而不必等下一次连接。
+    pub async fn refresh_listing(
+        &mut self,
+        session: &Session,
+    ) -> Result<localsync_store::ListingChange> {
+        // 以本次请求为界：请求之后到达的事件才代表可能更新的变更。
+        self.peer_listing_stale = false;
+        let mut change = self.exchange_listing(session, false).await?;
+        if change.missing > 0 {
+            change = self.exchange_listing(session, false).await?;
+        }
+        Ok(change)
+    }
+
+    /// 发 `MappingsGet`、收一轮 `MappingsListing`，期间照常应答对端请求。
+    ///
+    /// `require_served_get` 只用于会话建立时的对称对账：必须确认本端已回复
+    /// 对端的列表请求才能进入服务阶段。会话内刷新只要拿到列表即可，迟到的
+    /// 对端请求由宿主后续的 `serve_message` 处理。
+    async fn exchange_listing(
+        &mut self,
+        session: &Session,
+        require_served_get: bool,
+    ) -> Result<localsync_store::ListingChange> {
         let peer = session.peer_device_id();
         session.send_message(&Msg::MappingsGet(MappingsGet)).await?;
 
@@ -1273,9 +1370,23 @@ impl Engine {
                     session.send_message(&Msg::MappingsListing(listing)).await?;
                     served_get = true;
                 }
+                Msg::MappingsChanged(_) => {
+                    // 事件在列表之前到达：该轮快照已包含这次变更；在列表之后
+                    // 到达才说明还有一份更新的列表要拉。
+                    if got_listing {
+                        self.peer_listing_stale = true;
+                    }
+                }
+                // 刷新与对端正在进行的预演 / 拉取可以交错：等待列表期间照常
+                // 服务对方的请求，不能把对端在途的请求当成协议错误。
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
                 }
+                Msg::FileOpen(open) => {
+                    self.serve_file(session, open).await?;
+                }
+                // 流水线拉取的水位事件：不占请求槽，也不是本轮列表的响应。
+                Msg::FileDone(_) | Msg::FileAbort(_) => {}
                 Msg::Fault(fault) => {
                     return Err(EngineError::PeerFault {
                         code: fault.code,
@@ -1287,13 +1398,13 @@ impl Engine {
                 }
                 other => {
                     return Err(EngineError::Protocol(format!(
-                        "对账阶段收到 {}",
+                        "等待映射列表时收到 {}",
                         other.kind()
                     )));
                 }
             }
 
-            if got_listing && served_get {
+            if got_listing && (!require_served_get || served_get) {
                 return Ok(change);
             }
         }
@@ -1337,6 +1448,11 @@ impl Engine {
             // 发 `FileOpen`，源端不再逐文件阻塞等待确认。落盘成败由拉取方自己校验，
             // 源端只需要不把它们当成"意外的响应"。
             Msg::FileDone(_) | Msg::FileAbort(_) => Ok(ServeControl::Continue),
+            // 事件：对端刚修改了共享 / 映射，不占请求槽；空闲点由宿主重新拉列表。
+            Msg::MappingsChanged(_) => {
+                self.peer_listing_stale = true;
+                Ok(ServeControl::Continue)
+            }
             Msg::Bye(_) => Ok(ServeControl::Closed),
             Msg::Fault(fault) => Err(EngineError::PeerFault {
                 code: fault.code,
@@ -1494,6 +1610,10 @@ impl Engine {
                     let listing = self.build_listing(session.peer_device_id())?;
                     session.send_message(&Msg::MappingsListing(listing)).await?;
                 }
+                Msg::MappingsChanged(_) => {
+                    // 事件可随时到达：记下过期，等本次清单 / 传输结束再刷新。
+                    self.peer_listing_stale = true;
+                }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
                 }
@@ -1558,6 +1678,9 @@ impl Engine {
                 Msg::MappingsGet(_) => {
                     let listing = self.build_listing(session.peer_device_id())?;
                     session.send_message(&Msg::MappingsListing(listing)).await?;
+                }
+                Msg::MappingsChanged(_) => {
+                    self.peer_listing_stale = true;
                 }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;

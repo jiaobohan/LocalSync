@@ -297,13 +297,14 @@ mod tests {
                 generation: 4,
                 paths: vec![path("a/b.txt"), path("c")],
             }),
+            Msg::MappingsChanged(MappingsChanged),
         ]
     }
 
     #[test]
     fn every_variant_roundtrips_through_a_frame() {
         let all = samples();
-        assert_eq!(all.len(), 16, "消息表应有 16 个变体");
+        assert_eq!(all.len(), 17, "消息表应有 17 个变体");
 
         for msg in &all {
             let frame = encode_frame(msg).unwrap();

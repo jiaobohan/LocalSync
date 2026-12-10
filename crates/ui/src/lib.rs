@@ -202,7 +202,16 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 let Ok(event) = host.borrow_mut().try_next_event() else {
                     break;
                 };
+                // 映射列表实时化后，对端删除共享会让当前预演结果失去依据：UI 清理
+                // 视图的同时必须释放引擎里的预演 / 严格租约。
+                let was_previewing = matches!(&event, HostEvent::Mappings(_)) && {
+                    let st = state.borrow();
+                    st.preview.is_some() && !st.syncing
+                };
                 apply_event(&window, &mut state.borrow_mut(), &models, event);
+                if was_previewing && state.borrow().preview.is_none() {
+                    let _ = host.borrow().send(HostCommand::SyncCancel);
+                }
             }
             let auto_connect = state.borrow_mut().pending_auto_connect.take();
             if let Some(target) = auto_connect {
@@ -647,6 +656,16 @@ fn wire_callbacks(
             return;
         }
         window.set_tab(index);
+        // 详情页只在设备页签可见：离开时通知宿主停止即时刷新，回来时恢复。
+        if index != 0 {
+            let _ = handle
+                .borrow()
+                .send(HostCommand::SetDetailPeer { peer: None });
+        } else if let Some(peer) = shared.borrow().selected_device {
+            let _ = handle
+                .borrow()
+                .send(HostCommand::SetDetailPeer { peer: Some(peer) });
+        }
         // 预演属于设备详情（页签 0）；离开该页签即释放预演 / 严格方向租约。
         if index != 0 {
             let mut st = shared.borrow_mut();
@@ -686,6 +705,9 @@ fn wire_callbacks(
         window.set_tab(0);
         window.set_tech_open(false);
         refresh_views(&window, &st, &device_models);
+        let _ = handle.borrow().send(HostCommand::SetDetailPeer {
+            peer: Some(device_id),
+        });
     });
 
     let weak = window.as_weak();
@@ -2613,6 +2635,9 @@ fn leave_device_detail_with_host(
     models: &Models,
 ) {
     let mut st = state.borrow_mut();
+    let _ = host
+        .borrow()
+        .send(HostCommand::SetDetailPeer { peer: None });
     if leave_device_detail(window, &mut st, models) {
         let _ = host.borrow().send(HostCommand::SyncCancel);
     }
@@ -6209,6 +6234,33 @@ mod tests {
         assert!(!h.window.get_peer_online());
         assert!(!h.window.get_peer_connected());
         assert_eq!(h.models.mappings.row_count(), 1);
+    }
+
+    #[test]
+    fn mappings_event_adds_remote_row_without_reconnect() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        h.apply(HostEvent::Mappings(Vec::new()));
+        h.apply(connected_event(0xab, "laptop"));
+        h.open_device(DeviceId::from_bytes([0xab; 32]));
+        assert_eq!(h.models.mappings.row_count(), 0);
+
+        // 会话内收到新列表（对端新增共享）：详情列表直接多一行，不需要重连。
+        let added = mapping(0x03, 0xab, false, false, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![added.clone()]));
+        assert_eq!(h.models.mappings.row_count(), 1);
+        let row = h.models.mappings.row_data(0).unwrap();
+        assert_eq!(row.id, added.mapping_id.to_hex());
+        assert_eq!(row.title, "docs");
+        assert_eq!(h.window.get_peer_mapping_count(), 1);
+
+        // 对端删除：新列表到达后行消失，详情不留悬挂选择。
+        h.state.selected = Some(added.mapping_id);
+        h.apply(HostEvent::Mappings(Vec::new()));
+        assert_eq!(h.models.mappings.row_count(), 0);
+        assert_eq!(h.state.selected, None);
     }
 
     #[test]

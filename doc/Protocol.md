@@ -66,6 +66,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 4 | `FILE_ID` | 否 | 清单携带 `file_id`（二期，v1 恒 0） | 二期 |
 | 5 | `CHUNKED_HASH` | 否 | 二期分块哈希（v1 恒 0） | 二期 |
 | 6 | `PIPELINED_TRANSFER` | 否 | 拉取方可连续发多条 `FileOpen` 再逐条消费，源端不再逐文件等 `FileDone` | M5 |
+| 7 | `MAPPINGS_NOTIFY` | 否 | 支持 `MappingsChanged` 事件：共享 / 映射变更后通知对端重新对账 | M7ab |
 
 规则：
 
@@ -124,6 +125,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 14 | `FileAbort` | 事件 | `code: FaultCode`、`detail: String` | M5 |
 | 15 | `ChangesHint` | 事件 | `mapping_id`、`generation: u64`、`paths: Vec<PathBytes>`（≤1024 条） | M4 |
 | 16 | `PairConfirm` | 事件 | `code_hash: Digest`（短码的 BLAKE3，不是短码本身） | M2 |
+| 17 | `MappingsChanged` | 事件 | 无 | M7ab |
 
 `MappingInfo`：
 
@@ -152,10 +154,22 @@ A: 读 HelloAck     B: 读 HelloAck
 请求与响应：
 
 - 同一方向上同时最多一个未完成请求；`MappingsListing`、`Manifest*`、`FileAccept` 等响应必须与当前请求匹配；
-- `Fault` / `Bye` / `ChangesHint` / `PairConfirm` 是事件，可随时到达，不占用请求槽；
+- `Fault` / `Bye` / `ChangesHint` / `PairConfirm` / `MappingsChanged` 是事件，可随时到达，不占用请求槽；接收方的每个等待响应的循环都必须消费它们而不当成响应；
 - 收到不属于当前请求的响应视为协议错误，立即断连；
 - 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表；
 - 本地共享目录（`shares`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射。
+
+### 会话内变更通知（M7ab）
+
+`MappingsChanged` 只表达“本端发布的映射集合、展示名或授权状态变了”，不携带快照，也不改变请求 / 响应槽：
+
+- 发送方在同事务提交之后发送，且只在双方都声明 `MAPPINGS_NOTIFY` 时发送；旧对端收不到通知，变更仍在下一轮会话对账时到达；
+- 连续变更由发送方去抖合并（同一窗口只发一条），避免一次批量编辑触发多次对账；
+- 接收方收到后只置“对端列表过期”标记，在自身空闲点（没有未完成的请求 / 服务，不在预演或传输中）发 `MappingsGet` 并按本节规则应用完整列表；事件出现在任何等待响应的循环里都不得当成响应；
+- 刷新请求本身也可能落在对端正在拉取 / 预演的中间：对端在等待自己的响应时照常回 `MappingsListing`，刷新方在等待列表时照常服务对端的 `ManifestOpen` / `FileOpen` 与流水线水位事件；这允许一次 `MappingsGet` 与对端的清单 / 文件序列交错，但请求槽仍是一问一答，不引入请求 ID；
+- 接收方只在设备详情可见时立即拉取，不可见时延迟到进入详情再拉，避免为不可见的列表变化触发源端扫描；
+- 刷新同样遵循“连续两次完整列表缺失才删除”：一轮刷新使镜像进入缺失计数时，立即再拉一轮，让删除 / 暂停在同一会话内收敛；
+- 会话内刷新只读元数据，不写本机目标目录、不改变基线，也不进入同步计划。
 
 **协议里没有"写入对方目录"的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
 

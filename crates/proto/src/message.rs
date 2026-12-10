@@ -267,6 +267,13 @@ pub struct MappingsListing {
     pub mappings: Vec<MappingInfo>,
 }
 
+/// 本端发布的映射集合、展示名或授权状态已变化（事件，无载荷）。
+///
+/// 接收方在空闲点重新发 `MappingsGet` 拉取完整列表；通知本身不携带快照，
+/// 也不占用请求 / 响应槽（见 `doc/Protocol.md`「映射发现与对账」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MappingsChanged;
+
 /// 请求清单，可带上次已知的代数与摘要以跳过交换。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestOpen {
@@ -422,6 +429,8 @@ pub enum Msg {
     ChangesHint(ChangesHint),
     /// tag 16：配对确认。
     PairConfirm(PairConfirm),
+    /// tag 17：本端映射列表已变化（事件）。
+    MappingsChanged(MappingsChanged),
 }
 
 impl Msg {
@@ -446,6 +455,7 @@ impl Msg {
             Self::FileAbort(_) => "FileAbort",
             Self::ChangesHint(_) => "ChangesHint",
             Self::PairConfirm(_) => "PairConfirm",
+            Self::MappingsChanged(_) => "MappingsChanged",
         }
     }
 

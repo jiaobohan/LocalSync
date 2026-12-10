@@ -2093,3 +2093,318 @@ async fn shutdown_reports_terminal_event() {
     drop(handle);
     let _ = fs::remove_dir_all(&data);
 }
+
+/// 会话已建立、界面正看着对端详情：新增共享目录不重连也能到达对端。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_added_mid_session_reaches_peer_without_reconnect() {
+    let a_data = temp_dir("live-share-a");
+    let b_data = temp_dir("live-share-b");
+    let a_root = temp_dir("live-share-root");
+    fs::write(a_root.join("readme.txt"), b"hello").unwrap();
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    // B 拨号 A，并停在 A 的设备详情（对端列表变化时立即拉取）。
+    connect(&mut b, a.listen_addr()).await;
+    b.send(HostCommand::SetDetailPeer {
+        peer: Some(a.device_id()),
+    });
+    wait_for(
+        &mut b,
+        "B 对账完成",
+        |event| matches!(event, HostEvent::Mappings(list) if list.is_empty()),
+    )
+    .await;
+
+    a.send(HostCommand::CreateShare {
+        root: a_root.clone(),
+        name: "现场共享".to_owned(),
+    });
+
+    let event = wait_for(&mut b, "B 收到会话内新增的共享", |event| {
+        matches!(
+            event,
+            HostEvent::Mappings(list)
+                if list.iter().any(|mapping| mapping.peer == a.device_id()
+                    && !mapping.created_locally
+                    && mapping.name == "现场共享")
+        )
+    })
+    .await;
+    let HostEvent::Mappings(list) = event else {
+        unreachable!();
+    };
+    let mapping = list
+        .iter()
+        .find(|mapping| mapping.peer == a.device_id())
+        .expect("B 应看到 A 新增的共享");
+    assert!(!mapping.accepted, "首次看到时仍是待选择本机目录");
+
+    drop(a);
+    drop(b);
+    for dir in [&a_data, &b_data, &a_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// 界面不在详情页时通知只置过期标记，不触发源端扫描；进入详情才拉取。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listing_change_is_pulled_lazily_when_detail_opens() {
+    let a_data = temp_dir("lazy-share-a");
+    let b_data = temp_dir("lazy-share-b");
+    let a_root = temp_dir("lazy-share-root");
+    fs::write(a_root.join("note.txt"), b"lazy").unwrap();
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 对账完成", |event| {
+        matches!(event, HostEvent::Mappings(_))
+    })
+    .await;
+
+    // A 变更共享；B 不在详情页，只记过期，不应发出映射事件。
+    a.send(HostCommand::CreateShare {
+        root: a_root.clone(),
+        name: "后台共享".to_owned(),
+    });
+    let unexpected = tokio::time::timeout(Duration::from_millis(1200), b.next_event()).await;
+    assert!(
+        unexpected.is_err(),
+        "详情不可见时不应立即拉取对端列表，实际事件：{:?}",
+        unexpected.ok().flatten()
+    );
+
+    // 进入详情：一次补拉把会话内的变更取回来。
+    b.send(HostCommand::SetDetailPeer {
+        peer: Some(a.device_id()),
+    });
+    wait_for(&mut b, "进入详情后的补拉", |event| {
+        matches!(
+            event,
+            HostEvent::Mappings(list)
+                if list.iter().any(|mapping| mapping.peer == a.device_id() && mapping.name == "后台共享")
+        )
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    for dir in [&a_data, &b_data, &a_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// 对端删除共享：同一会话内连续两轮完整列表确认缺失后镜像消失。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_deleted_mid_session_removes_mirror_without_reconnect() {
+    let a_data = temp_dir("live-delete-a");
+    let b_data = temp_dir("live-delete-b");
+    let a_root = temp_dir("live-delete-root-a");
+    let b_root = temp_dir("live-delete-root-b");
+    fs::write(a_root.join("a.txt"), b"a").unwrap();
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let a_id = a.device_id();
+    a.send(HostCommand::CreateShare {
+        root: a_root.clone(),
+        name: "待删除共享".to_owned(),
+    });
+    let event = wait_for(
+        &mut a,
+        "A 的共享",
+        |event| matches!(event, HostEvent::Shares(list) if list.len() == 1),
+    )
+    .await;
+    let HostEvent::Shares(list) = event else {
+        unreachable!();
+    };
+    let share_id = list[0].share_id;
+
+    connect(&mut b, a.listen_addr()).await;
+    b.send(HostCommand::SetDetailPeer { peer: Some(a_id) });
+    let event = wait_for(&mut b, "B 看到待接受镜像", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.peer == a_id && !mapping.accepted))
+    })
+    .await;
+    let HostEvent::Mappings(list) = event else {
+        unreachable!();
+    };
+    let mapping_id = list
+        .iter()
+        .find(|mapping| mapping.peer == a_id)
+        .unwrap()
+        .mapping_id;
+
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受镜像", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted))
+    })
+    .await;
+
+    // 会话中删除共享：B 通过两轮完整列表确认缺失后删除镜像。
+    a.send(HostCommand::DeleteShare { share_id });
+    wait_for(
+        &mut a,
+        "A 删除共享",
+        |event| matches!(event, HostEvent::Shares(list) if list.is_empty()),
+    )
+    .await;
+    wait_for(&mut b, "B 的镜像被删除", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().all(|mapping| mapping.mapping_id != mapping_id))
+    })
+    .await;
+
+    drop(a);
+    drop(b);
+    for dir in [&a_data, &b_data, &a_root, &b_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// 对端未声明 `MAPPINGS_NOTIFY`：不发送通知，会话保持可用，下次对账仍能看到变更。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mappings_notice_is_gated_by_capability() {
+    let a_data = temp_dir("notice-gate-a");
+    let b_data = temp_dir("notice-gate-b");
+    let b_root = temp_dir("notice-gate-root");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    // 先建一次会话，确保 A 关闭时 B 收到终态，再换成旧版本端点。
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 对账完成", |event| {
+        matches!(event, HostEvent::Mappings(_))
+    })
+    .await;
+
+    // 用 A 的同一身份重建一个只声明 STREAMING_MANIFEST 的旧版本端点。
+    let a_identity = localsync_platform::IdentityStore::new(&a_data)
+        .load_or_create()
+        .unwrap();
+    drop(a);
+    wait_for(&mut b, "A 关闭后的断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    let fake_a = localsync_transport::PeerEndpoint::bind(
+        a_identity,
+        PeerName::new("a").unwrap(),
+        localsync_proto::Capabilities::STREAMING_MANIFEST,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let b_id = b.device_id();
+    let session = fake_a.dial(b.listen_addr(), Some(b_id)).await.unwrap();
+    let info = session.establish(Some(b_id)).await.unwrap();
+    assert!(
+        !info
+            .capabilities
+            .contains(localsync_proto::Capabilities::MAPPINGS_NOTIFY),
+        "协商结果不应包含旧对端未声明的能力位"
+    );
+
+    // 完成 B 发起的对称对账。
+    let request = session.recv_message().await.unwrap();
+    assert!(matches!(request, Msg::MappingsGet(_)));
+    session
+        .send_message(&Msg::MappingsListing(localsync_proto::MappingsListing {
+            mappings: Vec::new(),
+        }))
+        .await
+        .unwrap();
+    session
+        .send_message(&Msg::MappingsGet(localsync_proto::MappingsGet))
+        .await
+        .unwrap();
+    let reply = session.recv_message().await.unwrap();
+    assert!(matches!(reply, Msg::MappingsListing(_)));
+
+    wait_for(&mut b, "B 对账完成", |event| {
+        matches!(event, HostEvent::Mappings(_))
+    })
+    .await;
+
+    // 本地新增共享：旧对端不应收到事件，但会话来去仍正常。
+    b.send(HostCommand::CreateShare {
+        root: b_root.clone(),
+        name: "旧对端可见".to_owned(),
+    });
+    wait_for(
+        &mut b,
+        "B 的本地共享",
+        |event| matches!(event, HostEvent::Shares(list) if list.len() == 1),
+    )
+    .await;
+
+    let unexpected = tokio::time::timeout(Duration::from_millis(900), session.recv_message()).await;
+    assert!(
+        unexpected.is_err(),
+        "对端未声明 MAPPINGS_NOTIFY 时不得发送 MappingsChanged"
+    );
+
+    // 会话仍可用：旧对端主动对账能看到这次变更。
+    session
+        .send_message(&Msg::MappingsGet(localsync_proto::MappingsGet))
+        .await
+        .unwrap();
+    let listing = session.recv_message().await.unwrap();
+    match listing {
+        Msg::MappingsListing(listing) => {
+            assert_eq!(listing.mappings.len(), 1, "下一次对账应包含新共享");
+            assert_eq!(listing.mappings[0].name.as_str(), "旧对端可见");
+        }
+        other => panic!("期望 MappingsListing，实际 {}", other.kind()),
+    }
+
+    session.close();
+    drop(b);
+    for dir in [&a_data, &b_data, &b_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}

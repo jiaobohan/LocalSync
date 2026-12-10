@@ -6,10 +6,14 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use localsync_engine::{Engine, FixtureManifestSource, ManifestOutcome, NoManifestSource};
+use localsync_engine::{
+    Engine, FixtureManifestSource, ManifestOutcome, ManifestSource as _, NoManifestSource,
+};
 use localsync_identity::Identity;
 use localsync_proto::{
-    Bye, ByeReason, Capabilities, DeviceId, MappingId, MappingsListing, Msg, PeerName, SyncMode,
+    Bye, ByeReason, Capabilities, ChunkLimits, DeviceId, ManifestBegin, ManifestChunk,
+    ManifestChunker, ManifestEnd, MappingId, MappingsChanged, MappingsListing, Msg, PeerName,
+    SyncMode,
 };
 use localsync_store::{NewDevice, Store, TrustState};
 use localsync_transport::{PeerEndpoint, Session};
@@ -444,4 +448,88 @@ fn revoking_grant_degrades_listing_without_deleting_mapping() {
         localsync_proto::MappingState::GrantRevoked
     );
     assert!(engine.mapping(mapping.mapping_id).unwrap().is_some());
+}
+
+/// 等待清单期间收到 `MappingsChanged`：事件不占请求槽，清单交换必须照常完成。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mappings_changed_during_manifest_fetch_is_absorbed() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let source = Arc::new(FixtureManifestSource::new(4, 1));
+    let mut engine_a = Engine::new(
+        store_with_peer(b_id),
+        Arc::clone(&source) as Arc<dyn localsync_engine::ManifestSource>,
+        capabilities(),
+    );
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id);
+
+    let record = engine_a.store().mapping(mapping).unwrap().unwrap();
+    let header = source.header(&record).unwrap();
+    let mut stream = source.stream(&record).unwrap();
+    let server_session = Arc::clone(&a_session);
+    let server = tokio::spawn(async move {
+        let request = server_session.recv_message().await.unwrap();
+        assert!(matches!(request, Msg::ManifestOpen(open) if open.mapping_id == mapping));
+        // 清单响应之前插入事件：接收端不得把它当成“等待清单响应时收到 …”。
+        server_session
+            .send_message(&Msg::MappingsChanged(MappingsChanged))
+            .await
+            .unwrap();
+        server_session
+            .send_message(&Msg::ManifestBegin(ManifestBegin {
+                mapping_id: mapping,
+                generation: header.generation,
+                entry_count: header.entry_count,
+                total_bytes: header.total_bytes,
+                digest: header.digest,
+            }))
+            .await
+            .unwrap();
+
+        let mut chunker = ManifestChunker::new(ChunkLimits::default()).unwrap();
+        let mut seq = 0_u32;
+        while let Some(entry) = stream.next_entry().unwrap() {
+            if let Some(entries) = chunker.push(entry).unwrap() {
+                server_session
+                    .send_message(&Msg::ManifestChunk(ManifestChunk { seq, entries }))
+                    .await
+                    .unwrap();
+                seq += 1;
+            }
+        }
+        if let Some(entries) = chunker.finish() {
+            server_session
+                .send_message(&Msg::ManifestChunk(ManifestChunk { seq, entries }))
+                .await
+                .unwrap();
+            seq += 1;
+        }
+        server_session
+            .send_message(&Msg::ManifestEnd(ManifestEnd {
+                mapping_id: mapping,
+                generation: header.generation,
+                digest: header.digest,
+                chunk_count: seq,
+            }))
+            .await
+            .unwrap();
+    });
+
+    let outcome = engine_b.fetch_manifest(&b_session, mapping).await.unwrap();
+    assert!(matches!(outcome, ManifestOutcome::Received(_)));
+    assert!(
+        engine_b.peer_listing_stale(),
+        "清单等待期间收到的事件必须被记录，留给空闲点刷新"
+    );
+
+    server.await.unwrap();
+    close_sessions(&a_session, &b_session).await;
 }

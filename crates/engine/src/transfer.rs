@@ -404,28 +404,40 @@ impl Engine {
         progress: &mut dyn FnMut(PullProgress),
         durability: &mut Durability,
     ) -> Result<PullAttempt> {
-        let accept = match session.recv_message().await? {
-            Msg::FileAccept(accept) => accept,
-            Msg::FileAbort(abort) => {
-                return Err(EngineError::PeerFileAbort {
-                    code: abort.code,
-                    detail: abort.detail,
-                });
-            }
-            Msg::Fault(fault) => {
-                return Err(EngineError::PeerFault {
-                    code: fault.code,
-                    detail: fault.detail,
-                });
-            }
-            Msg::Bye(bye) => {
-                return Err(EngineError::PeerBye { reason: bye.reason });
-            }
-            other => {
-                return Err(EngineError::Protocol(format!(
-                    "等待 FileAccept 时收到 {}",
-                    other.kind()
-                )));
+        let accept = loop {
+            match session.recv_message().await? {
+                Msg::FileAccept(accept) => break accept,
+                // 事件可随时到达：不占请求槽，记下过期后继续等同一个响应。
+                Msg::MappingsChanged(_) => {
+                    self.note_peer_listing_stale();
+                }
+                // 对端可能在本机拉取期间发起一次列表刷新：照常回列表，
+                // 不能把它的请求当成 `FileAccept`。
+                Msg::MappingsGet(_) => {
+                    let listing = self.build_listing(session.peer_device_id())?;
+                    session.send_message(&Msg::MappingsListing(listing)).await?;
+                }
+                Msg::FileAbort(abort) => {
+                    return Err(EngineError::PeerFileAbort {
+                        code: abort.code,
+                        detail: abort.detail,
+                    });
+                }
+                Msg::Fault(fault) => {
+                    return Err(EngineError::PeerFault {
+                        code: fault.code,
+                        detail: fault.detail,
+                    });
+                }
+                Msg::Bye(bye) => {
+                    return Err(EngineError::PeerBye { reason: bye.reason });
+                }
+                other => {
+                    return Err(EngineError::Protocol(format!(
+                        "等待 FileAccept 时收到 {}",
+                        other.kind()
+                    )));
+                }
             }
         };
 
@@ -1393,17 +1405,30 @@ impl Engine {
     /// 收到后立刻 reset 数据流，对端据此跳过该文件（`TransportError::StreamAborted`），
     /// 不会把整条会话拆掉。对端也已出错、不再响应时按 [`DRAIN_TIMEOUT`] 放弃。
     async fn drain_inflight(&mut self, session: &Session, inflight: &mut VecDeque<PendingFile>) {
-        while inflight.pop_front().is_some() {
+        while !inflight.is_empty() {
             let message = tokio::time::timeout(DRAIN_TIMEOUT, session.recv_message()).await;
             match message {
                 Ok(Ok(Msg::FileAccept(_))) => {
+                    inflight.pop_front();
                     let stream =
                         tokio::time::timeout(DRAIN_TIMEOUT, session.accept_data_stream()).await;
                     if let Ok(Ok(mut stream)) = stream {
                         stream.reset();
                     }
                 }
-                Ok(Ok(Msg::FileAbort(_))) => {}
+                Ok(Ok(Msg::FileAbort(_))) => {
+                    inflight.pop_front();
+                }
+                // 事件不打乱文件请求 / 响应的先进先出对应：读完继续等同一个响应。
+                Ok(Ok(Msg::MappingsChanged(_))) => {
+                    self.note_peer_listing_stale();
+                }
+                // 对端刷新列表时仍要应答，否则它会一直等在本轮刷新里。
+                Ok(Ok(Msg::MappingsGet(_))) => {
+                    if let Ok(listing) = self.build_listing(session.peer_device_id()) {
+                        let _ = session.send_message(&Msg::MappingsListing(listing)).await;
+                    }
+                }
                 _ => break,
             }
         }

@@ -34,8 +34,8 @@ pub use message::{
     Bye, ByeReason, ChangesHint, Fault, FaultCode, FileAbort, FileAccept, FileDone, FileOpen,
     Hello, HelloAck, MAX_DETAIL_BYTES, MAX_HINT_PATHS, MAX_MAPPINGS, MAX_PEER_NAME_BYTES,
     MAX_SHARE_NAME_BYTES, ManifestBegin, ManifestChunk, ManifestEnd, ManifestNotModified,
-    ManifestOpen, MappingInfo, MappingState, MappingsGet, MappingsListing, Msg, PairConfirm,
-    PeerName, ShareName, SyncMode,
+    ManifestOpen, MappingInfo, MappingState, MappingsChanged, MappingsGet, MappingsListing, Msg,
+    PairConfirm, PeerName, ShareName, SyncMode,
 };
 pub use path::{PathBytes, PathEncoding, PathKey, PathStyle};
 pub use version::{Capabilities, PROTO_VERSION, negotiate, verify_agreement};

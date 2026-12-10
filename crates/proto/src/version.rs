@@ -42,8 +42,13 @@ impl Capabilities {
     /// `doc/Protocol.md` 第六节）。
     pub const PIPELINED_TRANSFER: Self = Self(1 << 6);
 
+    /// 支持 `MappingsChanged` 事件：共享 / 映射变更后主动告诉对端重新对账。
+    ///
+    /// 只有双方都声明时才发送；对端未声明时新变更仍在下一轮会话对账时到达。
+    pub const MAPPINGS_NOTIFY: Self = Self(1 << 7);
+
     /// 本版本定义的全部位。
-    pub const SUPPORTED: Self = Self((1 << 7) - 1);
+    pub const SUPPORTED: Self = Self((1 << 8) - 1);
 
     /// 必需位：对端缺失任一必需位即拒绝连接。
     pub const REQUIRED: Self = Self::STREAMING_MANIFEST;
@@ -88,7 +93,7 @@ impl Capabilities {
 
 impl fmt::Debug for Capabilities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const NAMED: [(u64, &str); 7] = [
+        const NAMED: [(u64, &str); 8] = [
             (Capabilities::STREAMING_MANIFEST.0, "STREAMING_MANIFEST"),
             (Capabilities::MANIFEST_SKIP.0, "MANIFEST_SKIP"),
             (Capabilities::RESUME_OFFSET.0, "RESUME_OFFSET"),
@@ -96,6 +101,7 @@ impl fmt::Debug for Capabilities {
             (Capabilities::FILE_ID.0, "FILE_ID"),
             (Capabilities::CHUNKED_HASH.0, "CHUNKED_HASH"),
             (Capabilities::PIPELINED_TRANSFER.0, "PIPELINED_TRANSFER"),
+            (Capabilities::MAPPINGS_NOTIFY.0, "MAPPINGS_NOTIFY"),
         ];
 
         let mut list = f.debug_list();
@@ -158,6 +164,18 @@ mod tests {
             .union(Capabilities::MANIFEST_SKIP)
             .union(Capabilities::RESUME_OFFSET)
             .union(Capabilities::DIRTY_HINTS)
+    }
+
+    #[test]
+    fn mappings_notify_is_optional_and_negotiated_by_intersection() {
+        let local = Capabilities::STREAMING_MANIFEST.union(Capabilities::MAPPINGS_NOTIFY);
+        // 旧对端未声明：新会话不对它发 MappingsChanged，变更仍靠下一次对账到达。
+        let old_peer = Capabilities::STREAMING_MANIFEST;
+        let agreed = negotiate(PROTO_VERSION, local, PROTO_VERSION, old_peer).unwrap();
+        assert!(!agreed.contains(Capabilities::MAPPINGS_NOTIFY));
+
+        let agreed = negotiate(PROTO_VERSION, local, PROTO_VERSION, local).unwrap();
+        assert!(agreed.contains(Capabilities::MAPPINGS_NOTIFY));
     }
 
     #[test]

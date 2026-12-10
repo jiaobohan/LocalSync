@@ -138,6 +138,8 @@ pub struct ListingChange {
     pub updated: usize,
     /// 因缺失被删除的镜像数。
     pub deleted: usize,
+    /// 本轮首次进入缺失计数的镜像数（下一轮完整列表仍缺失才会删除）。
+    pub missing: usize,
     /// 对账后该对端的待接受总数。
     pub pending_total: usize,
     /// 本轮列表中标记为 `GrantRevoked` 的关系数。
@@ -628,6 +630,7 @@ impl Store {
                     "UPDATE mappings SET missing_listings = ?2, updated_at = ?3 WHERE mapping_id = ?1",
                     params![id.as_bytes().to_vec(), next, now_ms],
                 )?;
+                change.missing += 1;
             }
         }
 
@@ -2140,10 +2143,12 @@ mod tests {
 
         let change = store.apply_listing(peer, &listing(Vec::new()), 12).unwrap();
         assert_eq!(change.deleted, 0);
+        assert_eq!(change.missing, 1);
         assert_eq!(store.mapping(id).unwrap().unwrap().missing_listings, 1);
 
         let change = store.apply_listing(peer, &listing(Vec::new()), 13).unwrap();
         assert_eq!(change.deleted, 1);
+        assert_eq!(change.missing, 0);
         assert!(store.mapping(id).unwrap().is_none());
 
         let revoked: Option<i64> = store
