@@ -18,10 +18,12 @@ use std::{
 
 use localsync_engine::{
     CompareMode, ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle,
-    HostTarget, KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass,
-    PreviewItemView, RemoteFileView, ShareView, SyncPreviewView, SyncSummaryView, SyncTerminalView,
-    TrashView, TrustedDeviceView,
+    HostTarget, IgnoreRules, IgnoreScope, KeyProtectionView, MappingView, PeerView, PreviewAction,
+    PreviewClass, PreviewItemView, RemoteFileView, ShareView, SyncPreviewView, SyncSummaryView,
+    SyncTerminalView, TrashView, TrustedDeviceView,
 };
+#[cfg(test)]
+use localsync_proto::PathBytes;
 use localsync_proto::{DeviceId, EntryKind, MappingId, PathKey, PeerName, SyncMode};
 use slint::{ComponentHandle as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
@@ -365,6 +367,8 @@ struct UiState {
     conflict_draft: Vec<Option<ConflictChoice>>,
     /// 当前预演过滤器；0 = 全部，1 = 待处理，2 = 新增，3 = 更新，4 = 删除，5 = 冲突。
     preview_filter: i32,
+    /// 对方目录树的忽略过滤器：全部 / 已忽略。
+    remote_filter: RemoteFilter,
     /// Toast 自动消失时间。
     toast_until: Option<Instant>,
     /// 目录选择器当前路径；选中后写入 `mapping-root`。
@@ -377,6 +381,49 @@ struct PairRequestView {
     peer: DeviceId,
     name: String,
     code: String,
+}
+
+/// 对方目录树的忽略过滤器。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RemoteFilter {
+    /// 全部可同步条目：隐藏规则子树，保留包含忽略内容的父目录。
+    #[default]
+    All,
+    /// 只展示规则子树与通向它们的父目录。
+    Ignored,
+}
+
+impl RemoteFilter {
+    fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Ignored,
+            _ => Self::All,
+        }
+    }
+
+    fn index(self) -> i32 {
+        match self {
+            Self::All => 0,
+            Self::Ignored => 1,
+        }
+    }
+
+    /// 按忽略范围决定条目是否进入当前树。
+    fn keeps(self, scope: IgnoreScope) -> bool {
+        match self {
+            // “全部”指全部可同步条目：规则祖先本身没被忽略，保留；规则子树隐藏。
+            Self::All => scope != IgnoreScope::Ignored,
+            // “已忽略”保留规则子树，同时保留通向它们的父目录，避免条目孤立。
+            Self::Ignored => scope.matches(),
+        }
+    }
+
+    fn empty_text(self) -> &'static str {
+        match self {
+            Self::All => "没有未忽略的条目",
+            Self::Ignored => "没有已忽略的条目",
+        }
+    }
 }
 
 /// 对方共享目录的浏览状态。条目来自宿主事件，树形结构只由 UI 组织。
@@ -396,6 +443,8 @@ struct RemoteTree {
     dir_count: usize,
     file_count: usize,
     total_bytes: u64,
+    /// 自身或上级被忽略的条目数（含目录）。
+    ignored_count: usize,
     truncated: bool,
 }
 
@@ -673,6 +722,8 @@ fn wire_callbacks(
             clear_preview(&window, &mut st, &select_models);
             st.selected = Some(mapping_id);
             st.selected_share = None;
+            // 过滤器按目录重置，避免在“已忽略”视图下打开一个没有任何规则的新目录。
+            st.remote_filter = RemoteFilter::All;
             window.set_tech_open(false);
             if let Some((peer, mode, root)) = st
                 .mappings
@@ -711,6 +762,87 @@ fn wire_callbacks(
             return;
         }
         toggle_remote_row(&window, &mut st, &remote_models, row_id);
+    });
+
+    // 文件结构面板内直接忽略 / 取消忽略：规则属于当前映射，只影响本机计划。
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let ignore_models = models.clone();
+    window.on_toggle_remote_ignore(move |row_id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        if st.syncing || st.previewing {
+            return;
+        }
+        let Some(mapping_id) = st.selected else {
+            return;
+        };
+        let Ok(index) = usize::try_from(row_id) else {
+            return;
+        };
+        let Some(entry) = st
+            .remote
+            .as_ref()
+            .filter(|remote| remote.mapping_id == Some(mapping_id))
+            .and_then(|remote| remote.entries.get(index))
+        else {
+            return;
+        };
+        let path = entry.path.clone();
+        let Some(key) = remote_entry_key(&path) else {
+            return;
+        };
+        let own_ignore = st
+            .mappings
+            .iter()
+            .find(|mapping| mapping.mapping_id == mapping_id)
+            .is_some_and(|mapping| {
+                mapping
+                    .ignored_paths
+                    .iter()
+                    .any(|rule| rule.path_key == key)
+            });
+        // 规则变化会让已预演的计划失效：先释放宿主的严格租约，再发命令。
+        if st.preview.is_some() {
+            let _ = handle.borrow().send(HostCommand::SyncCancel);
+        }
+        clear_preview(&window, &mut st, &ignore_models);
+        let ignored = !own_ignore;
+        if handle.borrow().send(HostCommand::SetIgnore {
+            mapping_id,
+            path: path.clone(),
+            ignored,
+        }) {
+            let label = path.display();
+            if ignored {
+                show_toast(
+                    &window,
+                    &mut st,
+                    &format!("已忽略 {label}（仅本机）；同步与校验都会跳过"),
+                    false,
+                );
+            } else {
+                show_toast(&window, &mut st, &format!("已取消忽略 {label}"), false);
+            }
+        } else {
+            show_toast(&window, &mut st, "宿主已停止，忽略规则未保存", true);
+        }
+    });
+
+    // 文件结构过滤：只影响列表行，不重新拉清单，也不改变忽略规则。
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let filter_models = models.clone();
+    window.on_remote_filter_changed(move |index| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.remote_filter = RemoteFilter::from_index(index);
+        refresh_remote_view(&window, &st, &filter_models);
     });
 
     // 手机端单栏：从目录详情返回设备详情；不涉及宿主命令。
@@ -1600,11 +1732,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status_kind(0);
             window.set_toast("".into());
             window.set_preview_filter(0);
+            window.set_remote_filter(0);
             window.set_tech_open(false);
             window.set_picker_open(false);
             window.set_quit_confirm_open(false);
             state.toast_until = None;
             state.preview_filter = 0;
+            state.remote_filter = RemoteFilter::All;
             state.picker_path = None;
             state.progress_started_at = None;
             window.set_status("正在搜索同一 WiFi 下的设备…".into());
@@ -1860,6 +1994,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                     .any(|mapping| mapping.mapping_id == entry.mapping_id)
             });
             refresh_views(window, state, models);
+            // 忽略规则随 MappingView 下发；映射事件到达后重算树上的“已忽略”标记。
+            refresh_remote_view(window, state, models);
             if state.dialog_pending {
                 let dialog = window.get_dialog();
                 state.dialog_pending = false;
@@ -3165,20 +3301,51 @@ fn remote_entry_name(entry: &RemoteFileView) -> String {
     )
 }
 
+/// 清单路径 -> 归一化键。编解码失败（损坏路径）时返回 `None`，只影响忽略标记。
+fn remote_entry_key(path: &Path) -> Option<PathKey> {
+    localsync_platform::encode_relative_path(path)
+        .ok()
+        .map(|bytes| bytes.key(localsync_platform::path_style()))
+}
+
 /// 把宿主给的平铺清单组织成可展开的树行。
 ///
 /// 清单可能很大（协议上限 100 万条），因此只渲染已展开的目录，并设置行数上限；
 /// `id` 始终指向原始条目，展开 / 收起不依赖路径字符串。
-fn remote_tree_rows(entries: &[RemoteFileView], expanded: &HashSet<PathBuf>) -> RemoteTree {
+fn remote_tree_rows(
+    entries: &[RemoteFileView],
+    expanded: &HashSet<PathBuf>,
+    ignores: &IgnoreRules,
+    exact_ignores: &HashSet<PathKey>,
+    filter: RemoteFilter,
+) -> RemoteTree {
+    let keys: Vec<Option<PathKey>> = entries
+        .iter()
+        .map(|entry| remote_entry_key(&entry.path))
+        .collect();
+    let scopes: Vec<IgnoreScope> = keys
+        .iter()
+        .map(|key| {
+            key.as_ref()
+                .map_or(IgnoreScope::None, |key| ignores.scope(key))
+        })
+        .collect();
+
+    // 汇总始终按**完整清单**统计：切换过滤器只改变列表可见行，目录规模 /
+    // “已忽略 N 项”保持稳定，用户能判断过滤器隐藏了多少内容。
     let mut dir_count = 0_usize;
     let mut file_count = 0_usize;
     let mut total_bytes = 0_u64;
-    for entry in entries {
+    let mut ignored_count = 0_usize;
+    for (index, entry) in entries.iter().enumerate() {
         if entry.kind == EntryKind::Dir {
             dir_count += 1;
         } else {
             file_count += 1;
             total_bytes = total_bytes.saturating_add(entry.size);
+        }
+        if scopes[index] == IgnoreScope::Ignored {
+            ignored_count += 1;
         }
     }
 
@@ -3186,6 +3353,9 @@ fn remote_tree_rows(entries: &[RemoteFileView], expanded: &HashSet<PathBuf>) -> 
     let lower_names: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
     let mut children: HashMap<PathBuf, Vec<usize>> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
+        if !filter.keeps(scopes[index]) {
+            continue;
+        }
         let parent = entry
             .path
             .parent()
@@ -3237,6 +3407,14 @@ fn remote_tree_rows(entries: &[RemoteFileView], expanded: &HashSet<PathBuf>) -> 
             format_bytes(entry.size)
         };
         let expanded_here = is_dir && expanded.contains(&entry.path);
+        // `ignored` 表示自身或上级命中规则；`contains_ignored` 只表示本行是规则祖先；
+        // `own_ignore` 表示规则正好落在本行，且没有被祖先规则覆盖。
+        let scope = scopes[index];
+        let ignored = scope == IgnoreScope::Ignored;
+        let contains_ignored = scope == IgnoreScope::AncestorOfIgnored;
+        let own_ignore = keys[index]
+            .as_ref()
+            .is_some_and(|key| exact_ignores.contains(key) && !ignores.has_covering_ancestor(key));
         rows.push(RemoteFileRow {
             id: i32::try_from(index).unwrap_or(i32::MAX),
             name: names[index].clone().into(),
@@ -3245,6 +3423,9 @@ fn remote_tree_rows(entries: &[RemoteFileView], expanded: &HashSet<PathBuf>) -> 
             depth: i32::try_from(depth.min(24)).unwrap_or(i32::MAX),
             is_dir,
             expanded: expanded_here,
+            ignored,
+            contains_ignored,
+            own_ignore,
         });
         if expanded_here {
             let path = entry.path.clone();
@@ -3257,12 +3438,16 @@ fn remote_tree_rows(entries: &[RemoteFileView], expanded: &HashSet<PathBuf>) -> 
         dir_count,
         file_count,
         total_bytes,
+        ignored_count,
         truncated,
     }
 }
 
 /// 用当前状态刷新对方目录卡片；没有选中映射或状态不属于当前映射时清空。
 fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
+    window.set_remote_filter(state.remote_filter.index());
+    window.set_remote_has_entries(false);
+    window.set_remote_empty_text(state.remote_filter.empty_text().into());
     let Some(remote) = state
         .remote
         .as_ref()
@@ -3291,14 +3476,55 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
         models.remote_files.set_vec(Vec::new());
         return;
     }
+    window.set_remote_has_entries(!remote.entries.is_empty());
+    window.set_remote_empty_text(
+        if remote.entries.is_empty() {
+            "对方目录为空"
+        } else {
+            state.remote_filter.empty_text()
+        }
+        .into(),
+    );
 
-    let tree = remote_tree_rows(&remote.entries, &remote.expanded);
+    let (ignores, exact_ignores) = state
+        .selected
+        .and_then(|mapping_id| state.mappings.iter().find(|m| m.mapping_id == mapping_id))
+        .map_or_else(
+            || (IgnoreRules::default(), HashSet::new()),
+            |mapping| {
+                (
+                    IgnoreRules::new(
+                        mapping
+                            .ignored_paths
+                            .iter()
+                            .map(|rule| rule.path_key.clone()),
+                    ),
+                    mapping
+                        .ignored_paths
+                        .iter()
+                        .map(|rule| rule.path_key.clone())
+                        .collect(),
+                )
+            },
+        );
+    let tree = remote_tree_rows(
+        &remote.entries,
+        &remote.expanded,
+        &ignores,
+        &exact_ignores,
+        state.remote_filter,
+    );
     window.set_remote_summary(
         if remote.entries.is_empty() {
             String::new()
         } else {
+            let ignored = if tree.ignored_count > 0 {
+                format!(" · 已忽略 {} 项", tree.ignored_count)
+            } else {
+                String::new()
+            };
             format!(
-                "{} 个目录 · {} 个文件 · {}",
+                "{} 个目录 · {} 个文件 · {}{ignored}",
                 tree.dir_count,
                 tree.file_count,
                 format_bytes(tree.total_bytes)
@@ -4236,6 +4462,7 @@ mod tests {
             digest: Some("0123456789abcdef".to_owned()),
             peer_generation: 2,
             peer_digest: Some("fedcba9876543210".to_owned()),
+            ignored_paths: Vec::new(),
         }
     }
 
@@ -5535,7 +5762,13 @@ mod tests {
             dir("empty"),
         ];
         let mut expanded = HashSet::new();
-        let tree = remote_tree_rows(&entries, &expanded);
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &IgnoreRules::default(),
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
         assert_eq!(tree.dir_count, 3);
         assert_eq!(tree.file_count, 4);
         assert_eq!(tree.total_bytes, 19);
@@ -5555,7 +5788,13 @@ mod tests {
         assert_eq!(tree.rows[2].detail, "1 B");
 
         expanded.insert(PathBuf::from("docs"));
-        let tree = remote_tree_rows(&entries, &expanded);
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &IgnoreRules::default(),
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
         assert_eq!(
             tree.rows
                 .iter()
@@ -5570,7 +5809,13 @@ mod tests {
         assert_eq!(tree.rows[3].depth, 0);
 
         expanded.insert(PathBuf::from("docs/nested"));
-        let tree = remote_tree_rows(&entries, &expanded);
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &IgnoreRules::default(),
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
         let note = tree
             .rows
             .iter()
@@ -5578,6 +5823,258 @@ mod tests {
             .expect("展开嵌套目录后应出现 note.txt");
         assert_eq!(note.depth, 2);
         assert_eq!(note.detail, "3 B");
+    }
+
+    #[test]
+    fn remote_tree_marks_ignored_entries_and_their_ancestors() {
+        fn dir(path: &str) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::Dir,
+                size: 0,
+            }
+        }
+        fn file(path: &str, size: u64) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::File,
+                size,
+            }
+        }
+        fn key(path: &str) -> PathKey {
+            PathBytes::from_utf8(path)
+                .unwrap()
+                .key(localsync_platform::path_style())
+        }
+
+        let entries = vec![
+            dir("docs"),
+            file("docs/keep.txt", 1),
+            file("docs/a.txt", 2),
+            dir("other"),
+            file("other/x.txt", 3),
+        ];
+        let ignored_key = key("docs/a.txt");
+        let ignores = IgnoreRules::new([ignored_key.clone()]);
+        let exact: HashSet<PathKey> = [ignored_key].into_iter().collect();
+
+        let mut expanded = HashSet::new();
+        let tree = remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::All);
+        let docs = tree
+            .rows
+            .iter()
+            .find(|row| row.name == "docs")
+            .expect("根级应有 docs");
+        assert!(!docs.ignored, "目录本身没有被忽略");
+        assert!(
+            docs.contains_ignored,
+            "目录含被忽略的子项时必须提示，避免用户误以为会整体同步"
+        );
+        assert!(!docs.own_ignore);
+        let other = tree
+            .rows
+            .iter()
+            .find(|row| row.name == "other")
+            .expect("根级应有 other");
+        assert!(!other.contains_ignored);
+
+        expanded.insert(PathBuf::from("docs"));
+        let ignored_tree =
+            remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::Ignored);
+        let a = ignored_tree
+            .rows
+            .iter()
+            .find(|row| row.name == "a.txt")
+            .expect("已忽略视图应看到规则行");
+        assert!(a.ignored);
+        assert!(a.own_ignore, "规则正好落在该行，界面可取消忽略");
+        assert!(
+            !ignored_tree.rows.iter().any(|row| row.name == "keep.txt"),
+            "已忽略视图隐藏未忽略的兄弟文件"
+        );
+        let all_tree = remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::All);
+        let keep = all_tree
+            .rows
+            .iter()
+            .find(|row| row.name == "keep.txt")
+            .expect("全部视图应显示未忽略的兄弟文件");
+        assert!(!keep.ignored);
+        assert!(
+            !all_tree.rows.iter().any(|row| row.name == "a.txt"),
+            "全部视图不显示已忽略文件"
+        );
+
+        // 忽略整个目录后，树中的全部子项都标为已忽略，但只有目录本身可取消。
+        let folder_key = key("docs");
+        let folder_rules = IgnoreRules::new([folder_key.clone()]);
+        let folder_exact: HashSet<PathKey> = [folder_key.clone()].into_iter().collect();
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &folder_rules,
+            &folder_exact,
+            RemoteFilter::Ignored,
+        );
+        let docs = tree.rows.iter().find(|row| row.name == "docs").unwrap();
+        assert!(docs.ignored && docs.own_ignore);
+        let keep = tree.rows.iter().find(|row| row.name == "keep.txt").unwrap();
+        assert!(keep.ignored, "子项继承目录规则");
+        assert!(!keep.own_ignore, "子项没有自己的规则，不能直接取消");
+
+        // 父子规则同时存在（先忽略子项、再忽略整个目录）时，子项仍不可单独取消：
+        // 取消后它还会被父规则覆盖，界面不应给出会失效的入口。
+        let keep_key = key("docs/keep.txt");
+        let nested_exact: HashSet<PathKey> = [folder_key, keep_key].into_iter().collect();
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &folder_rules,
+            &nested_exact,
+            RemoteFilter::Ignored,
+        );
+        let keep = tree.rows.iter().find(|row| row.name == "keep.txt").unwrap();
+        assert!(keep.ignored);
+        assert!(!keep.own_ignore, "父规则仍覆盖该行，不能显示取消");
+    }
+
+    #[test]
+    fn remote_tree_filters_by_ignored_state_and_keeps_ancestors() {
+        fn dir(path: &str) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::Dir,
+                size: 0,
+            }
+        }
+        fn file(path: &str, size: u64) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::File,
+                size,
+            }
+        }
+        fn key(path: &str) -> PathKey {
+            PathBytes::from_utf8(path)
+                .unwrap()
+                .key(localsync_platform::path_style())
+        }
+
+        let entries = vec![
+            dir("docs"),
+            file("docs/keep.txt", 1),
+            file("docs/a.txt", 2),
+            dir("other"),
+            file("other/x.txt", 3),
+        ];
+        let ignored_key = key("docs/a.txt");
+        let ignores = IgnoreRules::new([ignored_key.clone()]);
+        let exact: HashSet<PathKey> = [ignored_key].into_iter().collect();
+        let mut expanded = HashSet::new();
+        expanded.insert(PathBuf::from("docs"));
+
+        let names = |filter| {
+            remote_tree_rows(&entries, &expanded, &ignores, &exact, filter)
+                .rows
+                .iter()
+                .map(|row| row.name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            names(RemoteFilter::All),
+            ["docs", "keep.txt", "other"],
+            "全部：隐藏规则子树，保留未忽略的兄弟项"
+        );
+        assert_eq!(
+            names(RemoteFilter::Ignored),
+            ["docs", "a.txt"],
+            "已忽略：只保留规则子树与通向它的父目录"
+        );
+
+        // 汇总按完整清单统计，不随过滤器变化。
+        let tree = remote_tree_rows(&entries, &expanded, &ignores, &exact, RemoteFilter::All);
+        assert_eq!(tree.dir_count, 2);
+        assert_eq!(tree.file_count, 3);
+        assert_eq!(tree.total_bytes, 6);
+        assert_eq!(tree.ignored_count, 1);
+    }
+
+    #[test]
+    fn remote_filter_drives_rows_summary_and_empty_text() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+
+        let ignored_key = PathBytes::from_utf8("docs/a.txt")
+            .unwrap()
+            .key(localsync_platform::path_style());
+        let mut mapping = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        mapping.ignored_paths = vec![localsync_engine::IgnoredPathView {
+            path: PathBuf::from("docs/a.txt"),
+            path_key: ignored_key,
+        }];
+        h.apply(HostEvent::Mappings(vec![mapping.clone()]));
+        h.state.selected = Some(mapping.mapping_id);
+        h.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id: mapping.mapping_id,
+            entries: vec![
+                RemoteFileView {
+                    path: PathBuf::from("docs"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/a.txt"),
+                    kind: EntryKind::File,
+                    size: 2,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/keep.txt"),
+                    kind: EntryKind::File,
+                    size: 1,
+                },
+            ],
+            error: None,
+        }));
+        h.state
+            .remote
+            .as_mut()
+            .unwrap()
+            .expanded
+            .insert(PathBuf::from("docs"));
+
+        h.state.remote_filter = RemoteFilter::All;
+        refresh_remote_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.window.get_remote_filter(), 0);
+        assert!(
+            h.window.get_remote_summary().contains("已忽略 1 项"),
+            "汇总仍要提示被过滤掉的数量：{}",
+            h.window.get_remote_summary()
+        );
+        let names: Vec<String> = (0..h.models.remote_files.row_count())
+            .filter_map(|index| h.models.remote_files.row_data(index))
+            .map(|row| row.name.to_string())
+            .collect();
+        assert_eq!(names, ["docs", "keep.txt"]);
+
+        h.state.remote_filter = RemoteFilter::Ignored;
+        refresh_remote_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.window.get_remote_filter(), 1);
+        let names: Vec<String> = (0..h.models.remote_files.row_count())
+            .filter_map(|index| h.models.remote_files.row_data(index))
+            .map(|row| row.name.to_string())
+            .collect();
+        assert_eq!(names, ["docs", "a.txt"]);
+        assert_eq!(h.window.get_remote_empty_text(), "没有已忽略的条目");
+
+        // 规则被删除后仍停在“已忽略”视图：列表为空，但过滤入口不能消失，
+        // 否则用户无法切回“全部”。
+        h.state.mappings[0].ignored_paths.clear();
+        refresh_remote_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.remote_files.row_count(), 0);
+        assert!(h.window.get_remote_has_entries());
+        assert_eq!(h.window.get_remote_empty_text(), "没有已忽略的条目");
     }
 
     #[test]

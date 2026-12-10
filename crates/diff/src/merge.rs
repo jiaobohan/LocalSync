@@ -12,11 +12,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use localsync_proto::{ManifestEntry, PathBytes, PathKey, PathStyle, SyncMode};
+use localsync_proto::{EntryKind, ManifestEntry, PathBytes, PathKey, PathStyle, SyncMode};
 
 use crate::{
-    Action, Baseline, CompareMode, ConflictChoice, DiffClass, classify_with, plan as decide,
-    same_content,
+    Action, Baseline, CompareMode, ConflictChoice, DiffClass, IgnoreRules, IgnoreScope,
+    classify_with, plan as decide, same_content,
 };
 
 /// 一处折叠碰撞：同一归一化键下的所有原始路径。
@@ -133,6 +133,36 @@ pub fn plan_mapping_with(
     compare: CompareMode,
     choices: impl Fn(&PathKey) -> Option<ConflictChoice>,
 ) -> MappingPlan {
+    plan_mapping_with_ignores(
+        local,
+        remote,
+        baseline,
+        style,
+        mode,
+        compare,
+        &IgnoreRules::default(),
+        choices,
+    )
+}
+
+/// 与 [`plan_mapping_with`] 相同，并先应用关系级忽略规则。
+///
+/// - 规则自身或子树内的键整条跳过：不拉取、不删除、不参与一致性校验；
+/// - 仅作为规则**祖先**的目录键也跳过：否则严格模式移走父目录会连带删掉被忽略的
+///   内容，而宽松模式留下的空目录又永远无法收敛；
+/// - 规则不进入清单：被忽略的本机条目仍发布给对端，避免对端严格模式把"清单里没有"
+///   误当成"源端不存在"而删除自己的副本。
+#[allow(clippy::too_many_arguments)]
+pub fn plan_mapping_with_ignores(
+    local: &[ManifestEntry],
+    remote: &[ManifestEntry],
+    baseline: impl Fn(&PathKey) -> Option<Baseline>,
+    style: PathStyle,
+    mode: SyncMode,
+    compare: CompareMode,
+    ignores: &IgnoreRules,
+    choices: impl Fn(&PathKey) -> Option<ConflictChoice>,
+) -> MappingPlan {
     let local_index = group_by_key(local, style);
     let remote_index = group_by_key(remote, style);
 
@@ -144,6 +174,19 @@ pub fn plan_mapping_with(
     for key in keys {
         let locals = local_index.get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let remotes = remote_index.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+
+        // 忽略规则先于碰撞与分类：被忽略的子树既不产生动作，也不产生冲突。
+        // 祖先键只在它确实是目录时跳过——文件路径不可能包含被忽略的子项，
+        // 若对端给出 "a" 为文件、规则为 "a/b"，仍应按正常类型冲突处理。
+        let contains_dir = locals
+            .iter()
+            .chain(remotes.iter())
+            .any(|entry| entry.kind == EntryKind::Dir);
+        match ignores.scope(&key) {
+            IgnoreScope::Ignored => continue,
+            IgnoreScope::AncestorOfIgnored if contains_dir => continue,
+            IgnoreScope::AncestorOfIgnored | IgnoreScope::None => {}
+        }
 
         let mut paths: BTreeMap<Vec<u8>, PathBytes> = BTreeMap::new();
         for entry in locals.iter().chain(remotes.iter()) {
@@ -538,6 +581,104 @@ mod tests {
         );
         assert_eq!(plan.summary.local_only, 1);
         assert_eq!(plan.summary.trashes, 1);
+    }
+
+    #[test]
+    fn ignored_subtree_is_excluded_from_both_sides() {
+        let local = [
+            dir("cache"),
+            file("cache/a.bin", 2, 1),
+            file("keep.txt", 1, 2),
+        ];
+        let remote = [
+            dir("cache"),
+            file("cache/b.bin", 3, 3),
+            file("keep.txt", 1, 2),
+        ];
+        let ignores = IgnoreRules::new([PathBytes::from_utf8("cache")
+            .unwrap()
+            .key(PathStyle::Sensitive)]);
+        let plan = plan_mapping_with_ignores(
+            &local,
+            &remote,
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Strict,
+            CompareMode::Hash,
+            &ignores,
+            |_| None,
+        );
+        assert!(
+            plan.items
+                .iter()
+                .all(|item| !item.key.as_bytes().starts_with(b"cache")),
+            "忽略目录及其子项都不应进入计划"
+        );
+        assert_eq!(plan.summary.total, 1, "只保留同级未忽略条目");
+        assert_eq!(plan.summary.same, 1);
+    }
+
+    #[test]
+    fn ancestor_of_an_ignored_path_is_not_deleted() {
+        // 严格模式 + 本机独有目录：规则在子路径上时不能把父目录整棵移入回收站，
+        // 否则会连带删掉被忽略的内容。父目录跳过，未忽略的兄弟文件照常删除。
+        let local = [
+            dir("build"),
+            file("build/keep.txt", 1, 1),
+            file("build/tmp/scratch.bin", 2, 2),
+        ];
+        let ignores = IgnoreRules::new([PathBytes::from_utf8("build/tmp")
+            .unwrap()
+            .key(PathStyle::Sensitive)]);
+        let plan = plan_mapping_with_ignores(
+            &local,
+            &[],
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Strict,
+            CompareMode::Hash,
+            &ignores,
+            |_| None,
+        );
+        let trashed: Vec<String> = plan
+            .effects()
+            .map(|item| item.local.as_ref().unwrap().path.display_lossy())
+            .collect();
+        assert_eq!(trashed, ["build/keep.txt"], "只删未忽略的兄弟文件");
+        assert!(
+            plan.items
+                .iter()
+                .all(|item| !item.key.as_bytes().starts_with(b"build/tmp")),
+            "被忽略的子树不进入计划"
+        );
+        assert!(
+            plan.items
+                .iter()
+                .all(|item| item.key.as_bytes() != b"build"),
+            "包含被忽略内容的父目录不得整体删除"
+        );
+    }
+
+    #[test]
+    fn ignored_folder_does_not_match_a_sibling_with_the_same_prefix() {
+        let ignores = IgnoreRules::new([PathBytes::from_utf8("cache")
+            .unwrap()
+            .key(PathStyle::Sensitive)]);
+        let plan = plan_mapping_with_ignores(
+            &[],
+            &[file("cache2.bin", 1, 1)],
+            |_| None,
+            PathStyle::Sensitive,
+            SyncMode::Loose,
+            CompareMode::Hash,
+            &ignores,
+            |_| None,
+        );
+        assert_eq!(plan.summary.pulls, 1);
+        assert_eq!(
+            plan.items[0].remote.as_ref().unwrap().path.display_lossy(),
+            "cache2.bin"
+        );
     }
 
     #[test]

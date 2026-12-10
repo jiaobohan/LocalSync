@@ -13,6 +13,7 @@
 | `baseline` | `sync_state`（`doc/Database.md` 第 5 表） | `Option<Baseline>`：`None` 表示无基线 |
 | `mode` | 映射默认值 / 单次覆盖 | `Loose`（默认）/ `Strict` |
 | `compare` | 本次检查的判等口径 | `Hash`（默认）/ `NameOnly`（界面临时开关，进程内保持、不写基线） |
+| `ignore` | 关系级忽略规则（`ignore_rules`） | 本机关系上的规则集；在分类前按归一化键过滤，不进入清单 |
 | `choice` | 用户选择 | 仅冲突时存在：`KeepRemote` / `KeepBoth` / `KeepLocal` |
 
 `Entry` 的比较字段：`kind`、`size`、`hash`、`mtime_ns`。
@@ -68,6 +69,13 @@ same(l, r, NameOnly) = l.kind == r.kind            // 只看路径键与类型�
 
 碰撞条目**保留在清单里**：本机扫描不再把同键条目剔除，对端才能在清单交换后把该键判为 `PathCollision`；
 `FileOpen` 命中碰撞键时直接 `FileAbort`（`PathRejected`），不做"按 key 任取一条"的猜测。
+
+**忽略规则**（`diff::IgnoreRules`，`plan_mapping_with_ignores`）：在碰撞与分类之前按归一化键判断。
+
+- 键等于规则或位于规则子树内（`IgnoreScope::Ignored`）→ 整条跳过，不拉取、不删除、不计入差异；
+- 键是某条规则的严格祖先（`IgnoreScope::AncestorOfIgnored`）且本键是目录 → 也跳过，避免严格模式移走父目录时连带删掉被忽略内容；
+- 前缀必须落在 `/` 分段边界上：规则 `cache` 不命中 `cache2`；
+- 规则不改变清单：被忽略的本机条目仍发布给对端，防止对端严格模式误删；规则也不进入协议。
 
 ## 三、动作矩阵（`diff::plan`）
 
@@ -167,7 +175,7 @@ Idle
 
 **M7 预演 / 执行拆分**：`Prepare`（全扫 → 取清单 → 分类 → 计划）与 `Execute`（G3 确认后执行 → 校验）拆成两次调用，中间的状态是 `Prepared`。预演结果（待删清单、冲突清单、动作统计）通过事件交给 UI；G3 确认与逐路径冲突选择通过命令回来，等待期间不做任何用户数据写入。预演取清单时若本进程缓存过同一代 / 摘要的条目，发送 `known_*` 走 `MANIFEST_SKIP`，对端回 `ManifestNotModified` 时直接复用缓存（不重传未变化条目）；缓存不持久化，进程重启后首轮检查仍是完整交换。CLI 的 `sync_mapping` 仍是一次调用，内部等价于 `Prepare` → 同步确认回调 → `Execute`；`pull_mapping` 跳过 G3，只供测试与已自行确认的调用方。预演占用的严格方向（G2）在取消或执行结束时释放。
 
-**M6 校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
+**M6 校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。忽略规则在读基线 / 分类前应用，命中条目不计入校验差异。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
 
 失败与中断：
 

@@ -371,6 +371,195 @@ async fn browse_reads_peer_tree_before_local_root_is_chosen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn ignore_rules_skip_a_subtree_and_survive_preview_execute() {
+    let a_data = temp_dir("ignore-data-a");
+    let b_data = temp_dir("ignore-data-b");
+    let a_root = temp_dir("ignore-root-a");
+    let b_root = temp_dir("ignore-root-b");
+
+    fs::create_dir_all(a_root.join("cache")).unwrap();
+    fs::write(a_root.join("keep.txt"), b"keep").unwrap();
+    fs::write(a_root.join("cache2.txt"), b"prefix sibling").unwrap();
+    fs::write(a_root.join("cache/secret.bin"), b"secret").unwrap();
+
+    let mut a = host(&a_data, "ignore-a");
+    let mut b = host(&b_data, "ignore-b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    // 在文件结构面板选中 "cache"：规则随 Mappings 事件回到界面。
+    b.send(HostCommand::SetIgnore {
+        mapping_id,
+        path: PathBuf::from("cache"),
+        ignored: true,
+    });
+    let event = wait_for(&mut b, "忽略规则落库", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter().any(|mapping| {
+                mapping.mapping_id == mapping_id
+                    && mapping
+                        .ignored_paths
+                        .iter()
+                        .any(|rule| rule.path == Path::new("cache"))
+            })
+        })
+    })
+    .await;
+    let ignored_key = mappings(&event)
+        .unwrap()
+        .iter()
+        .find(|mapping| mapping.mapping_id == mapping_id)
+        .unwrap()
+        .ignored_paths[0]
+        .path_key
+        .clone();
+    assert_eq!(ignored_key.as_bytes(), b"cache");
+
+    // 预演：cache 及其子项不出现，前缀相同的 cache2.txt 不受影响。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
+    });
+    let event = wait_for(&mut b, "忽略后的预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    let paths: Vec<String> = preview
+        .items
+        .iter()
+        .map(|item| item.path.display().to_string())
+        .collect();
+    assert!(
+        paths
+            .iter()
+            .all(|path| path != "cache" && !path.starts_with("cache/")),
+        "被忽略子树不得进入预演：{paths:?}"
+    );
+    assert!(paths.iter().any(|path| path == "keep.txt"));
+    assert!(paths.iter().any(|path| path == "cache2.txt"));
+
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "忽略后的执行", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(fs::read(b_root.join("keep.txt")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(b_root.join("cache2.txt")).unwrap(),
+        b"prefix sibling"
+    );
+    assert!(!b_root.join("cache").exists(), "被忽略目录不得被创建");
+
+    // 取消忽略后重新计算：同一棵子树恢复为可拉取。
+    b.send(HostCommand::SetIgnore {
+        mapping_id,
+        path: PathBuf::from("cache"),
+        ignored: false,
+    });
+    wait_for(&mut b, "取消忽略", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.ignored_paths.is_empty())
+        })
+    })
+    .await;
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
+    });
+    let event = wait_for(&mut b, "取消忽略后的预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert!(
+        preview
+            .items
+            .iter()
+            .any(|item| item.path == Path::new("cache/secret.bin")),
+        "取消忽略后子项必须重新出现在预演中：{:?}",
+        preview.items
+    );
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    wait_for(&mut b, "取消忽略后的执行", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    assert_eq!(
+        fs::read(b_root.join("cache/secret.bin")).unwrap(),
+        b"secret"
+    );
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn inbound_side_can_preview_and_execute_over_the_same_session() {
     let a_data = temp_dir("duplex-a");
     let b_data = temp_dir("duplex-b");

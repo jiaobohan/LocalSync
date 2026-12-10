@@ -38,12 +38,12 @@ pub use error::{EngineError, ManifestSourceError, Result};
 pub use hooks::{EngineHooks, HookError, HookPoint, NoHooks};
 pub use host::{
     ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
-    KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewCounts,
-    PreviewItemView, ProgressView, RemoteFileView, RemoteFilesView, ShareView, SyncPreviewView,
-    SyncSummaryView, SyncTerminalView, TrashView, TrustedDeviceView,
+    IgnoredPathView, KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass,
+    PreviewCounts, PreviewItemView, ProgressView, RemoteFileView, RemoteFilesView, ShareView,
+    SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView, TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
-pub use localsync_diff::{CompareMode, ConflictChoice};
+pub use localsync_diff::{CompareMode, ConflictChoice, IgnoreRules, IgnoreScope};
 pub use manifest::{
     FixtureManifestSource, ManifestHeader, ManifestSource, ManifestStream, NoManifestSource,
     SnapshotStream,

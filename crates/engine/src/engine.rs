@@ -20,7 +20,9 @@ use std::{
     sync::Arc,
 };
 
-use localsync_diff::{Baseline, CompareMode, ConflictChoice, MappingPlan, plan_mapping_with};
+use localsync_diff::{
+    Baseline, CompareMode, ConflictChoice, IgnoreRules, MappingPlan, plan_mapping_with_ignores,
+};
 use localsync_fs::{ScanOptions, ScanReport, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
@@ -977,6 +979,46 @@ impl Engine {
         }
     }
 
+    /// 读取一条关系的忽略规则。
+    ///
+    /// 规则只影响本机计划与校验，不进入清单、不跨设备同步；`diff` 按归一化键
+    /// 做分段前缀匹配。
+    pub fn ignore_rules(
+        &self,
+        mapping_id: MappingId,
+    ) -> Result<Vec<localsync_store::IgnoreRuleRecord>> {
+        Ok(self.store.ignore_rules(mapping_id)?)
+    }
+
+    /// 新增一条忽略规则。路径键与展示路径由边界层派生后传入。
+    pub fn add_ignore(
+        &mut self,
+        mapping_id: MappingId,
+        path_key: &[u8],
+        path: &[u8],
+        now_ms: i64,
+    ) -> Result<()> {
+        self.store
+            .add_ignore_rule(mapping_id, path_key, path, now_ms)?;
+        Ok(())
+    }
+
+    /// 删除一条忽略规则。
+    pub fn remove_ignore(&mut self, mapping_id: MappingId, path_key: &[u8]) -> Result<()> {
+        self.store.remove_ignore_rule(mapping_id, path_key)?;
+        Ok(())
+    }
+
+    /// 把持久化规则转成 `diff` 的比较集合。
+    pub(crate) fn ignore_set(&self, mapping_id: MappingId) -> Result<IgnoreRules> {
+        let rules = self.store.ignore_rules(mapping_id)?;
+        Ok(IgnoreRules::new(
+            rules
+                .into_iter()
+                .map(|rule| PathKey::from_bytes(rule.path_key)),
+        ))
+    }
+
     /// 读取某映射的全部基线（`sync_state`）。
     pub fn baselines(&self, mapping_id: MappingId) -> Result<HashMap<PathKey, Baseline>> {
         let rows = self.store.baselines(mapping_id)?;
@@ -1048,13 +1090,15 @@ impl Engine {
             )));
         };
         let baselines = self.baselines(mapping_id)?;
-        Ok(plan_mapping_with(
+        let ignores = self.ignore_set(mapping_id)?;
+        Ok(plan_mapping_with_ignores(
             &snapshot.entries,
             remote,
             |key| baselines.get(key).copied(),
             config.style,
             mode,
             compare,
+            &ignores,
             |key| choices.get(key).copied().or(default_choice),
         ))
     }
@@ -1076,13 +1120,15 @@ impl Engine {
     ) -> Result<MappingPlan> {
         let style = self.scanning_style().ok_or(EngineError::ScanningDisabled)?;
         let baselines = self.baselines(mapping_id)?;
-        Ok(plan_mapping_with(
+        let ignores = self.ignore_set(mapping_id)?;
+        Ok(plan_mapping_with_ignores(
             local,
             remote,
             |key| baselines.get(key).copied(),
             style,
             mode,
             compare,
+            &ignores,
             |key| choices.get(key).copied().or(default_choice),
         ))
     }

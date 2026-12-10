@@ -8,6 +8,7 @@
 
 mod cache;
 mod devices;
+mod ignore;
 mod log;
 mod mappings;
 mod schema;
@@ -18,6 +19,7 @@ mod trash;
 
 pub use cache::HashCacheEntry;
 pub use devices::{DeviceRecord, NewDevice, TrustState};
+pub use ignore::{IgnoreRuleRecord, MAX_IGNORE_RULES};
 pub use log::{SyncLogId, SyncLogRecord, SyncStatus};
 pub use mappings::{DirectoryRecord, ListingChange, MappingOrigin, MappingRecord, ShareRecord};
 pub use schema::SCHEMA_VERSION;

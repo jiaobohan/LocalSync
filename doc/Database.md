@@ -1,6 +1,6 @@
 # 数据库规格
 
-本文件是 `store` crate 的可执行规格：九张表的 schema、列语义、事务边界与迁移规则。语义来源是 `doc/Design.md`。
+本文件是 `store` crate 的可执行规格：十张表的 schema、列语义、事务边界与迁移规则。语义来源是 `doc/Design.md`。
 
 ## 一、通用约定
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 引擎 | SQLite 3（`rusqlite` bundled） |
 | PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
-| schema 版本 | `PRAGMA user_version`（当前 `7`；目录与关系模型引入 `5`，`sync_log` 口径列引入 `6`，本机设置表引入 `7`，见第四节） |
+| schema 版本 | `PRAGMA user_version`（当前 `8`；目录与关系模型引入 `5`，`sync_log` 口径列引入 `6`，本机设置表引入 `7`，关系级忽略规则引入 `8`，见第四节） |
 | 表选项 | `STRICT`（列类型受检）+ 主键单列的普通表；`WITHOUT ROWID` 用于纯键值缓存表 |
 | 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
 | 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
@@ -266,6 +266,27 @@ CREATE TABLE settings (
 
 键值对只存本机偏好，不对账、不跨设备同步。当前唯一的键是 `device_name`（展示用设备名，默认取系统主机名）：改名即覆盖该行，下次启动优先于默认值，后续握手用新名字；跨设备可见的名称仍以 `Hello.device_name` 为准，本表不参与协议。写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）。
 
+### 10. `ignore_rules` — 关系级忽略规则
+
+```sql
+CREATE TABLE ignore_rules (
+    mapping_id BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key   BLOB    NOT NULL CHECK (length(path_key) > 0),
+    path       BLOB    NOT NULL CHECK (length(path) > 0),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+```
+
+| 列 | 语义 |
+| --- | --- |
+| `mapping_id` | 规则所属关系；删除关系时级联删除 |
+| `path_key` | 协议归一化键；匹配按 `/` 分段做前缀，忽略目录即忽略整棵子树 |
+| `path` | 本机平台编码的相对路径，仅用于界面展示与回传命令 |
+| `created_at` | 规则创建时间（Unix 毫秒） |
+
+规则是**本机关系上的偏好**：只影响本机生成计划与同步后校验，不进入清单、不跨设备同步、不改变协议消息。同一相对路径在不同关系上互不影响；同一关系的重复添加保持原行（幂等）。被忽略的本机条目仍发布在清单里，避免对端严格模式把“清单里没有”误判成源端不存在而删除自己的副本。
+
 ## 三、事务边界
 
 | 场景 | 事务内容 |
@@ -284,6 +305,7 @@ CREATE TABLE settings (
 | 删除关系 | `grants.revoked_at` 置位 → 删除 `mappings` → 清理无人引用的远端 / 本机目录节点，同事务 |
 | 修改镜像本机目录 | 旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
 | 修改本机设置 | 单条 `settings` upsert；握手广播在事务提交成功后进行 |
+| 新增 / 取消忽略规则 | 单条 `ignore_rules` insert / delete；预演结果在命令处理时作废 |
 
 WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢复依赖补记规则与原子写。
 
@@ -295,6 +317,7 @@ WAL 的收益在并发与 fsync 抖动，**不** 代表"防强杀"：崩溃恢�
 - v5 是**目录 / 关系重建**：迁移期间临时 `PRAGMA foreign_keys=OFF` 与 `legacy_alter_table=ON`，重建后恢复并使用 `PRAGMA foreign_key_check` 校验；
 - v6 只加列，不重建表：`sync_log.content_verified` 默认 `1`，历史会话一律视为已校验内容；
 - v7 只新增 `settings` 表，不重建已有表；旧库没有该表时迁移后为空（设备名回到默认值）；
+- v8 只新增 `ignore_rules` 表，不重建已有表；旧库迁移后规则为空（所有条目照常同步）；
 - 迁移在单事务内完成，失败回滚并保留原 `user_version`；
 - `hash_cache` 与 `sync_state` 可重建；`devices`、`directories`、`grants`、`mappings`、`trash_index` 必须保留。
 
@@ -349,6 +372,20 @@ ALTER TABLE sync_log
 CREATE TABLE settings (
     key   TEXT NOT NULL PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
     value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+```
+
+单事务内建表并递增 `user_version`；只加表，不重写已有行。
+
+### v7 → v8（关系级忽略规则）
+
+```sql
+CREATE TABLE ignore_rules (
+    mapping_id BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key   BLOB    NOT NULL CHECK (length(path_key) > 0),
+    path       BLOB    NOT NULL CHECK (length(path) > 0),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (mapping_id, path_key)
 ) STRICT, WITHOUT ROWID;
 ```
 

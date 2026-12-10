@@ -706,12 +706,21 @@ impl Engine {
         )?;
         let first_strict_sync =
             mode == SyncMode::Strict && !self.store().has_successful_strict_sync(mapping_id)?;
+        // G3 的 10% 阈值只看会参与计划的条目：被忽略的内容既不会被删除，
+        // 也不应抬高分母稀释删除比例。
+        let style = self.path_style()?;
+        let ignores = self.ignore_set(mapping_id)?;
+        let total_entries = snapshot
+            .entries
+            .iter()
+            .filter(|entry| !ignores.scope(&entry.path.key(style)).matches())
+            .count();
         Ok(PreparedSync {
             mapping_id,
             mode,
             compare,
             plan,
-            total_entries: snapshot.entries.len(),
+            total_entries,
             first_strict_sync,
             local: Arc::new(snapshot),
             remote,

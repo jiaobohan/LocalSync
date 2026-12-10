@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::{Result, StoreError};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// 建表 DDL。与 `doc/Database.md` 第二节逐表对应。
 const DDL: &str = r#"
@@ -143,6 +143,14 @@ CREATE INDEX trash_pending ON trash_index(directory_id, expires_at) WHERE restor
 CREATE TABLE settings (
     key   TEXT NOT NULL PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
     value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE ignore_rules (
+    mapping_id BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key   BLOB    NOT NULL CHECK (length(path_key) > 0),
+    path       BLOB    NOT NULL CHECK (length(path) > 0),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (mapping_id, path_key)
 ) STRICT, WITHOUT ROWID;
 "#;
 
@@ -403,15 +411,22 @@ pub(crate) fn migrate(conn: &Connection) -> Result<u32> {
             migrate_v4_to_v5(conn)?;
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
             Ok(SCHEMA_VERSION)
         }
         5 => {
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
             Ok(SCHEMA_VERSION)
         }
         6 => {
             migrate_v6_to_v7(conn)?;
+            migrate_v7_to_v8(conn)?;
+            Ok(SCHEMA_VERSION)
+        }
+        7 => {
+            migrate_v7_to_v8(conn)?;
             Ok(SCHEMA_VERSION)
         }
         version if version > SCHEMA_VERSION => Err(StoreError::SchemaTooNew {
@@ -479,6 +494,25 @@ fn migrate_v6_to_v7(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v7 → v8：新增关系级忽略规则表；只增表，不动已有行。
+const V7_TO_V8: &str = r#"
+CREATE TABLE ignore_rules (
+    mapping_id BLOB    NOT NULL REFERENCES mappings(mapping_id) ON DELETE CASCADE,
+    path_key   BLOB    NOT NULL CHECK (length(path_key) > 0),
+    path       BLOB    NOT NULL CHECK (length(path) > 0),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+"#;
+
+fn migrate_v7_to_v8(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(V7_TO_V8)?;
+    tx.pragma_update(None, "user_version", 8_u32)?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -518,6 +552,7 @@ mod tests {
                 "directories",
                 "grants",
                 "hash_cache",
+                "ignore_rules",
                 "mappings",
                 "settings",
                 "sync_log",
@@ -668,8 +703,10 @@ mod tests {
         let conn = connection();
         migrate(&conn).unwrap();
         // 模拟 v6 库：没有 settings 表，user_version = 6。
-        conn.execute_batch("DROP TABLE settings; PRAGMA user_version = 6;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE ignore_rules; DROP TABLE settings; PRAGMA user_version = 6;",
+        )
+        .unwrap();
 
         assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
         let rows: i64 = conn
@@ -690,6 +727,21 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v7_database_gains_the_ignore_rules_table() {
+        let conn = connection();
+        migrate(&conn).unwrap();
+        // 模拟 v7 库：没有忽略规则表，user_version = 7。
+        conn.execute_batch("DROP TABLE ignore_rules; PRAGMA user_version = 7;")
+            .unwrap();
+
+        assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ignore_rules", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "v8 只建表，不写入默认规则");
     }
 
     #[test]

@@ -182,6 +182,15 @@ pub enum HostCommand {
         /// 映射。
         mapping_id: MappingId,
     },
+    /// 为一条关系新增 / 取消忽略规则。规则只在本机生效，不进入清单。
+    SetIgnore {
+        /// 映射。
+        mapping_id: MappingId,
+        /// 相对共享目录根的路径（来自文件结构面板）。
+        path: PathBuf,
+        /// `true` 新增规则，`false` 删除同键规则。
+        ignored: bool,
+    },
     /// 预演：全扫 + 取清单 + 计划，零用户数据写入。
     SyncPreview {
         /// 映射。
@@ -229,6 +238,15 @@ pub struct PeerView {
     pub protocol_version: u16,
 }
 
+/// 一条忽略规则的用户面视图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoredPathView {
+    /// 相对共享目录根的路径（展示 / 回传命令）。
+    pub path: PathBuf,
+    /// 协议归一化键；界面用它判断子树与“上级已忽略”。
+    pub path_key: PathKey,
+}
+
 /// 一条映射的用户面视图。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingView {
@@ -258,6 +276,8 @@ pub struct MappingView {
     pub peer_generation: u64,
     /// 对端上次报告的摘要。
     pub peer_digest: Option<String>,
+    /// 本机生效的忽略规则（只影响本机计划，不跨设备同步）。
+    pub ignored_paths: Vec<IgnoredPathView>,
 }
 
 /// 本地共享目录视图。
@@ -1213,6 +1233,35 @@ impl Host {
                 Ok(()) => self.emit_local_changes(),
                 Err(error) => self.error(&error),
             },
+            HostCommand::SetIgnore {
+                mapping_id,
+                path,
+                ignored,
+            } => {
+                // 忽略规则会改变计划；已预演的结果立即作废，严格租约也一起释放。
+                if let Some(prepared) = self.prepared.take()
+                    && prepared.mapping_id == mapping_id
+                {
+                    self.engine.cancel_sync(&prepared);
+                }
+                let result = (|| -> Result<()> {
+                    let bytes = platform::encode_relative_path(&path)?;
+                    let key = bytes.key(platform::path_style());
+                    if ignored {
+                        let encoded = platform::encode_path(&path)?;
+                        let now = self.engine.now_ms();
+                        self.engine
+                            .add_ignore(mapping_id, key.as_bytes(), &encoded, now)?;
+                    } else {
+                        self.engine.remove_ignore(mapping_id, key.as_bytes())?;
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => self.emit_mappings(),
+                    Err(error) => self.error(&error),
+                }
+            }
             HostCommand::TrashList { mapping_id } => self.emit_trash(mapping_id),
             HostCommand::TrashRestore { trash_id } => {
                 let now = self.engine.now_ms();
@@ -2475,6 +2524,22 @@ fn mapping_views(engine: &Engine) -> Vec<MappingView> {
             peer_digest: record
                 .peer_digest
                 .map(|digest| short_hex(digest.as_bytes())),
+            ignored_paths: ignored_path_views(engine, record.mapping_id),
+        })
+        .collect()
+}
+
+fn ignored_path_views(engine: &Engine, mapping_id: MappingId) -> Vec<IgnoredPathView> {
+    engine
+        .ignore_rules(mapping_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|rule| {
+            let path = platform::decode_path(&rule.path).ok()?;
+            Some(IgnoredPathView {
+                path,
+                path_key: PathKey::from_bytes(rule.path_key),
+            })
         })
         .collect()
 }

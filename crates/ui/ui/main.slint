@@ -104,6 +104,12 @@ export struct RemoteFileRow {
     depth: int,
     is-dir: bool,
     expanded: bool,
+    // 自身或上级被忽略：行仍显示，但不会进入同步计划。
+    ignored: bool,
+    // 本行未被忽略，但子树里有规则；仅用于提示。
+    contains-ignored: bool,
+    // 规则正好落在本行，可取消；上级忽略的行不提供取消按钮。
+    own-ignore: bool,
 }
 
 // 本机身份明细：固定标签宽度，保证桌面 / 移动端数值列对齐。
@@ -612,6 +618,10 @@ export component MainWindow inherits Window {
     in property <bool> remote-loading: false;
     in property <string> remote-error: "";
     in property <string> remote-summary: "";
+    in property <string> remote-empty-text: "对方目录为空";
+    in property <bool> remote-has-entries: false;
+    // 0 = 全部（不含已忽略），1 = 已忽略。
+    in property <int> remote-filter: 0;
     in property <bool> remote-truncated: false;
     in property <[string]> trusted-names;
     in property <string> selected-mapping: "";
@@ -773,6 +783,8 @@ export component MainWindow inherits Window {
     callback select-mapping(id: string);
     callback clear-mapping-selection();
     callback toggle-remote-row(id: int);
+    callback toggle-remote-ignore(id: int);
+    callback remote-filter-changed(index: int);
     callback preview-mapping();
     callback execute-sync();
     callback leave-preview();
@@ -1751,6 +1763,13 @@ export component MainWindow inherits Window {
                                             }
                                         }
 
+                                        if !root.remote-loading && root.remote-error == "" && root.remote-has-entries : Segmented {
+                                            height: 30px;
+                                            options: ["全部", "已忽略"];
+                                            current-index: root.remote-filter;
+                                            changed(index) => { root.remote-filter-changed(index); }
+                                        }
+
                                         if root.remote-loading : Text {
                                             text: "正在读取对方共享目录…";
                                             font-size: Theme.font-small;
@@ -1763,7 +1782,7 @@ export component MainWindow inherits Window {
                                             wrap: word-wrap;
                                         }
                                         if !root.remote-loading && root.remote-error == "" && root.remote-files.length == 0 : Text {
-                                            text: "对方目录为空";
+                                            text: root.remote-empty-text;
                                             font-size: Theme.font-small;
                                             color: Theme.text-muted;
                                         }
@@ -1781,38 +1800,8 @@ export component MainWindow inherits Window {
                                                     if (row.is-dir) { root.toggle-remote-row(row.id); }
                                                 }
 
-                                                HorizontalBox {
-                                                    padding-left: Theme.space-1 + row.depth * 14px;
-                                                    padding-right: Theme.space-1;
-                                                    spacing: Theme.space-1;
-                                                    Text {
-                                                        width: 12px;
-                                                        text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
-                                                        font-size: Theme.font-caption;
-                                                        color: Theme.text-muted;
-                                                        vertical-alignment: center;
-                                                    }
-                                                    Icon {
-                                                        name: row.is-dir ? "folder" : "file";
-                                                        size: 14px;
-                                                        color: row.is-dir ? Theme.text-secondary : Theme.text-muted;
-                                                    }
-                                                    Text {
-                                                        text: row.name;
-                                                        font-size: Theme.font-small;
-                                                        color: row.is-dir ? Theme.text : Theme.text-secondary;
-                                                        vertical-alignment: center;
-                                                        horizontal-stretch: 1;
-                                                        overflow: elide;
-                                                    }
-                                                    Text {
-                                                        text: row.detail;
-                                                        font-size: Theme.font-caption;
-                                                        color: Theme.text-muted;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-
+                                                // 触摸层放在内容下面：右侧“忽略 / 取消”按钮在上层，
+                                                // 点按钮不会同时触发目录展开。
                                                 remote-touch := TouchArea {
                                                     enabled: row.is-dir;
                                                     clicked => {
@@ -1832,6 +1821,69 @@ export component MainWindow inherits Window {
                                                             return accept;
                                                         }
                                                         return reject;
+                                                    }
+                                                }
+
+                                                HorizontalBox {
+                                                    padding-left: Theme.space-1 + row.depth * 14px;
+                                                    padding-right: Theme.space-1;
+                                                    spacing: Theme.space-1;
+                                                    // 图标、提示、大小与操作列位置固定：各行右侧始终对齐，
+                                                    // 不因缺省提示或继承忽略而左右漂移。
+                                                    cross-axis-alignment: center;
+                                                    Text {
+                                                        width: 12px;
+                                                        text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-muted;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Icon {
+                                                        name: row.is-dir ? "folder" : "file";
+                                                        size: 14px;
+                                                        color: row.ignored ? Theme.warning : row.is-dir ? Theme.text-secondary : Theme.text-muted;
+                                                    }
+                                                    Text {
+                                                        text: row.name;
+                                                        font-size: Theme.font-small;
+                                                        color: row.ignored ? Theme.text-muted : row.is-dir ? Theme.text : Theme.text-secondary;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        width: 64px;
+                                                        // 已忽略视图不再重复“已忽略”；只有“全部”视图里
+                                                        // 通向规则子树的父目录需要提示“含忽略项”。
+                                                        text: row.contains-ignored && !row.ignored ? "含忽略项" : "";
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-muted;
+                                                        horizontal-alignment: right;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        width: 64px;
+                                                        text: row.detail;
+                                                        font-size: Theme.font-caption;
+                                                        color: Theme.text-muted;
+                                                        horizontal-alignment: right;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    // 操作列固定宽度；没有按钮的行也占位，保证按钮列对齐。
+                                                    // “已忽略”视图只保留“取消”，不再提供“忽略”：
+                                                    // 该视图下的父目录只是入口，不能再把整棵子树加入规则。
+                                                    HorizontalBox {
+                                                        width: 44px;
+                                                        alignment: end;
+                                                        if row.own-ignore || (root.remote-filter != 1 && !row.ignored) : AppButton {
+                                                            text: row.own-ignore ? "取消" : "忽略";
+                                                            small: true;
+                                                            ghost: true;
+                                                            enabled: root.mapping-actions-enabled;
+                                                            clicked => { root.toggle-remote-ignore(row.id); }
+                                                        }
                                                     }
                                                 }
                                             }

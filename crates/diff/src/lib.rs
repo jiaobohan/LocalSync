@@ -13,14 +13,17 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod classify;
+mod ignore;
 mod merge;
 mod plan;
 
 pub use classify::{
     Baseline, ChangeSide, CompareMode, DiffClass, classify, classify_with, same_content,
 };
+pub use ignore::{IgnoreRules, IgnoreScope};
 pub use merge::{
     Collision, MappingPlan, PHASE_CREATE_DIR, PHASE_NONE, PHASE_PULL_FILE, PHASE_TRASH_DIR,
     PHASE_TRASH_FILE, PlanSummary, PlannedItem, plan_mapping, plan_mapping_with,
+    plan_mapping_with_ignores,
 };
 pub use plan::{Action, ConflictChoice, plan};
