@@ -277,6 +277,9 @@ export component NavTab inherits Rectangle {
     callback clicked;
 
     min-width: 64px;
+    // 内容布局的隐式上限只有文字宽度，会压住 horizontal-stretch；
+    // 显式放开上限，导航项才能在底栏里等分剩余宽度。
+    max-width: 100000px;
     horizontal-stretch: 1;
     vertical-stretch: 1;
     background: transparent;

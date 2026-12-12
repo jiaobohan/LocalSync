@@ -7075,6 +7075,38 @@ mod tests {
         }
     }
 
+    /// 移动端底部导航三个 Tab 必须等分底栏：NavTab 的内容宽度曾把它们压成
+    /// 64px 靠左排列，360 宽的手机上右侧空出 144px。
+    #[test]
+    fn mobile_bottom_nav_tabs_split_bar_evenly() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.window.set_mobile(true);
+        h.apply(ready_event());
+        for (width, height) in [(360.0_f32, 760.0_f32), (500.0, 800.0)] {
+            for (index, tab) in [(0_i32, 0_i32), (1, 1), (2, 3)] {
+                h.window.set_tab(tab);
+                let image = h.render(width, height);
+                // 选中指示器固定贴在底栏最后两行，用主色像素定位 Tab 中心。
+                let row = image.height() - 2;
+                let xs: Vec<u32> = (0..image.width())
+                    .filter(|x| is_teal(image.get_pixel(*x, row)))
+                    .collect();
+                let (first, last) = (
+                    *xs.first().expect("底部导航没有渲染选中指示器"),
+                    *xs.last().expect("底部导航没有渲染选中指示器"),
+                );
+                let center = (first + last) as f32 / 2.0;
+                let expected = width * (index as f32 + 0.5) / 3.0;
+                assert!(
+                    (center - expected).abs() <= 2.0,
+                    "{width} 宽时第 {} 个 Tab 没有等分底栏：中心 {center}，期望 {expected}",
+                    index + 1
+                );
+            }
+        }
+    }
+
     /// 移动端顶栏内容在 52px 内垂直居中；曾整体贴住屏幕顶边（状态点被裁掉一半）。
     #[test]
     fn mobile_top_bar_centers_content() {

@@ -3886,9 +3886,6 @@ export component MainWindow inherits Window {
         // 移动端底部导航
         // ------------------------------------------------------------------
         if root.mobile && (root.tab != 3 || root.trash-selected-count == 0) : Rectangle {
-            // NavTab 的隐式 max-width 会把整列布局的宽度压到内容宽；
-            // 显式放开，保证移动端单栏始终铺满窗口。
-            max-width: 100000px;
             height: 52px + root.safe-area-insets.bottom;
             background: Theme.surface;
             Rectangle {
@@ -3897,8 +3894,12 @@ export component MainWindow inherits Window {
                 height: 1px;
                 background: Theme.border;
             }
+            // 三格等分底栏：清掉 HorizontalBox 默认的内边距与间距，
+            // 让每个 NavTab 正好占 1/3，触摸热区也覆盖到窗口边缘。
             HorizontalBox {
+                padding: 0px;
                 padding-bottom: root.safe-area-insets.bottom;
+                spacing: 0px;
                 NavTab { text: "设备"; icon-name: "device"; selected: root.tab == 0; clicked => { root.switch-tab(0); } }
                 NavTab { text: "本机"; icon-name: "folder"; selected: root.tab == 1; clicked => { root.switch-tab(1); } }
                 NavTab {
