@@ -1,11 +1,10 @@
-# 测试基建（T2）
+# 测试基建
 
-> 唯一来源：双引擎夹具、可控时钟、故障注入点、恶意清单语料与模型对照器的设计与清单。
-> 功能语义仍以 `doc/Design.md` 为准，里程碑进度与证据只写 `doc/Roadmap.md`。
+本文件是双引擎夹具、可控时钟、故障注入点、恶意清单语料与模型对照器的规格。功能语义以 `doc/Design.md` 为准，命令见 `doc/Dev.md`「定向回归」，里程碑进度与证据只写 `doc/Roadmap.md`。
 
 ## 一、范围
 
-T2 于 2026-12-06 完成，以下基建保留为持续回归：
+以下基建保留为持续回归：
 
 | 基建 | 位置 | 用途 |
 | --- | --- | --- |
@@ -34,28 +33,20 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 - `a` 是映射创建端 / 默认源端，`b` 是接受端 / 默认目标端；`sync_b_to_a` 走反向；
 - 两端都用内存 SQLite 信任库，把对端登记为 `Trusted`；不依赖磁盘数据目录；
 - 根目录是 `TempDir`，`Drop` 时清理；测试不得引用仓库外路径；
-- 会话由真实 QUIC 握手建立；`sync_*` 用 `select!` 同时驱动服务端 `serve` 与客户端
-  `sync_mapping`，不把引擎移出夹具；
-- 需要脚本化服务端（恶意清单、非正常协议流）时，直接拿 `fixture.a.session` 收发消息，
-  不要启动 `serve`。
+- 会话由真实 QUIC 握手建立；`sync_*` 用 `select!` 同时驱动服务端 `serve` 与客户端 `sync_mapping`，不把引擎移出夹具；
+- 需要脚本化服务端（恶意清单、非正常协议流）时，直接拿 `fixture.a.session` 收发消息，不要启动 `serve`。
 
 ## 三、可控时钟
 
-- `engine::Clock` 只影响记录型时间：`created_at` / `updated_at` / `synced_at` /
-  `deleted_at`、回收站过期判定、同步日志时间；
+- `engine::Clock` 只影响记录型时间：`created_at` / `updated_at` / `synced_at` / `deleted_at`、回收站过期判定、同步日志时间；
 - 内容一致性与差异判定仍由哈希与基线裁决，**时钟不参与**；
-- 默认生产实现是 `SystemClock`；夹具 `TestClock` 默认停在 `1_700_000_000_000`，
-  用 `advance_ms` / `set_ms` 推进；
-- `AttemptGate` 的冷却仍用 `Instant::now()`，不在本时钟范围内；配对限速测试直接
-  调用 `AttemptGate` 并显式传入 `Instant`；
-- `fs::cleanup_stale_temps` 的 30 天阈值仍用 `SystemTime::now()`，测试按真实 mtime
-  构造旧临时文件；本时钟只覆盖引擎的 `now_ms` 记录型时间。
+- 默认生产实现是 `SystemClock`；夹具 `TestClock` 默认停在 `1_700_000_000_000`，用 `advance_ms` / `set_ms` 推进；
+- `AttemptGate` 的冷却仍用 `Instant::now()`；配对限速测试直接调用 `AttemptGate` 并显式传入 `Instant`；
+- `fs::cleanup_stale_temps` 的 30 天阈值仍用 `SystemTime::now()`，测试按真实 mtime 构造旧临时文件；本时钟只覆盖引擎的 `now_ms` 记录型时间。
 
 ## 四、崩溃注入点
 
-`EngineHooks::hit` 返回 `HookError` 即中止当前操作；引擎把它转成普通
-`EngineError::Hook`。语义等价于"在该持久化边界进程崩溃"：不会执行的代码路径与
-崩溃一致，磁盘 / 数据库保留注入点当时的真实状态。测试随后重跑，必须自行收敛。
+`EngineHooks::hit` 返回 `HookError` 即中止当前操作；引擎把它转成普通 `EngineError::Hook`。语义等价于“在该持久化边界进程崩溃”：不会执行的代码路径与崩溃一致，磁盘 / 数据库保留注入点当时的真实状态。测试随后重跑，必须自行收敛。
 
 | 注入点 | 位置 | 中止后的持久化状态 | 重跑恢复 | 覆盖 |
 | --- | --- | --- | --- | --- |
@@ -67,47 +58,34 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 | `manifest.before_end` | 清单结束帧发送前 | 对端缺结束帧，整轮作废 | 重连后重取清单 | 同上 |
 | `file.before_finalize` | 文件数据收完、校验 / 原子替换前 | 目标未出现，`.localsync/tmp` 保留临时文件 | 续传并完成校验 | `t2_crash::crash_before_file_finalize_keeps_temp_and_resumes` |
 | `file.after_replace` | 原子替换后、写基线前 | 目标已是完整文件，基线缺失 | 下一轮 `Skip` 补写基线 | `t2_crash::crash_after_file_replace_repairs_baseline_on_retry` |
-| `trash.after_move` | 文件移入回收站后、写索引前 | 文件在 `.localsync/trash`，磁盘移动元数据已写，索引缺失 | 启动 / 下一轮同步从元数据补记索引，可正常撤销 | `t2_crash::crash_after_trash_move_is_recovered_from_disk_metadata` |
+| `trash.after_move` | 文件移入回收站后、写索引前 | 文件在 `.localsync/trash`，磁盘元数据已写，索引缺失 | 启动 / 下一轮同步从元数据补记索引，可正常撤销 | `t2_crash::crash_after_trash_move_is_recovered_from_disk_metadata` |
 | `sync.before_verify` | 执行完成、一致性校验前 | 本机写入已完成，未校验 | 下一轮重扫 / 重取清单并校验 | `t2_crash::crash_before_verify_repairs_on_next_sync` |
 
-**批量持久化带来的新残留状态**：`sync_state` 仍逐文件提交，但 `hash_cache` 要等
-批量 `fsync` 成功后才写（见 `doc/Design.md`「持久化时机」）。因此 `file.after_replace`
-之后任意时刻中止——包括真实断电——都可能留下「基线已写、缓存缺失」。重跑按无缓存
-重算哈希：内容与基线一致则 `Skip` 补写缓存；内容已损坏则判为单方修改并重新拉取。
-缓存缺失只影响速度，不影响正确性；流水线预取的清理路径见 `m5_pipeline` 用例。
+**批量持久化带来的残留状态**：`sync_state` 仍逐文件提交，`hash_cache` 要等批量 `fsync` 成功后才写。因此 `file.after_replace` 之后任意时刻中止——包括真实断电——都可能留下「基线已写、缓存缺失」。重跑按无缓存重算哈希：内容与基线一致则 `Skip` 补写缓存；内容已损坏则判为单方修改并重新拉取。缓存缺失只影响速度，不影响正确性；流水线预取的清理路径见 `m5_pipeline` 用例。
 
 ### 回收站崩溃恢复
 
-`fs::move_to_trash` 在移动**之前**先写磁盘元数据
-`.localsync/trash/<时间戳>[-序号>/.localsync`（原相对路径、类型、大小、删除时间）。
-移动成功但 `trash_index` 未写入时：
+`fs::move_to_trash` 在移动**之前**先写磁盘元数据 `.localsync/trash/<时间戳>[-序号]/.localsync`（原相对路径、类型、大小、删除时间）。移动成功但 `trash_index` 未写入时：
 
 - 宿主启动 / CLI `trash list` 调用 `Engine::recover_trash_index()`；
 - 每轮同步执行开头调用同一恢复逻辑（覆盖 CLI 直接执行同步的场景）；
 - 恢复只补索引、不移动 / 删除用户文件；已有索引行的落点不会重复插入；
-- 没有元数据的旧版目录（T2 之前产生的孤儿）保持原状，不自动认领，避免误判用户文件。
+- 没有元数据的旧版目录（早期实现留下的孤儿）保持原状，不自动认领，避免误判用户文件。
 
 已知边界：
 
-- 注入点是**返回错误**而不是真实 `SIGKILL` / `TerminateProcess`；它能覆盖持久化边界
-  的残留状态，但不能验证进程被强杀时文件系统缓存与 SQLite WAL 的落盘行为。
-  真实强杀仍是手工验收项（自动化只覆盖断连续传），不属于 T2 交付。
-- 新增注入点必须同时更新本表，并增加"崩溃后重跑可恢复"的测试；只加表不加测试视为未完成。
+- 注入点是**返回错误**而不是真实 `SIGKILL` / `TerminateProcess`；它能覆盖持久化边界的残留状态，但不能验证进程被强杀时文件系统缓存与 SQLite WAL 的落盘行为。真实强杀仍是手工验收项，不属于自动化范围。
+- 新增注入点必须同时更新本表，并增加“崩溃后重跑可恢复”的测试；只加表不加测试视为未完成。
 
 ### 跨卷（嵌套挂载点）的测试边界
 
-仓库内的测试必须能在无特权环境下跑：无法 `mount --bind`，也无法保证存在第二个卷。
-因此跨卷只测两层：
+仓库内的测试必须能在无特权环境下跑：无法 `mount --bind`，也无法保证存在第二个卷。因此跨卷只测三层：
 
-- `platform`：`volumes_differ` 的纯判定（四个组合）与 `volume_id` 在同一目录内的一致性
-  （Unix 断言 `Some`，Windows 断言 `None`，固定"Windows 靠链接拒绝"这一取舍）；
-- `fs`：`VolumeCheck` 的“哪一侧在根外卷上”（条目 / 保留区 / 两侧）用注入的卷标识逐条断言；
-  `ScanIssueKind::OtherVolume` 不阻断完整性的表格；`.localsync` 三种占位（普通文件 / 符号链接 /
-  根外卷）的文案；同卷路径仍是移动 → 恢复的字节 roundtrip，且时间戳目录里只有元数据与结构；
+- `platform`：`volumes_differ` 的纯判定（四个组合）与 `volume_id` 在同一目录内的一致性（Unix 断言 `Some`，Windows 断言 `None`，固定“Windows 靠链接拒绝”这一取舍）；
+- `fs`：`VolumeCheck` 的“哪一侧在根外卷上”（条目 / 保留区 / 两侧）用注入的卷标识逐条断言；`ScanIssueKind::OtherVolume` 不阻断完整性的表格；`.localsync` 三种占位（普通文件 / 符号链接 / 根外卷）的文案；同卷路径仍是移动 → 恢复的字节 roundtrip，且时间戳目录里只有元数据与结构；
 - `engine`：在带 `.localsync` 文件的目录上创建共享 / 接受镜像被拒绝，换成普通目录后通过。
 
-真实的嵌套挂载点只做真机手工验收（Debian `mount --bind` 一个目录到映射根下，
-确认预演 → 执行为 `Failed`、源文件不动、已入回收站的条目仍可撤销）。
+真实的嵌套挂载点只做真机手工验收（Debian `mount --bind` 一个目录到映射根下，确认预演 → 执行为 `Failed`、源文件不动、已入回收站的条目仍可撤销）。
 
 ## 五、恶意清单语料
 
@@ -132,8 +110,7 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 | `case-fold-collision` | 归一化键碰撞，`SkipCollision`，不覆盖任何一侧 |
 | `windows-reserved-name` | Windows 兼容检查拒绝（仅 Windows / Android 卷生效） |
 
-线缆语料覆盖：绝对路径、`..`、空段、`.` 段、反斜杠、尾随分隔符、控制字符、NUL、
-文件缺哈希、目录带 `size`、单块 513 条、尾部多余字节、截断帧、声明长度超上限。
+线缆语料覆盖：绝对路径、`..`、空段、`.` 段、反斜杠、尾随分隔符、控制字符、NUL、文件缺哈希、目录带 `size`、单块 513 条、尾部多余字节、截断帧、声明长度超上限。
 
 ## 六、模型对照器
 
@@ -144,19 +121,6 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 - `read_tree` 把真实目录读回模型，逐项断言；
 - `random_bytes` 提供确定性 xorshift 语料。
 
-生产实现仍只有一份：`crates/diff`。新增分类规则时先改生产实现与
-`crates/diff/tests/matrix.rs`，再决定参考模型是否需要同步。
+生产实现仍只有一份：`crates/diff`。新增分类规则时先改生产实现与 `crates/diff/tests/matrix.rs`，再决定参考模型是否需要同步。
 
-## 七、命令
-
-```bash
-cargo test -p localsync-engine --test t2_fixture --offline   # 夹具冒烟
-cargo test -p localsync-engine --test t2_crash --offline     # 崩溃注入
-cargo test -p localsync-engine --test t2_corpus --offline    # 恶意清单语义语料
-cargo test -p localsync-proto --test t2_wire_fuzz --offline  # 线缆语料 + 变异 fuzz
-cargo test -p localsync-fs --offline trash                   # 回收站元数据 / 列表 / 恢复原语
-cargo test -p localsync-engine --test m4_model --offline     # 模型对照
-```
-
-新增夹具时优先扩展 `crates/testkit`，不要在测试文件里复制 `TempDir`、
-端点 / 会话 / 信任库 / 映射对账的样板；测试专用的独立参考实现必须注明用途。
+新增夹具时优先扩展 `crates/testkit`，不要在测试文件里复制 `TempDir`、端点 / 会话 / 信任库 / 映射对账的样板；测试专用的独立参考实现必须注明用途。

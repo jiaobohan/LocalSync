@@ -1,8 +1,8 @@
 # 协议规格
 
-本文件是 `proto` crate 的可执行规格：消息表、编解码、路径编码、版本与能力协商。语义来源是 `doc/Design.md`，此处不重复同步语义，只把"线上字节长什么样"钉死。
+本文件是 `proto` crate 的可执行规格：消息表、编解码、路径编码、版本与能力协商。语义来源是 `doc/Design.md`；此处只把“线上字节长什么样”钉死，不重复同步语义。
 
-**冻结规则**：`proto_version = 2` 为当前契约（v1 的 `MappingInfo` 在 v2 改为携带共享目录名、不再携带同步模式）。此后 **只增不改**：
+**冻结规则**：`proto_version = 2` 为当前契约。此后 **只增不改**：
 
 - 枚举变体只追加到末尾（变体编号即线上 tag）；
 - 结构体字段只追加到末尾（字段顺序即线上顺序）；
@@ -15,18 +15,16 @@
 | --- | --- |
 | 传输 | QUIC（quinn），两端完全对等，连接角色仅由设备 ID 仲裁决定 |
 | 控制流 | 每连接 1 条双向流，承载本文件全部消息 |
-| 数据流 | 每文件 1 条双向流，承载文件字节，帧头由 M5 定义（见第六节） |
+| 数据流 | 每文件 1 条双向流，承载文件字节，帧头见「数据面」 |
 | 分帧 | `u32` 大端长度前缀 + 载荷 |
 | 单帧上限 | 8 MiB（`MAX_CONTROL_FRAME_BYTES`）；超过即断连 |
 | 载荷编码 | bincode 2 `config::standard()`：小端、整数与序列长度用 varint、枚举为 varint 变体号 |
-| 尾部字节 | 解码后必须 **恰好** 消耗完载荷，否则视为协议错误 |
+| 尾部字节 | 解码后必须**恰好**消耗完载荷，否则视为协议错误 |
 | 编码归属 | 只允许 `proto` 定义线上格式；`engine` 不得自行拼字节 |
 
-`u32` 长度前缀是协议的一部分，与 bincode 内部的长度前缀无关：前者给流式读取定边界，后者给变长结构定边界。
+`u32` 长度前缀与 bincode 内部的长度前缀无关：前者给流式读取定边界，后者给变长结构定边界。数据面与控制面分离：文件字节**不**经过 bincode，只在控制流上交换开始 / 接受 / 结束 / 中止。
 
-数据面与控制面分离：文件字节 **不** 经过 bincode（避免一次额外拷贝），只在控制流上交换开始 / 接受 / 结束 / 中止。
-
-控制流双向：两端都可以作为请求方；同一次请求 / 响应序列内保持单方向，收到响应后再发下一条请求。因为请求与响应共用一条流且没有请求 ID，同一条会话同一时刻只允许一个同步方向（对账的对称 `MappingsGet` 除外，双方可并发完成）。唯一例外是双方都声明 `PIPELINED_TRANSFER` 后的文件拉取：允许连续发多条 `FileOpen`，对应关系由**发出顺序**保证（见第六节「流水线拉取」）。
+控制流双向：两端都可以作为请求方；同一次请求 / 响应序列内保持单方向，收到响应后再发下一条请求。因为请求与响应共用一条流且没有请求 ID，同一条会话同一时刻只允许一个同步方向（对账的对称 `MappingsGet` 除外，双方可并发完成）。唯一例外是双方都声明 `PIPELINED_TRANSFER` 后的文件拉取：允许连续发多条 `FileOpen`，对应关系由**发出顺序**保证。
 
 ## 二、握手
 
@@ -44,38 +42,38 @@ A: 读 HelloAck     B: 读 HelloAck
 | `Hello` | 请求 | `protocol_version: u16`、`capabilities: u64`、`device_id: DeviceId`、`device_name: PeerName` |
 | `HelloAck` | 响应 | `protocol_version: u16`、`capabilities: u64`（协商结果）、`device_id: DeviceId`、`device_name: PeerName` |
 
-`device_id` 是 Ed25519 公钥指纹：`BLAKE3(SubjectPublicKeyInfo 公钥字节)` 的前 32 字节。握手阶段它 **只是声称**，身份确认由传输层 SPKI 固定完成（M1）；两者不一致时立即断连。
+`device_id` 是 Ed25519 公钥指纹：`BLAKE3(SubjectPublicKeyInfo 公钥字节)` 的前 32 字节。握手阶段它**只是声称**，身份确认由传输层 SPKI 固定完成；两者不一致时立即断连。
 
 `HelloAck.capabilities` 必须等于 `Hello.capabilities ∩ 本端能力`，接收方按同一公式复算并校验，不一致视为协议错误。
 
 ### 版本协商
 
-- v1 只接受精确相等：`peer.protocol_version != 1` → 发 `Fault { code: UpgradeRequired }` 后 `Bye`；
-- 未来扩展预留版本区间协商，字段不变，只放宽判定条件（属于"只增不改"允许的变更）。
+- `proto_version` 当前为 2；双方值不相等时发 `Fault { code: UpgradeRequired }` 后 `Bye`；
+- 未来扩展预留版本区间协商，字段不变，只放宽判定条件（属于“只增不改”允许的变更）。
 
 ### 能力位
 
 `capabilities` 是 `u64` 位图。发送方必须把未定义位置 0；接收方忽略未定义位，协商时把它们从交集中剔除（向前兼容）。未定义位不参与分帧与解码。
 
-| 位 | 名称 | 必需 | 含义 | 里程碑 |
-| --- | --- | --- | --- | --- |
-| 0 | `STREAMING_MANIFEST` | 是 | 支持 `ManifestBegin/Chunk/End` 流式清单 | M3 |
-| 1 | `MANIFEST_SKIP` | 否 | 支持按代数 + 摘要跳过清单交换（`ManifestNotModified`） | M3 |
-| 2 | `RESUME_OFFSET` | 否 | 支持 `FileAccept.offset` 流内续传 | M5 |
-| 3 | `DIRTY_HINTS` | 否 | 支持 `ChangesHint` 增量告知 | M4 |
-| 4 | `FILE_ID` | 否 | 清单携带 `file_id`（二期，v1 恒 0） | 二期 |
-| 5 | `CHUNKED_HASH` | 否 | 二期分块哈希（v1 恒 0） | 二期 |
-| 6 | `PIPELINED_TRANSFER` | 否 | 拉取方可连续发多条 `FileOpen` 再逐条消费，源端不再逐文件等 `FileDone` | M5 |
-| 7 | `MAPPINGS_NOTIFY` | 否 | 支持 `MappingsChanged` 事件：共享 / 映射变更后通知对端重新对账 | M7ab |
+| 位 | 名称 | 必需 | 含义 |
+| --- | --- | --- | --- |
+| 0 | `STREAMING_MANIFEST` | 是 | 支持 `ManifestBegin/Chunk/End` 流式清单 |
+| 1 | `MANIFEST_SKIP` | 否 | 支持按代数 + 摘要跳过清单交换（`ManifestNotModified`） |
+| 2 | `RESUME_OFFSET` | 否 | 支持 `FileAccept.offset` 流内续传 |
+| 3 | `DIRTY_HINTS` | 否 | 支持 `ChangesHint` 增量告知 |
+| 4 | `FILE_ID` | 否 | 清单携带 `file_id`（二期预留，当前版本恒 0） |
+| 5 | `CHUNKED_HASH` | 否 | 二期分块哈希（当前版本恒 0） |
+| 6 | `PIPELINED_TRANSFER` | 否 | 拉取方可连续发多条 `FileOpen` 再逐条消费，源端不再逐文件等 `FileDone` |
+| 7 | `MAPPINGS_NOTIFY` | 否 | 支持 `MappingsChanged` 事件：共享 / 映射变更后通知对端重新对账 |
 
 规则：
 
 - `agreed = local ∩ peer ∩ SUPPORTED`；
-- `peer` 缺少任一 **必需** 位 → `Fault { code: UpgradeRequired }`；
+- `peer` 缺少任一**必需**位 → `Fault { code: UpgradeRequired }`；
 - 对端声明 `FILE_ID` 但本端未声明时，本端接收的清单中 `file_id` 必须为 `None`，否则 `Fault { code: PathRejected }`；
 - 能力位不参与分帧与解码，缺能力只影响是否使用对应消息。
 
-### 配对（M2）
+### 配对
 
 短码由 TLS 会话密钥导出，用于人眼核对；中间人终结两条独立 TLS 连接，两端 exporter 不同，短码必然不同。
 
@@ -98,34 +96,32 @@ A: 读 HelloAck     B: 读 HelloAck
 
 未配对设备的入站连接视为配对请求：被动端可保留连接等待用户决定（默认 60 秒），拒绝或超时回 `Fault { code: Aborted }`；同一时刻只保留一个请求，其他请求与会话中的请求回 `Fault { code: Busy }`。不新增消息，`PairConfirm` 规则不变。
 
-信任闸门：未配对（`Pending` / `Revoked`）设备除配对流程外只能收到 `Fault { code: Unauthorized }` 后 `Bye`，不得访问映射与清单。
-
-短码、exporter 与私钥 **不落库、不入日志**；信任库只保存设备 ID、公钥、展示名与配对时间。
+信任闸门：未配对（`Pending` / `Revoked`）设备除配对流程外只能收到 `Fault { code: Unauthorized }` 后 `Bye`，不得访问映射与清单。短码、exporter 与私钥**不落库、不入日志**；信任库只保存设备 ID、公钥、展示名与配对时间。
 
 ## 三、消息表
 
 变体编号 = 在 `Msg` 枚举中的声明顺序，从 0 开始，只追加。
 
-| # | 变体 | 类别 | 字段 | 里程碑 |
-| --- | --- | --- | --- | --- |
-| 0 | `Hello` | 握手请求 | 见第二节 | M1 |
-| 1 | `HelloAck` | 握手响应 | 见第二节 | M1 |
-| 2 | `Fault` | 事件 | `code: FaultCode`、`detail: String`（≤256 字节） | M1 |
-| 3 | `Bye` | 事件 | `reason: ByeReason` | M1 |
-| 4 | `MappingsGet` | 请求 | 无 | M3 |
-| 5 | `MappingsListing` | 响应 | `mappings: Vec<MappingInfo>`（≤256 条） | M3 |
-| 6 | `ManifestOpen` | 请求 | `mapping_id`、`known_generation: Option<u64>`、`known_digest: Option<Digest>` | M3 |
-| 7 | `ManifestNotModified` | 响应 | `mapping_id`、`generation: u64` | M3 |
-| 8 | `ManifestBegin` | 响应 | `mapping_id`、`generation`、`entry_count: u64`、`total_bytes: u64`、`digest: Digest` | M3 |
-| 9 | `ManifestChunk` | 响应 | `seq: u32`、`entries: Vec<ManifestEntry>`（≤512 条且 ≤1 MiB） | M3 |
-| 10 | `ManifestEnd` | 响应 | `mapping_id`、`generation`、`digest`、`chunk_count: u32` | M3 |
-| 11 | `FileOpen` | 请求 | `mapping_id`、`path`、`known_size: Option<u64>` | M5 |
-| 12 | `FileAccept` | 响应 | `offset: u64`、`total_size: u64`、`mtime_ns: i64`、`digest: Digest` | M5 |
-| 13 | `FileDone` | 事件 | `received_bytes: u64` | M5 |
-| 14 | `FileAbort` | 事件 | `code: FaultCode`、`detail: String` | M5 |
-| 15 | `ChangesHint` | 事件 | `mapping_id`、`generation: u64`、`paths: Vec<PathBytes>`（≤1024 条） | M4 |
-| 16 | `PairConfirm` | 事件 | `code_hash: Digest`（短码的 BLAKE3，不是短码本身） | M2 |
-| 17 | `MappingsChanged` | 事件 | 无 | M7ab |
+| # | 变体 | 类别 | 字段 |
+| --- | --- | --- | --- |
+| 0 | `Hello` | 握手请求 | 见「握手」 |
+| 1 | `HelloAck` | 握手响应 | 见「握手」 |
+| 2 | `Fault` | 事件 | `code: FaultCode`、`detail: String`（≤256 字节） |
+| 3 | `Bye` | 事件 | `reason: ByeReason` |
+| 4 | `MappingsGet` | 请求 | 无 |
+| 5 | `MappingsListing` | 响应 | `mappings: Vec<MappingInfo>`（≤256 条） |
+| 6 | `ManifestOpen` | 请求 | `mapping_id`、`known_generation: Option<u64>`、`known_digest: Option<Digest>` |
+| 7 | `ManifestNotModified` | 响应 | `mapping_id`、`generation: u64` |
+| 8 | `ManifestBegin` | 响应 | `mapping_id`、`generation`、`entry_count: u64`、`total_bytes: u64`、`digest: Digest` |
+| 9 | `ManifestChunk` | 响应 | `seq: u32`、`entries: Vec<ManifestEntry>`（≤512 条且 ≤1 MiB） |
+| 10 | `ManifestEnd` | 响应 | `mapping_id`、`generation`、`digest`、`chunk_count: u32` |
+| 11 | `FileOpen` | 请求 | `mapping_id`、`path`、`known_size: Option<u64>` |
+| 12 | `FileAccept` | 响应 | `offset: u64`、`total_size: u64`、`mtime_ns: i64`、`digest: Digest` |
+| 13 | `FileDone` | 事件 | `received_bytes: u64` |
+| 14 | `FileAbort` | 事件 | `code: FaultCode`、`detail: String` |
+| 15 | `ChangesHint` | 事件 | `mapping_id`、`generation: u64`、`paths: Vec<PathBytes>`（≤1024 条） |
+| 16 | `PairConfirm` | 事件 | `code_hash: Digest`（短码的 BLAKE3，不是短码本身） |
+| 17 | `MappingsChanged` | 事件 | 无 |
 
 `MappingInfo`：
 
@@ -137,7 +133,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | `digest` | `Option<Digest>` | 源端当前代数清单摘要；尚未扫描出清单时为 `None` |
 | `state` | `MappingState` | `Active = 0`、`GrantRevoked = 1`（降级显示） |
 
-### 映射发现与对账（M3）
+### 映射发现与对账
 
 `MappingsListing` 是**创建方视角的完整集合**：只包含本端创建（`origin = 0`）的映射，一条响应即全量，不分页。
 
@@ -157,21 +153,21 @@ A: 读 HelloAck     B: 读 HelloAck
 - `Fault` / `Bye` / `ChangesHint` / `PairConfirm` / `MappingsChanged` 是事件，可随时到达，不占用请求槽；接收方的每个等待响应的循环都必须消费它们而不当成响应；
 - 收到不属于当前请求的响应视为协议错误，立即断连；
 - 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表；
-- 本地共享目录（`shares`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射。
+- 本地共享目录（`directory.published` / `name` / `paused`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射。
 
-### 会话内变更通知（M7ab）
+### 会话内变更通知
 
 `MappingsChanged` 只表达“本端发布的映射集合、展示名或授权状态变了”，不携带快照，也不改变请求 / 响应槽：
 
 - 发送方在同事务提交之后发送，且只在双方都声明 `MAPPINGS_NOTIFY` 时发送；旧对端收不到通知，变更仍在下一轮会话对账时到达；
 - 连续变更由发送方去抖合并（同一窗口只发一条），避免一次批量编辑触发多次对账；
-- 接收方收到后只置“对端列表过期”标记，在自身空闲点（没有未完成的请求 / 服务，不在预演或传输中）发 `MappingsGet` 并按本节规则应用完整列表；事件出现在任何等待响应的循环里都不得当成响应；
-- 刷新请求本身也可能落在对端正在拉取 / 预演的中间：对端在等待自己的响应时照常回 `MappingsListing`，刷新方在等待列表时照常服务对端的 `ManifestOpen` / `FileOpen` 与流水线水位事件；这允许一次 `MappingsGet` 与对端的清单 / 文件序列交错，但请求槽仍是一问一答，不引入请求 ID；
+- 接收方收到后只置“对端列表过期”标记，在自身空闲点（没有未完成的请求 / 服务，不在预演或传输中）发 `MappingsGet` 并按完整列表规则应用；事件出现在任何等待响应的循环里都不得当成响应；
+- 刷新请求本身也可能落在对端正在拉取 / 预演的中间：对端在等待自己的响应时照常回 `MappingsListing`，刷新方在等待列表时照常服务对端的 `ManifestOpen` / `FileOpen` 与流水线水位事件；请求槽仍是一问一答，不引入请求 ID；
 - 接收方只在设备详情可见时立即拉取，不可见时延迟到进入详情再拉，避免为不可见的列表变化触发源端扫描；
 - 刷新同样遵循“连续两次完整列表缺失才删除”：一轮刷新使镜像进入缺失计数时，立即再拉一轮，让删除 / 暂停在同一会话内收敛；
 - 会话内刷新只读元数据，不写本机目标目录、不改变基线，也不进入同步计划。
 
-**协议里没有"写入对方目录"的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
+**协议里没有“写入对方目录”的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
 
 ## 四、清单
 
@@ -179,12 +175,12 @@ A: 读 HelloAck     B: 读 HelloAck
 
 | 字段 | 类型 | 规则 |
 | --- | --- | --- |
-| `path` | `PathBytes` | 相对映射根，见第五节 |
+| `path` | `PathBytes` | 相对映射根 |
 | `kind` | `EntryKind` | `File = 0`、`Dir = 1`；不传链接，未知类型解码失败 |
 | `size` | `u64` | 文件字节数；目录恒为 0 |
 | `mtime_ns` | `i64` | Unix 纪元纳秒；解码时不做合理性裁剪（时钟不可信） |
 | `hash` | `Option<Digest>` | 文件必有、目录必无；空文件的哈希是空内容的 BLAKE3，不是 `None` |
-| `file_id` | `Option<FileId>` | 二期预留，`FileId` 为 `u128`（inode 或 NTFS file ID）；v1 恒 `None` |
+| `file_id` | `Option<FileId>` | 二期预留，`FileId` 为 `u128`（inode 或 NTFS file ID）；当前版本恒 `None` |
 
 流式交换：
 
@@ -200,24 +196,22 @@ A: 读 HelloAck     B: 读 HelloAck
 | --- | --- | --- |
 | 每块条目数 | 512 | `proto` |
 | 每块编码字节 | 1 MiB | `proto` |
-| 清单总条目数 | 1,000,000 | `engine`（M3 校验） |
-| 清单总字节 | 1 TiB | `engine`（M3 校验） |
+| 清单总条目数 | 1,000,000 | `engine`（校验） |
+| 清单总字节 | 1 TiB | `engine`（校验） |
 
-分块按"条目编码长度累计 + 64 字节块开销预算"切分，保证编码后的 `ManifestChunk` 不超过 1 MiB。单条条目编码后若已超过 1 MiB，说明路径超出协议上限，发送侧必须跳过并报错，不得拆条目。
+分块按“条目编码长度累计 + 64 字节块开销预算”切分，保证编码后的 `ManifestChunk` 不超过 1 MiB。单条条目编码后若已超过 1 MiB，说明路径超出协议上限，发送侧必须跳过并报错，不得拆条目。
 
-代数（`generation`）：源端目录内容任一变更即递增，与变更同事务提交。拉取方只把代数当作"可能没变"的提示，最终一致性由摘要（`Digest`）裁决。
+代数（`generation`）：源端目录内容任一变更即递增，与变更同事务提交。拉取方只把代数当作“可能没变”的提示，最终一致性由摘要（`Digest`）裁决。
 
 摘要：清单摘要由 `fs` 按规范序列计算 BLAKE3，`proto` 只承载 32 字节结果与规范编码，不实现哈希。
 
-- **顺序**：条目按**路径原始字节升序**（不是平台归一化键）。归一化键随平台折叠大小写，跨平台无法复现同一顺序，会把"同一份目录"算出不同摘要；
+- **顺序**：条目按**路径原始字节升序**（不是平台归一化键）。归一化键随平台折叠大小写，跨平台无法复现同一顺序，会把“同一份目录”算出不同摘要；
 - **编码**：`proto::MANIFEST_DIGEST_DOMAIN` 作为域分隔串，之后逐条写入 `kind | path 长度(u32 LE) | path 字节 | size(u64 LE) | mtime_ns(i64 LE) | hash 存在位 [32 字节] | file_id 存在位 [16 字节]`。字段只增不改，改动必须升级域分隔串；
 - **校验**：接收侧从暂存表按同一顺序逐行重算，与 `ManifestBegin.digest` 不符则整轮作废。对端声明的摘要只是断言，不作为跳过校验的理由。
 
-M3 的夹具来源也已改为算真实规范摘要，因此接收侧重算自 M4 起对夹具同样生效。
-
 ## 五、路径编码
 
-路径是 **字节串 + 编码标记**，不做 lossy 转换：
+路径是**字节串 + 编码标记**，不做 lossy 转换：
 
 | 字段 | 类型 | 规则 |
 | --- | --- | --- |
@@ -242,11 +236,9 @@ M3 的夹具来源也已改为算真实规范摘要，因此接收侧重算自 M
 | `Sensitive` | Debian | 原始字节，原样比较 |
 | `Insensitive` | Windows、Android | 逐段：ASCII 大小写折叠 + 去掉尾随 `.` 与空格，段间用 `/` 连接 |
 
-ASCII 折叠是 **保守** 实现：非 ASCII 大小写的等价对（如西里尔字母）不会被折叠，结果只是"该合并的没合并"，不会把不同路径判成同一个。完整折叠留给 M4 之后接平台 API（Windows `CompareStringOrdinal`、Android `File.equals`），属已知限制，见 `doc/Roadmap.md` 风险节。
+ASCII 折叠是**保守**实现：非 ASCII 大小写的等价对（如西里尔字母）不会被折叠，结果只是“该合并的没合并”，不会把不同路径判成同一个。完整折叠留给接平台 API（Windows `CompareStringOrdinal`、Android `File.equals`），属已知限制。折叠碰撞（两条不同路径产生相同 `key`）由 `diff` 标记并跳过，绝不静默覆盖。
 
-折叠碰撞：两条不同路径产生相同 `key` 时（`A.txt` / `a.txt`），标记冲突并跳过，绝不静默覆盖；由 `diff` 在 M4 实现。
-
-`PathBuf` / `OsStr` 的转换归 `platform`，不属 `proto`：`proto` 里 **没有** `cfg(target_os)`，平台差异以 `PathStyle` 参数传入。
+`PathBuf` / `OsStr` 的转换归 `platform`，不属 `proto`：`proto` 里**没有** `cfg(target_os)`，平台差异以 `PathStyle` 参数传入。
 
 Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Windows 卷时调用）：
 
@@ -257,19 +249,19 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 
 ### 对端清单是不可信输入：校验归属
 
-| Design 校验项 | 归属 | 实现点 |
+| 校验项 | 归属 | 实现点 |
 | --- | --- | --- |
 | 1. 非空、非绝对、无 `..`、不以分隔符结尾 | `proto` | `PathBytes` 解码校验 |
 | 2. 控制字符、段长 / 总长超限 | `proto` | `PathBytes` 解码校验 |
-| 2. Windows 保留名、`<>:"\|?*`、尾随点空格 | `proto` 提供检查 | `check_windows_compat()`，拉取侧调用 |
-| 3. 拒 ADS、拒链接 | `proto` + `fs` | ADS 同上一行；链接类型在扫描侧不产出，解码侧拒绝未知 `kind` |
-| 4. canonicalize 在映射根内、父链无符号链接 | `engine` / `fs` | M5 落盘前 |
-| 5. 大小上限与剩余空间 | `engine` | M5 落盘前 |
-| 6. 条目数与总字节上限 | `proto`（分块）+ `engine`（总量） | 第四节分块上限表、第四节 `ManifestBegin` 字段 |
-| 7. 落盘前哈希校验 | `fs` | M5 |
-| 根级 `.localsync/` 不得作为拉取目标 | `fs` | `PullTarget`，按平台路径风格拒绝 |
+| 3. Windows 保留名、`<>:"\|?*`、尾随点空格 | `proto` 提供检查 | `check_windows_compat()`，拉取侧调用 |
+| 4. 拒 ADS、拒链接 | `proto` + `fs` | ADS 同上一行；链接类型在扫描侧不产出，解码侧拒绝未知 `kind` |
+| 5. canonicalize 在映射根内、父链无符号链接 | `engine` / `fs` | 落盘前 |
+| 6. 大小上限与剩余空间 | `engine` | 落盘前 |
+| 7. 条目数与总字节上限 | `proto`（分块）+ `engine`（总量） | 分块上限表、`ManifestBegin` 字段 |
+| 8. 落盘前哈希校验 | `fs` | 拉取落盘 |
+| 9. 根级 `.localsync/` 不得作为拉取目标 | `fs` | `PullTarget`，按平台路径风格拒绝 |
 
-## 六、数据面（M5）
+## 六、数据面
 
 ### 流与帧
 
@@ -278,7 +270,7 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 - `payload_len ∈ [1, 1 MiB]`（`proto::MAX_FILE_CHUNK_BYTES`）。0 或超限即协议错误；
 - 帧头或载荷中途 EOF 即传输错误，不得当作文件结束；
 - 所有帧写完后发送 QUIC FIN（流边界）；FIN 只能出现在帧边界；
-- 文件字节不经过 bincode，控制流上的资产字段不包含文件内容。
+- 文件字节不经过 bincode，控制流上的消息不包含文件内容。
 
 ### 时序
 
@@ -298,7 +290,7 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 - 拉取方收到 0 必须截断临时文件；收到非零 `offset` 必须确认临时文件长度等于 `offset`，并把该前缀重读进整文件哈希；
 - `FileAccept.digest` 是整文件哈希，不是剩余部分；
 - 续传前缀与源端内容不符由整文件哈希发现：拉取方删除临时文件，并在同一会话内从头重试一次；仍失败则本文件失败；
-- 临时文件位置、命名与过期清理是**本机实现**（见 `doc/Design.md` / `doc/Database.md`），协议不定义。
+- 临时文件位置、命名与过期清理是**本机实现**（见 `doc/Design.md`「传输与执行」与 `doc/Database.md`「事务边界」），协议不定义。
 
 ### 确认与中止
 
@@ -309,27 +301,13 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 
 ### 流水线拉取（`PIPELINED_TRANSFER`）
 
-双方都声明该能力位时，拉取方可以**连续发出最多 4 条 `FileOpen`**，不必等上一条的
-`FileAccept`；源端也不必等上一条的 `FileDone` 才开始服务下一条。用于把每文件一次
-控制往返的等待藏到上一件的数据传输里。
+双方都声明该能力位时，拉取方可连续发出最多 4 条 `FileOpen`，不必等上一条的 `FileAccept`；源端也不必等上一条的 `FileDone` 才开始服务下一条。规则：
 
-对应规则（双方都必须遵守）：
-
-1. **顺序即身份**：本能力位下没有请求 ID，`FileOpen`、`FileAccept` 与源端打开的数据流
-   三者按发出顺序一一对应。源端必须按收到 `FileOpen` 的顺序回 `FileAccept`、按同一顺序
-   打开数据流；拉取方按同一顺序接受数据流。任何一方少发、乱序或跳过一条，对端都必须
-   按协议错误处理，不得猜测匹配。
-2. **源端不得阻塞等待 `FileDone`**：`FileDone` / `FileAbort` 是水位事件，源端收到后只记录
-   并继续服务后续请求；落盘成败由拉取方自己用整文件哈希裁定。源端在发送期间被对端
-   reset（拉取方中止本轮、清空预取）时跳过该文件，**不结束会话**。
-3. **拉取方的栅栏**：`FileAccept.offset > 0`（续传）的文件不得预取。续传前缀失配要整文件
-   重试，重试会追加一条 `FileOpen`；只有栅栏保证重试时窗口为空、顺序对应不被打破。
-   预取窗口只覆盖当前项之后**连续可预取**的文件，遇到栅栏即停止填充。
-4. **中止语义**：拉取方本轮失败时，必须为每条已发出但未消费的请求收下对应的
-   `FileAccept` 并 reset 该数据流，然后才能复用会话；源端按第 2 条跳过。做不到就必须
-   关闭连接，不能把失步的会话留给下一轮。
-5. 未声明本能力位的对端仍然只走逐文件往返：拉取方不得向它连发 `FileOpen`，源端行为
-   与旧版一致（只是不再阻塞等待 `FileDone`，见第 2 条，旧对端不受影响）。
+1. **顺序即身份**：本能力位下没有请求 ID，`FileOpen`、`FileAccept` 与源端打开的数据流三者按发出顺序一一对应。源端必须按收到 `FileOpen` 的顺序回 `FileAccept`、按同一顺序打开数据流；拉取方按同一顺序接受数据流。任何一方少发、乱序或跳过一条，对端都必须按协议错误处理，不得猜测匹配。
+2. **源端不得阻塞等待 `FileDone`**：`FileDone` / `FileAbort` 是水位事件，源端收到后只记录并继续服务后续请求；落盘成败由拉取方用整文件哈希裁定。源端在发送期间被对端 reset（拉取方中止本轮、清空预取）时跳过该文件，**不结束会话**。
+3. **拉取方的栅栏**：`FileAccept.offset > 0`（续传）的文件不得预取。续传前缀失配要整文件重试，重试会追加一条 `FileOpen`；只有栅栏保证重试时窗口为空、顺序对应不被打破。预取窗口只覆盖当前项之后**连续可预取**的文件，遇到栅栏即停止填充。
+4. **中止语义**：拉取方本轮失败时，必须为每条已发出但未消费的请求收下对应的 `FileAccept` 并 reset 该数据流，然后才能复用会话；源端按第 2 条跳过。做不到就必须关闭连接，不能把失步的会话留给下一轮。
+5. 未声明本能力位的对端仍只走逐文件往返：拉取方不得向它连发 `FileOpen`，源端行为与旧版一致。
 
 ## 七、错误码
 
@@ -346,14 +324,3 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 | 6 | `Internal` | 本端内部错误；`detail` 给可读原因，可含路径，但不得含私钥 / 凭据 |
 
 `ByeReason`：`SessionEnd = 0`、`Shutdown = 1`、`IdleTimeout = 2`、`ProtocolFault = 3`。
-
-## 八、里程碑对应
-
-| 里程碑 | 本文件提供的契约 |
-| --- | --- |
-| M0 | 全部消息表、路径编码、版本与能力位、分块上限、错误码 |
-| M1 | 握手与 `Fault`/`Bye` 落地（`transport` 引用本文件） |
-| M2 | `PairConfirm` 与配对派生规则（`pairing` + `transport` 引用本文件） |
-| M3 | 映射列表与清单流式交换 |
-| M4 | `ChangesHint` |
-| M5 | 数据面帧、`FileOpen/Accept/Done/Abort` |
