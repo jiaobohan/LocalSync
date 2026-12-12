@@ -3953,7 +3953,7 @@ export component MainWindow inherits Window {
                 height: 100%;
                 init => { self.focus(); }
                 key-pressed(event) => {
-                    if (event.text == Key.Escape) {
+                    if (event.text == Key.Escape || event.text == Key.Back) {
                         root.discovery-open = false;
                         return accept;
                     }
@@ -4298,7 +4298,7 @@ export component MainWindow inherits Window {
             pairing-focus := FocusScope {
                 init => { self.focus(); }
                 key-pressed(event) => {
-                    if (event.text == Key.Escape && !root.pair-busy) {
+                    if ((event.text == Key.Escape || event.text == Key.Back) && !root.pair-busy) {
                         root.pair-cancel();
                         return accept;
                     }
@@ -4488,7 +4488,7 @@ export component MainWindow inherits Window {
             conflict-focus := FocusScope {
                 init => { self.focus(); }
                 key-pressed(event) => {
-                    if (event.text == Key.Escape) {
+                    if (event.text == Key.Escape || event.text == Key.Back) {
                         root.conflict-dialog-cancel();
                         return accept;
                     }
@@ -4648,7 +4648,7 @@ export component MainWindow inherits Window {
                 height: 100%;
                 init => { self.focus(); }
                 key-pressed(event) => {
-                    if (event.text == Key.Escape) {
+                    if (event.text == Key.Escape || event.text == Key.Back) {
                         root.delete-dialog-cancel();
                         return accept;
                     }
@@ -5565,7 +5565,7 @@ export component MainWindow inherits Window {
             quit-focus := FocusScope {
                 init => { self.focus(); }
                 key-pressed(event) => {
-                    if (event.text == Key.Escape) {
+                    if (event.text == Key.Escape || event.text == Key.Back) {
                         root.cancel-quit();
                         return accept;
                     }
@@ -5630,7 +5630,7 @@ export component MainWindow inherits Window {
             picker-focus := FocusScope {
                 init => { self.focus(); }
                 key-pressed(event) => {
-                    if (event.text == Key.Escape) {
+                    if (event.text == Key.Escape || event.text == Key.Back) {
                         root.picker-cancel();
                         return accept;
                     }

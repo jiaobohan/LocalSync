@@ -6843,8 +6843,9 @@ mod tests {
     }
 
     /// 自定义对话框按 Esc 关闭；提交 / 配对进行中不响应，避免中途丢失状态。
-    #[test]
-    fn escape_closes_custom_dialogs() {
+    /// 自定义对话框在 Esc / Android 返回键下走同一条关闭路径；提交 / 配对
+    /// 进行中不响应，避免请求已发出后界面状态与宿主不一致。
+    fn assert_custom_dialogs_close_with(key: slint::platform::Key, label: &str) {
         init_headless_backend();
         let h = Harness::new();
         show_sized(&h.window, 900.0, 600.0);
@@ -6857,13 +6858,17 @@ mod tests {
         }
         h.window.set_dialog("delete".into());
         let _ = h.window.window().take_snapshot();
-        press_escape(&h.window);
-        assert_eq!(mapping_cancels.get(), 1, "映射对话框 Esc 应取消");
+        press_key(&h.window, key);
+        assert_eq!(mapping_cancels.get(), 1, "映射对话框应响应 {label}");
 
-        // 提交中：Esc 不关闭，避免请求已发出后界面状态与宿主不一致。
+        // 提交中：不关闭，避免请求已发出后界面状态与宿主不一致。
         h.window.set_dialog_busy(true);
-        press_escape(&h.window);
-        assert_eq!(mapping_cancels.get(), 1, "提交中的映射对话框不应响应 Esc");
+        press_key(&h.window, key);
+        assert_eq!(
+            mapping_cancels.get(),
+            1,
+            "提交中的映射对话框不应响应 {label}"
+        );
         h.window.set_dialog_busy(false);
         h.window.set_dialog("".into());
 
@@ -6874,8 +6879,8 @@ mod tests {
         }
         h.window.set_conflict_dialog_open(true);
         let _ = h.window.window().take_snapshot();
-        press_escape(&h.window);
-        assert!(conflict_cancels.get(), "冲突对话框 Esc 应放弃草稿");
+        press_key(&h.window, key);
+        assert!(conflict_cancels.get(), "冲突对话框应响应 {label}");
         h.window.set_conflict_dialog_open(false);
 
         let delete_cancels = Rc::new(Cell::new(false));
@@ -6885,8 +6890,8 @@ mod tests {
         }
         h.window.set_delete_dialog_open(true);
         let _ = h.window.window().take_snapshot();
-        press_escape(&h.window);
-        assert!(delete_cancels.get(), "删除确认 Esc 应取消");
+        press_key(&h.window, key);
+        assert!(delete_cancels.get(), "删除确认应响应 {label}");
         h.window.set_delete_dialog_open(false);
 
         let pair_cancels = Rc::new(Cell::new(0));
@@ -6896,12 +6901,75 @@ mod tests {
         }
         h.window.set_pairing(true);
         let _ = h.window.window().take_snapshot();
-        press_escape(&h.window);
-        assert_eq!(pair_cancels.get(), 1, "配对浮层 Esc 应取消");
+        press_key(&h.window, key);
+        assert_eq!(pair_cancels.get(), 1, "配对浮层应响应 {label}");
 
         h.window.set_pair_busy(true);
-        press_escape(&h.window);
-        assert_eq!(pair_cancels.get(), 1, "配对进行中不应响应 Esc");
+        press_key(&h.window, key);
+        assert_eq!(pair_cancels.get(), 1, "配对进行中不应响应 {label}");
+        h.window.set_pair_busy(false);
+        h.window.set_pairing(false);
+
+        // 退出确认：只取消，不能绕过确认直接退出。
+        let quit_cancels = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&quit_cancels);
+            h.window.on_cancel_quit(move || flag.set(flag.get() + 1));
+        }
+        let quit_confirms = Rc::new(Cell::new(false));
+        {
+            let flag = Rc::clone(&quit_confirms);
+            h.window.on_confirm_quit(move || flag.set(true));
+        }
+        h.window.set_quit_confirm_open(true);
+        let _ = h.window.window().take_snapshot();
+        press_key(&h.window, key);
+        assert_eq!(quit_cancels.get(), 1, "退出确认应响应 {label}");
+        assert!(!quit_confirms.get(), "{label} 不能绕过退出确认直接退出");
+        h.window.set_quit_confirm_open(false);
+
+        // 目录选择器。
+        let picker_cancels = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&picker_cancels);
+            h.window.on_picker_cancel(move || flag.set(flag.get() + 1));
+        }
+        h.window.set_picker_open(true);
+        let _ = h.window.window().take_snapshot();
+        press_key(&h.window, key);
+        assert_eq!(picker_cancels.get(), 1, "目录选择器应响应 {label}");
+        h.window.set_picker_open(false);
+
+        // 发现子窗口由键盘处理直接关闭，没有回调。
+        h.window.set_discovery_open(true);
+        let _ = h.window.window().take_snapshot();
+        press_key(&h.window, key);
+        assert!(!h.window.get_discovery_open(), "发现子窗口应响应 {label}");
+
+        // DialogShell（回收站删除确认）同样走这条全局路径。
+        let trash_deletes = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&trash_deletes);
+            h.window
+                .on_trash_cancel_delete(move || flag.set(flag.get() + 1));
+        }
+        h.window.set_trash_delete_open(true);
+        let _ = h.window.window().take_snapshot();
+        press_key(&h.window, key);
+        assert_eq!(trash_deletes.get(), 1, "回收站删除确认应响应 {label}");
+        h.window.set_trash_delete_open(false);
+    }
+
+    #[test]
+    fn escape_closes_custom_dialogs() {
+        assert_custom_dialogs_close_with(slint::platform::Key::Escape, "Esc");
+    }
+
+    /// M7aj：Android 返回键（`Key::Back`）与 Esc 走同一条关闭路径，
+    /// 不能穿透到 Activity 把应用退出。
+    #[test]
+    fn android_back_closes_custom_dialogs_like_escape() {
+        assert_custom_dialogs_close_with(slint::platform::Key::Back, "返回键");
     }
 
     /// 创建 / 接受映射的路径输入框打开即聚焦，Esc 仍会冒泡到对话框。

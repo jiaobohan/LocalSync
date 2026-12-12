@@ -84,6 +84,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 | M7ad–M7ag | 批量忽略、面板紧凑化、回收站批量与规模 | 完成 |
 | M7ah | 回收站一键清空（全部目录 / 当前目录，二次确认） | 完成 |
 | M7ai | 执行期协作式取消：命令轮询、取消令牌、`Failed + 用户取消` 日志与「已停止」终局 | 完成 |
+| M7aj | Android 返回键复用 Esc 路径：对话框、发现子窗口、退出确认与 `DialogShell` | 完成 |
 
 **现状**：设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）。M7 仍不标完成：Debian 双机与系统内视觉清单未执行，下节功能缺口未关闭。
 
@@ -91,7 +92,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 1. **M7e Debian 双机重跑**：Secret Service / X11 / Wayland / ufw / 跨机 mDNS，以及发现 → 配对 → 映射 → 严格删除 → 冲突 → 回收站 → 反向同步全流程；
 2. **M7f 系统内视觉清单**：Debian X11 + Wayland、Windows 150% / 200% 缩放、系统深色模式、字体缺失回退；清单见 `doc/Dev.md`「真机验收项」；
-3. **已知功能缺口**：Slint 1.18 无原生标题栏关闭回调，可能绕过退出确认；解除配对 / 自动重连 / 历史记录本轮不做；窄窗口导航文字只靠 Tooltip；Android 返回键未关闭发现子窗口；会话中或本机正在配对其他设备时，配对请求回 `Busy`；宽松模式下双方同时发起同步未做协议级仲裁（严格模式由 G2 处理）；极端丢包下同时发起仍可能各选一条连接，重试即可；
+3. **已知功能缺口**：Slint 1.18 无原生关闭回调，桌面标题栏关闭与 Android 无对话框时的返回键会绕过退出确认；解除配对 / 自动重连 / 历史记录本轮不做；窄窗口导航文字只靠 Tooltip；会话中或本机正在配对其他设备时，配对请求回 `Busy`；宽松模式下双方同时发起同步未做协议级仲裁（严格模式由 G2 处理）；极端丢包下同时发起仍可能各选一条连接，重试即可；
 4. **M7w 三端运行时复测**：`mdns-sd` 0.22.1 在 Windows / Debian / Android 真实局域网、多网卡与 Android `MulticastLock` 下的行为；M1 证据基于 0.13.11。
 
 ### M8 Android（L，进行中：2026-12-06）
@@ -123,7 +124,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 | 里程碑 | 最近验收 | workspace 测试 | 代表性用例 |
 | --- | --- | --- | --- |
-| M7 | 2026-12-12（M7ai） | 530 passed / 0 failed / 6 ignored | `cancelling_execution_stops_before_writes_and_logs_cancelled`、`cancel_mid_file_keeps_resumable_prefix_and_releases_strict_lease`、`stop_sync_is_available_while_running_and_reports_stopped` |
+| M7 | 2026-12-12（M7aj） | 531 passed / 0 failed / 6 ignored | `android_back_closes_custom_dialogs_like_escape`、`cancelling_execution_stops_before_writes_and_logs_cancelled`、`cancel_mid_file_keeps_resumable_prefix_and_releases_strict_lease` |
 | M8 | 2026-12-12（M8b） | 520 passed / 0 failed / 6 ignored | `trash_mobile_sections_group_rows_and_counts`、`trash_mobile_header_stays_compact_and_selection_bar_is_fixed`、`purge_trash_removes_selected_copy_and_index_only` |
 
 M0–M6 的逐轮验收记录在各自提交说明中；M7 / M8 完成新切片后更新对应行，进入新的里程碑时才新增行。表中每一行对应当轮 `fmt` / `clippy` / `test` / `build` 四条门禁全绿；Android arm64 check 单独执行。

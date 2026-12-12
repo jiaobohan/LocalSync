@@ -1173,7 +1173,7 @@ export component DialogShell inherits Rectangle {
         focus := FocusScope {
             init => { if (!root.cancel-default-focus) { self.focus(); } }
             key-pressed(event) => {
-                if (event.text == Key.Escape && !root.busy) {
+                if ((event.text == Key.Escape || event.text == Key.Back) && !root.busy) {
                     root.cancel();
                     return accept;
                 }
