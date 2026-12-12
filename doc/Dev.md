@@ -150,11 +150,11 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-11 | workspace | 通过 | 通过 | 512 passed / 0 failed / 10 ignored | 通过 |
+| 2026-12-12 | workspace | 通过 | 通过 | 520 passed / 0 failed / 6 ignored | 通过 |
 
-- UI 包单独计数：103 passed / 4 ignored；4 个 ignored 是 `#[ignore]` 的截图生成器，只在需要人工看图时手动执行；
+- UI 包单独计数：110 passed / 0 ignored；
 - 其余 ignored 含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效、2 个 mDNS 突发离线（含子进程 helper，需多播回环）与 2 个吞吐基准；
-- **证据是命令 + 用例名，不是产物**：截图写 `target/`（已被 `.gitignore` 覆盖），不入库、不进文档、不作为验收依据。
+- **证据是命令 + 用例名，不是产物**：仓库不保存截图，验收不依赖图片产物。
 
 ## 八、真机验收项
 
@@ -186,4 +186,4 @@ G2 同时发起的仲裁由 `crates/engine/tests/m6_modes.rs::simultaneous_stric
 
 ## 九、布局与视觉回归
 
-界面布局靠 `crates/ui` 的进程内断言回归，不做截图比对；用例名描述可见行为（侧栏断点、切页不跳窗、提示悬浮不推内容、移动端铺宽、复选框对齐等），新增断言必须能在移除对应实现时失败。需要人眼看渲染时手动跑 `render_*_screenshots`（`--ignored`），产物写 `target/`。
+界面布局靠 `crates/ui` 的进程内断言回归，不做截图比对；用例名描述可见行为（侧栏断点、切页不跳窗、提示悬浮不推内容、移动端铺宽、复选框对齐等），新增断言必须能在移除对应实现时失败。

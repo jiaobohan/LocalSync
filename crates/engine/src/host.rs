@@ -42,7 +42,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     Engine, EngineError, PreparedSync, PullProgress, Result, SyncTerminal,
-    discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id, restore_trash,
+    discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id, purge_trash,
+    restore_trash,
 };
 
 /// 宿主的连接目标。
@@ -229,6 +230,11 @@ pub enum HostCommand {
     },
     /// 撤销一组回收站记录；单条失败不影响其余记录。
     TrashRestore {
+        /// 回收站行 ID。
+        trash_ids: Vec<i64>,
+    },
+    /// 彻底删除一组回收站记录（本机副本 + 索引）；单条失败不影响其余记录。
+    TrashDelete {
         /// 回收站行 ID。
         trash_ids: Vec<i64>,
     },
@@ -732,6 +738,15 @@ pub enum HostEvent {
     TrashRestored {
         /// 成功恢复数。
         restored: usize,
+        /// 失败数。
+        failed: usize,
+        /// 首个失败原因。
+        detail: Option<String>,
+    },
+    /// 一次彻底删除的结果。
+    TrashDeleted {
+        /// 成功删除数。
+        deleted: usize,
         /// 失败数。
         failed: usize,
         /// 首个失败原因。
@@ -1394,6 +1409,29 @@ impl Host {
                 self.emit_trash_count();
                 self.emit(HostEvent::TrashRestored {
                     restored,
+                    failed,
+                    detail: first_error,
+                });
+            }
+            HostCommand::TrashDelete { trash_ids } => {
+                let mut deleted = 0;
+                let mut failed = 0;
+                let mut first_error = None;
+                for trash_id in trash_ids {
+                    match purge_trash(self.engine.store_mut(), trash_id) {
+                        Ok(()) => deleted += 1,
+                        Err(error) => {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(error.to_string());
+                            }
+                        }
+                    }
+                }
+                self.emit_trash(None);
+                self.emit_trash_count();
+                self.emit(HostEvent::TrashDeleted {
+                    deleted,
                     failed,
                     detail: first_error,
                 });

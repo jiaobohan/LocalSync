@@ -51,6 +51,6 @@ pub use manifest::{
 };
 pub use receiver::ManifestSummary;
 pub use transfer::{
-    DeletePreview, PreparedSync, PullOutcome, PullProgress, PullSummary, SyncTerminal,
+    DeletePreview, PreparedSync, PullOutcome, PullProgress, PullSummary, SyncTerminal, purge_trash,
     restore_trash,
 };

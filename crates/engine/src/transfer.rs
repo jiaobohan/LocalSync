@@ -2050,6 +2050,43 @@ pub fn restore_trash(
     Ok(entry)
 }
 
+/// 彻底删除一条回收站记录：删除本机副本，成功后才删除索引行。
+///
+/// 这是用户显式发起的「彻底删除」，与严格同步删除文件的路径相互独立；严格同步
+/// 仍然先把内容移入回收站。副本已缺失时只清理索引行，保证索引不会永久滞留。
+///
+/// # Errors
+///
+/// 记录不存在、目录已删除、路径损坏或删除文件失败时返回错误。
+pub fn purge_trash(store: &mut Store, trash_id: i64) -> Result<()> {
+    let entry = store
+        .trash_entry(trash_id)?
+        .ok_or_else(|| EngineError::TransferState {
+            detail: format!("回收站记录 {trash_id} 不存在"),
+        })?;
+    if entry.restored_at.is_some() {
+        return Err(EngineError::TransferState {
+            detail: format!("回收站记录 {trash_id} 已经恢复过"),
+        });
+    }
+    let directory =
+        store
+            .directory(entry.directory_id)?
+            .ok_or_else(|| EngineError::TransferState {
+                detail: format!("回收站记录 {trash_id} 所属目录已删除"),
+            })?;
+    let local_path = directory
+        .local_path
+        .ok_or_else(|| EngineError::TransferState {
+            detail: format!("回收站记录 {trash_id} 所属目录没有本机路径"),
+        })?;
+    let root = platform::root_from_bytes(&local_path)?;
+    let trash = platform::decode_path(&entry.trash_path)?;
+    remove_trash(&root, &trash)?;
+    store.delete_trash_row(trash_id)?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2181,6 +2218,85 @@ mod tests {
                 .join("fresh.txt")
                 .exists(),
             "未过期条目不受影响"
+        );
+        assert_eq!(engine.store().trash_pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn purge_trash_removes_selected_copy_and_index_only() {
+        use localsync_proto::{Digest, EntryKind, MappingId, SyncMode};
+        use localsync_store::{NewDevice, NewTrashEntry, TrustState};
+
+        let mut engine = Engine::with_scanning(
+            Store::open_in_memory().unwrap(),
+            Capabilities::STREAMING_MANIFEST,
+            localsync_proto::PathStyle::Sensitive,
+        );
+        let root = TempDir::new("trash-purge");
+        let peer = localsync_proto::DeviceId::from_bytes([8; 32]);
+        engine
+            .store_mut()
+            .upsert_device(&NewDevice {
+                device_id: peer,
+                public_key: vec![1; 44],
+                display_name: "peer".to_owned(),
+                trust_state: TrustState::Trusted,
+                now_ms: 0,
+            })
+            .unwrap();
+        let mapping = engine
+            .store_mut()
+            .create_mapping(
+                MappingId::from_bytes([2; 16]),
+                peer,
+                &platform::encode_path(&root.0).unwrap(),
+                SyncMode::Loose,
+                0,
+            )
+            .unwrap()
+            .mapping_id;
+
+        let now = engine.now_ms();
+        let mut ids = Vec::new();
+        for (name, offset) in [("keep.txt", 0), ("purge.txt", 1)] {
+            let deleted_at = now - offset;
+            let trash_relative = PathBuf::from(format!(".localsync/trash/{deleted_at}/{name}"));
+            let absolute = root.0.join(&trash_relative);
+            fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+            fs::write(&absolute, name.as_bytes()).unwrap();
+            let original_path = platform::encode_path(Path::new(name)).unwrap();
+            let trash_path = platform::encode_path(&trash_relative).unwrap();
+            let id = engine
+                .store_mut()
+                .record_trash(
+                    &NewTrashEntry {
+                        mapping_id: mapping,
+                        original_path: &original_path,
+                        path_key: name.as_bytes(),
+                        kind: EntryKind::File,
+                        size: name.len() as u64,
+                        hash: Some(Digest::from_bytes([9; 32])),
+                        trash_path: &trash_path,
+                        deleted_at,
+                    },
+                    None,
+                )
+                .unwrap();
+            ids.push((id, trash_relative));
+        }
+
+        purge_trash(engine.store_mut(), ids[1].0).unwrap();
+        assert!(
+            !root.0.join(&ids[1].1).exists(),
+            "彻底删除必须移除选中的本机副本"
+        );
+        assert!(
+            root.0.join(&ids[0].1).exists(),
+            "未选中的回收站副本不得被删除"
+        );
+        assert!(
+            engine.store().trash_entry(ids[1].0).unwrap().is_none(),
+            "彻底删除成功后索引行必须消失"
         );
         assert_eq!(engine.store().trash_pending_count().unwrap(), 1);
     }

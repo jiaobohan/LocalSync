@@ -101,7 +101,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 | 切片 | 内容 | 状态 |
 | --- | --- | --- |
 | M8a | 构建链与界面骨架：ui 拆 lib / bin、`android_main`、内部数据目录、APK 元数据与权限、16 KB 对齐 | 构建完成；真机启动待验证 |
-| M8b | 窄屏单栏布局：设备 / 本机 / 回收站一屏一栏，详情与对话框全宽 | 布局与移动端回归完成；真机待验证 |
+| M8b | 窄屏单栏布局：设备 / 本机 / 回收站一屏一栏，详情与对话框全宽；移动端回收站分段、手势与固定选择条 | 布局与移动端回归完成；真机待验证 |
 | M8c | Kotlin 胶水：权限、前台服务与通知、`MulticastLock` / Wi-Fi 绑定、媒体库刷新、日志导出 | 未开始 |
 | M8d | 真机 ↔ 桌面双向同步与国产 ROM 排障验收 | 未开始 |
 
@@ -122,7 +122,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 | 里程碑 | 最近验收 | workspace 测试 | 代表性用例 |
 | --- | --- | --- | --- |
 | M7 | 2026-12-11（M7ag） | 512 passed / 0 failed / 10 ignored | `share_added_mid_session_reaches_peer_without_reconnect`、`name_only_strict_still_trashes_local_only_files`、`trash_selection_skips_blocked_and_collapses_ancestors` |
-| M8 | 2026-12-08（M8b） | 388 passed / 0 failed / 4 ignored | `mobile_column_fills_window_width`、`mobile_top_bar_centers_content` |
+| M8 | 2026-12-12（M8b） | 520 passed / 0 failed / 6 ignored | `trash_mobile_sections_group_rows_and_counts`、`trash_mobile_header_stays_compact_and_selection_bar_is_fixed`、`purge_trash_removes_selected_copy_and_index_only` |
 
 M0–M6 的逐轮验收记录在各自提交说明中；M7 / M8 完成新切片后更新对应行，进入新的里程碑时才新增行。表中每一行对应当轮 `fmt` / `clippy` / `test` / `build` 四条门禁全绿；Android arm64 check 单独执行。
 

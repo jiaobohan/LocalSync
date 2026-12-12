@@ -48,12 +48,12 @@ slint = { workspace = true, features = [
 slint-build.workspace = true
 
 # 无头测试后端：在单测里真实创建 Slint 组件并断言配对 / 信任事件的应用结果，
-# 不打开窗口；`renderer-software` 让 `take_snapshot` 可用于布局截图。
+# 不打开窗口；`renderer-software` 让 `take_snapshot` 可用于布局像素断言。
 # 版本必须与 slint 精确一致（crate 自身要求 `=x.y.z`）。
 [dev-dependencies]
 i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-software"] }
-# 仅用于把无头渲染结果写成 PNG 截图。
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+# 仅用于读取无头渲染缓冲并做布局像素断言，不写图片文件。
+image = { version = "0.25.10", default-features = false }
 
 # M8a：先让界面壳在真机跑起来；Kotlin 胶水（权限 / 前台服务 / MulticastLock）
 # 在 M8c 接入，这里只声明运行时会用到的权限。
