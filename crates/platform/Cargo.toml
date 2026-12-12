@@ -12,6 +12,11 @@ localsync-identity = { path = "../identity" }
 localsync-proto = { path = "../proto" }
 thiserror = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# 「彻底删除」确认的短震动；两者都已在 Android 后端依赖树中。
+jni = "0.22.4"
+ndk-context = "0.1.1"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "event"] }
 

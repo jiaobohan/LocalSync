@@ -89,6 +89,8 @@ export component AppButton inherits Rectangle {
     in property <length> min-control-width: 0px;
     // 桌面端悬停说明；空字符串不显示。移动端不依赖 hover，按钮文案本身需自解释。
     in property <string> tooltip: "";
+    /// 让对话框把默认焦点放在这里（破坏性确认默认落在「取消」）。
+    in property <bool> initial-focus: false;
 
     callback clicked;
 
@@ -173,6 +175,7 @@ export component AppButton inherits Rectangle {
         width: 0;
         height: 0;
         enabled: root.enabled;
+        init => { if (root.initial-focus && root.enabled) { self.focus(); } }
         key-pressed(event) => {
             if (event.text == Key.Space || event.text == Key.Return) {
                 root.clicked();
@@ -1133,13 +1136,21 @@ export component DialogShell inherits Rectangle {
     in property <string> error;
     in property <bool> busy: false;
     in property <bool> danger: false;
+    // 危险对话框默认只靠图标与红色主按钮表达风险；需要时显式保留红色描边。
+    in property <bool> danger-outline: true;
     in property <bool> tall: false;
+    // 破坏性确认默认把焦点放在「取消」，避免回车误触执行。
+    in property <bool> cancel-default-focus: false;
+    // 标题行右侧的轻操作（如条目详情的「更多」）。
+    in property <string> title-action-icon: "";
+    in property <string> title-action-label: "";
     in property <length> panel-height: 460px;
     in property <string> confirm-text;
     in property <string> cancel-text: "取消";
     in property <bool> confirm-enabled: true;
     callback cancel;
     callback confirm;
+    callback title-action;
 
     x: 0;
     y: 0;
@@ -1156,11 +1167,11 @@ export component DialogShell inherits Rectangle {
         height: min(parent.height - 40px, root.panel-height);
         background: Theme.surface;
         border-width: 1px;
-        border-color: root.danger ? Theme.danger : Theme.border;
+        border-color: root.danger && root.danger-outline ? Theme.danger : Theme.border;
         border-radius: Theme.radius-lg;
 
         focus := FocusScope {
-            init => { self.focus(); }
+            init => { if (!root.cancel-default-focus) { self.focus(); } }
             key-pressed(event) => {
                 if (event.text == Key.Escape && !root.busy) {
                     root.cancel();
@@ -1199,6 +1210,12 @@ export component DialogShell inherits Rectangle {
                         cross-axis-self-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
+                    if root.title-action-icon != "" : IconButton {
+                        icon: root.title-action-icon;
+                        label: root.title-action-label;
+                        size: 32px;
+                        clicked => { root.title-action(); }
+                    }
                 }
 
                 if root.subtitle != "" : Text {
@@ -1245,6 +1262,7 @@ export component DialogShell inherits Rectangle {
                     AppButton {
                         text: root.cancel-text;
                         enabled: !root.busy;
+                        initial-focus: root.cancel-default-focus;
                         clicked => { root.cancel(); }
                     }
                     AppButton {

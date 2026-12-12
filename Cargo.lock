@@ -2591,8 +2591,10 @@ dependencies = [
 name = "localsync-platform"
 version = "0.1.0"
 dependencies = [
+ "jni 0.22.4",
  "localsync-identity",
  "localsync-proto",
+ "ndk-context",
  "rustix 1.1.6",
  "secret-service",
  "thiserror 2.0.21",
@@ -2653,6 +2655,7 @@ dependencies = [
 name = "localsync-ui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "i-slint-backend-testing",
  "image",
  "localsync-engine",

@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use chrono::{Local, TimeZone as _};
 use localsync_engine::{
     CompareMode, ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle,
     HostTarget, IgnoreRules, IgnoreScope, KeyProtectionView, MappingView, PeerView, PreviewAction,
@@ -1684,6 +1685,12 @@ fn wire_callbacks(
             false,
         );
         window.set_trash_detail_title(row.title);
+        window.set_trash_detail_name(trash_entry_name(entry).into());
+        window.set_trash_detail_path(trash_entry_full_path(entry).into());
+        window.set_trash_detail_size(trash_entry_meta(entry).into());
+        window.set_trash_detail_deleted(exact_time(entry.deleted_at).into());
+        window.set_trash_detail_source(trash_source_label(&st, entry).into());
+        window.set_trash_detail_reason(trash_state_reason(entry.state).into());
         window.set_trash_detail_meta(row.detail);
         window.set_trash_detail_badge(row.badge);
         window.set_trash_detail_badge_tone(row.badge_tone);
@@ -1691,6 +1698,8 @@ fn wire_callbacks(
         window.set_trash_detail_countdown_tone(row.countdown_tone);
         window.set_trash_detail_selectable(row.selectable);
         window.set_trash_detail_is_dir(row.is_dir);
+        window.set_trash_detail_location_open(false);
+        window.set_trash_detail_menu_open(false);
         window.set_trash_detail_id(id);
     });
 
@@ -1741,14 +1750,17 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        let Some((missing, name)) = st
+        let now = now_ms();
+        let Some((missing, name, path, countdown)) = st
             .trash
             .iter()
             .find(|entry| entry.trash_id == trash_id)
             .map(|entry| {
                 (
                     entry.state == TrashStateView::Missing,
-                    entry.original.display().to_string(),
+                    trash_entry_name(entry),
+                    trash_entry_full_path(entry),
+                    trash_countdown(entry.expires_at, now).text,
                 )
             })
         else {
@@ -1760,6 +1772,8 @@ fn wire_callbacks(
         }
         st.trash_delete_ids = vec![trash_id];
         window.set_trash_delete_name(name.into());
+        window.set_trash_delete_path(path.into());
+        window.set_trash_delete_countdown(countdown.into());
         window.set_trash_delete_count(1);
         window.set_trash_delete_open(true);
     });
@@ -1775,6 +1789,8 @@ fn wire_callbacks(
         window.set_trash_delete_open(false);
         window.set_trash_delete_count(0);
         window.set_trash_delete_name("".into());
+        window.set_trash_delete_path("".into());
+        window.set_trash_delete_countdown("".into());
     });
 
     let weak = window.as_weak();
@@ -1785,11 +1801,14 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
+        localsync_platform::haptic_tap();
         let mut st = shared.borrow_mut();
         let trash_ids = std::mem::take(&mut st.trash_delete_ids);
         window.set_trash_delete_open(false);
         window.set_trash_delete_count(0);
         window.set_trash_delete_name("".into());
+        window.set_trash_delete_path("".into());
+        window.set_trash_delete_countdown("".into());
         if trash_ids.is_empty() {
             return;
         }
@@ -2840,8 +2859,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             // 新列表把状态重置为 `Unknown`；旧请求的 pending / queue 一并作废。
             state.trash_classify_pending.clear();
             state.trash_classify_queue.clear();
-            // 新数据可能带来新的临期条目：重新展示提示条，已折叠段保留用户选择。
-            window.set_trash_warning_dismissed(false);
+            // 用户主动关过临期提示后，本次会话内不再因列表刷新重新弹出；
+            // 新的临期条目仍会更新统计，由「⋯ → 筛选」查看。
             if state.trash_refresh_toast {
                 state.trash_refresh_toast = false;
                 show_toast(window, state, "回收站已刷新", false);
@@ -2908,6 +2927,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_trash_delete_open(false);
             window.set_trash_delete_count(0);
             window.set_trash_delete_name("".into());
+            window.set_trash_delete_path("".into());
+            window.set_trash_delete_countdown("".into());
             refresh_trash_view(window, state, models);
             if failed == 0 {
                 let message = if deleted <= 1 {
@@ -3810,12 +3831,22 @@ fn reset_trash_state(window: &MainWindow, state: &mut UiState, models: &Models) 
     window.set_trash_partial_selected(false);
     window.set_trash_detail_id("".into());
     window.set_trash_detail_title("".into());
+    window.set_trash_detail_name("".into());
+    window.set_trash_detail_path("".into());
+    window.set_trash_detail_size("".into());
+    window.set_trash_detail_deleted("".into());
+    window.set_trash_detail_source("".into());
+    window.set_trash_detail_reason("".into());
     window.set_trash_detail_meta("".into());
     window.set_trash_detail_badge("".into());
     window.set_trash_detail_countdown("".into());
+    window.set_trash_detail_location_open(false);
+    window.set_trash_detail_menu_open(false);
     window.set_trash_delete_open(false);
     window.set_trash_delete_count(0);
     window.set_trash_delete_name("".into());
+    window.set_trash_delete_path("".into());
+    window.set_trash_delete_countdown("".into());
     refresh_trash_view(window, state, models);
 }
 
@@ -6189,6 +6220,55 @@ fn now_ms() -> i64 {
         Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
         Err(_) => 0,
     }
+}
+
+/// 条目详情显示的本地精确时间；异常时间戳退回“未知时间”。
+fn exact_time(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "未知时间".to_owned())
+}
+
+fn trash_entry_name(entry: &TrashView) -> String {
+    entry.original.file_name().map_or_else(
+        || entry.original.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// 原位置完整路径；目录根缺失时退回协议路径。
+fn trash_entry_full_path(entry: &TrashView) -> String {
+    entry.directory_root.as_ref().map_or_else(
+        || entry.original.display().to_string(),
+        |root| root.join(&entry.original).display().to_string(),
+    )
+}
+
+fn trash_state_reason(state: TrashStateView) -> &'static str {
+    match state {
+        TrashStateView::Restorable => "",
+        TrashStateView::TargetOccupied => "原位置已有同名文件",
+        TrashStateView::Missing => "回收站副本缺失",
+        TrashStateView::Expired => "已超过保留期",
+        TrashStateView::Unknown => "状态尚未校验",
+    }
+}
+
+/// 条目产生时的映射对端；没有映射的本地条目显示为本机。
+fn trash_source_label(state: &UiState, entry: &TrashView) -> String {
+    let Some(mapping_id) = entry.mapping_id else {
+        return "本机".to_owned();
+    };
+    state
+        .mappings
+        .iter()
+        .find(|mapping| mapping.mapping_id == mapping_id)
+        .map_or_else(
+            || "未知设备".to_owned(),
+            |mapping| peer_label(mapping.peer, &state.trusted),
+        )
 }
 
 fn protection_label(protection: KeyProtectionView) -> &'static str {
@@ -9907,7 +9987,7 @@ mod tests {
         assert_eq!(
             h.window.get_trash_selection_bar_height(),
             56.0,
-            "选择条必须固定在 Tab 栏之上并提供可点热区"
+            "选择条必须固定并提供可点热区"
         );
     }
 
@@ -9968,6 +10048,29 @@ mod tests {
         assert_eq!(
             harness.window.get_status(),
             "已连接：laptop（192.168.1.20:47001）"
+        );
+    }
+
+    /// 用户关过临期提醒后，列表刷新不能把同一会话的关闭状态重新打开。
+    #[test]
+    fn trash_refresh_keeps_dismissed_warning_hidden() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.window.set_mobile(true);
+        harness.window.set_trash_warning_dismissed(true);
+        let now = now_ms();
+        harness.apply(trash_event(vec![trash_entry(
+            1,
+            10,
+            "docs/soon.txt",
+            10,
+            now,
+            TrashStateView::Restorable,
+        )]));
+        assert!(
+            harness.window.get_trash_warning_dismissed(),
+            "刷新列表后已关闭的临期提醒重新出现"
         );
     }
 

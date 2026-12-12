@@ -298,86 +298,6 @@ component TrashCountdownTag inherits Rectangle {
     }
 }
 
-// 分段标题：移动端用「已过期 / 即将到期 / 保留中」替代逐行重复徽标。
-component TrashSectionHeader inherits Rectangle {
-    in property <string> title;
-    in property <string> count;
-    in property <bool> closed: false;
-    in property <bool> enabled: true;
-    callback toggled;
-
-    height: 44px;
-    background: Theme.surface-muted;
-    forward-focus: focus;
-
-    accessible-role: button;
-    accessible-label: root.title + " " + root.count + (root.closed ? "，已折叠" : "，已展开");
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.toggled(); } }
-
-    HorizontalBox {
-        padding-left: 16px;
-        padding-right: 16px;
-        spacing: 8px;
-        cross-axis-alignment: center;
-
-        Icon {
-            name: root.closed ? "chevron-right" : "chevron-down";
-            size: 14px;
-            color: Theme.text-secondary;
-        }
-        Text {
-            text: root.title;
-            font-size: Theme.font-small;
-            font-weight: 600;
-            color: Theme.text;
-            vertical-alignment: center;
-        }
-        Badge {
-            text: root.count;
-            tone: 0;
-            cross-axis-self-alignment: center;
-        }
-        Rectangle { horizontal-stretch: 1; }
-        Text {
-            text: root.closed ? "展开" : "收起";
-            font-size: Theme.font-caption;
-            color: Theme.text-secondary;
-            vertical-alignment: center;
-        }
-    }
-
-    if focus.has-focus && root.enabled : Rectangle {
-        border-width: 2px;
-        border-color: Theme.accent;
-        background: transparent;
-    }
-
-    touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => {
-            focus.focus();
-            root.toggled();
-        }
-    }
-
-    focus := FocusScope {
-        x: 0;
-        y: 0;
-        width: 0;
-        height: 0;
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
-                root.toggled();
-                return accept;
-            }
-            return reject;
-        }
-    }
-}
-
 // 移动端列表顶部的下拉刷新热区：不占按钮位，松手时按拉动距离触发刷新。
 component TrashPullHandle inherits Rectangle {
     in property <bool> enabled: true;
@@ -434,6 +354,71 @@ component TrashPullHandle inherits Rectangle {
     }
 }
 
+// 移动端临期提示：32px 单行；关闭后本次会话内不再因列表刷新重新弹出。
+component TrashWarningBar inherits Rectangle {
+    in property <string> text;
+    callback action;
+    callback dismissed;
+
+    width: 100%;
+    height: 32px;
+    background: Theme.warning-soft;
+
+    HorizontalBox {
+        padding-left: 16px;
+        padding-right: 2px;
+        spacing: 6px;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.warning;
+        }
+        Text {
+            text: root.text;
+            horizontal-stretch: 1;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            width: 64px;
+            height: 32px;
+            background: transparent;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "只看临期";
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.warning;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "只看临期";
+                accessible-action-default => { root.action(); }
+                clicked => { root.action(); }
+            }
+        }
+        IconButton {
+            icon: "close";
+            label: "关闭临期提示";
+            size: 28px;
+            clicked => { root.dismissed(); }
+        }
+    }
+}
+
 // 移动端回收站条目：通栏、无卡片、两行信息；勾选框只随选择模式出现。
 // 左滑恢复、右滑彻底删除，点击进入详情；长按进入选择模式。
 component TrashMobileRow inherits Rectangle {
@@ -453,8 +438,22 @@ component TrashMobileRow inherits Rectangle {
     property <length> drag-start-y: 0px;
     property <bool> dragging: false;
     property <bool> suppress-click: false;
+    // 行内状态：红 = 过期 / 缺失，琥珀 = 临期 / 占用，灰 = 正常。
+    property <bool> severe: root.entry.badge-tone == 4 || root.entry.countdown-tone == 4
+        || root.entry.section == 0;
+    property <bool> caution: root.entry.badge-tone == 3 || root.entry.countdown-tone == 3
+        || root.entry.section == 1;
+    property <brush> state-color: root.severe ? Theme.danger
+        : root.caution ? Theme.warning
+        : Theme.text-muted;
+    property <brush> strip-color: root.severe ? Theme.danger
+        : root.caution ? Theme.warning
+        : Theme.border-strong;
+    property <string> status-text: root.entry.badge != "" ? root.entry.badge
+        : root.entry.is-dir ? ""
+        : root.entry.countdown;
 
-    height: root.entry.tall ? 72px : 56px;
+    height: 48px;
     background: root.entry.selected ? Theme.surface-selected : Theme.surface;
     clip: true;
 
@@ -486,86 +485,99 @@ component TrashMobileRow inherits Rectangle {
         animate x { duration: 120ms; easing: ease-out; }
 
 
+        // 行内状态色条替代分组头与胶囊徽章；正常态用弱灰保持列表安静。
+        Rectangle {
+            x: 0px;
+            width: 3px;
+            height: 100%;
+            background: root.strip-color;
+        }
+
         row-layout := HorizontalBox {
-            padding-left: 16px;
-            padding-right: 16px;
-            padding-top: 7px;
-            padding-bottom: 7px;
+            padding-left: 10px;
+            padding-right: 12px;
+            padding-top: 4px;
+            padding-bottom: 4px;
             spacing: 8px;
             cross-axis-alignment: center;
 
-            if root.selection-mode : SelectBox {
-                checked: root.entry.selected;
-                enabled: root.enabled && root.entry.selectable;
-                label: root.entry.title;
-                tooltip: root.entry.selectable ? "" : "当前不可恢复；原因见右侧徽标。";
-                toggled => { root.toggle-select(root.entry.id); }
+            // 36dp 类型图标 / 复选框槽位：整行高度 48dp，垂直居中。
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: Theme.radius-sm;
+                background: root.selection-mode ? transparent : Theme.surface-muted;
+
+                if root.selection-mode : SelectBox {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    checked: root.entry.selected;
+                    enabled: root.enabled && root.entry.selectable;
+                    label: root.entry.title;
+                    tooltip: root.entry.selectable ? "" : "当前不可恢复；原因见行内状态。";
+                    toggled => { root.toggle-select(root.entry.id); }
+                }
+                if !root.selection-mode : Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: root.entry.is-dir ? "folder" : "file";
+                    size: 18px;
+                    color: Theme.text-secondary;
+                }
             }
 
             VerticalBox {
                 horizontal-stretch: 1;
-                spacing: 2px;
+                spacing: 1px;
+                alignment: center;
 
-                HorizontalBox {
-                    spacing: 0px;
-                    cross-axis-alignment: start;
-
-                    if root.entry.parent != "" : Text {
-                        text: root.entry.parent;
-                        max-width: 56px;
-                        font-size: Theme.font-caption;
-                        color: Theme.text-secondary;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.entry.display-name;
-                        horizontal-stretch: 1;
-                        font-size: Theme.font-body;
-                        font-weight: 500;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                        max-lines: 2;
-                        overflow: elide;
-                        Tooltip {
-                            VerticalBox {
-                                Text {
-                                    text: root.entry.title;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                    max-width: 320px;
-                                }
+                // 文件名单行中间省略并保留扩展名；完整路径交给详情 / Tooltip。
+                Text {
+                    text: root.entry.display-name;
+                    font-size: Theme.font-body;
+                    font-weight: 500;
+                    color: Theme.text;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    Tooltip {
+                        VerticalBox {
+                            Text {
+                                text: root.entry.title;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                max-width: 320px;
                             }
                         }
                     }
                 }
 
-                Text {
-                    text: root.entry.detail;
-                    font-size: Theme.font-caption;
-                    color: Theme.text-secondary;
-                    overflow: elide;
-                }
-            }
+                // 元信息 11sp 单行：大小 / 删除时间 + 状态点与状态文字。
+                HorizontalBox {
+                    spacing: 5px;
+                    cross-axis-alignment: center;
 
-            // 固定右栏：组头承载状态；组内只放「剩余时间 / 冲突」这类增量信息。
-            // 过期段的剩余时间已由组头表达，行内留空但保留同宽右栏，行高与列线一致。
-            Rectangle {
-                width: 82px;
-                height: 24px;
-                horizontal-stretch: 0;
-
-                if root.entry.badge != "" : TrashStatusTag {
-                    y: 1px;
-                    text: root.entry.badge;
-                    tone: root.entry.badge-tone;
-                }
-                if root.entry.badge == "" && root.entry.section >= 1
-                    && root.entry.countdown != "" && !root.entry.is-dir : TrashCountdownTag {
-                    y: 1px;
-                    prefix: root.entry.countdown-prefix;
-                    value: root.entry.countdown-value;
-                    unit: root.entry.countdown-unit;
-                    tone: root.entry.countdown-tone;
+                    Text {
+                        text: root.entry.detail;
+                        horizontal-stretch: 1;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.status-text != "" : Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 3px;
+                        background: root.state-color;
+                    }
+                    if root.status-text != "" : Text {
+                        text: root.status-text;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.state-color;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
             }
         }
@@ -637,9 +649,9 @@ component TrashMobileRow inherits Rectangle {
         }
 
         Rectangle {
-            y: parent.height - 1px;
+            y: parent.height - 0.5px;
             width: 100%;
-            height: 1px;
+            height: 0.5px;
             background: Theme.border;
         }
     }
@@ -1360,6 +1372,12 @@ export component MainWindow inherits Window {
     // 条目详情与彻底删除确认；桌面端不渲染这份移动端状态。
     in-out property <string> trash-detail-id: "";
     in property <string> trash-detail-title: "";
+    in property <string> trash-detail-name: "";
+    in property <string> trash-detail-path: "";
+    in property <string> trash-detail-size: "";
+    in property <string> trash-detail-deleted: "";
+    in property <string> trash-detail-source: "";
+    in property <string> trash-detail-reason: "";
     in property <string> trash-detail-meta: "";
     in property <string> trash-detail-badge: "";
     in property <int> trash-detail-badge-tone: 0;
@@ -1367,9 +1385,13 @@ export component MainWindow inherits Window {
     in property <int> trash-detail-countdown-tone: 0;
     in property <bool> trash-detail-selectable: true;
     in property <bool> trash-detail-is-dir: false;
+    in-out property <bool> trash-detail-location-open: false;
+    in-out property <bool> trash-detail-menu-open: false;
     in property <bool> trash-delete-open: false;
     in property <int> trash-delete-count: 0;
     in property <string> trash-delete-name: "";
+    in property <string> trash-delete-path: "";
+    in property <string> trash-delete-countdown: "";
     out property <length> trash-header-height: 0px;
     in-out property <length> trash-selection-bar-height: 0px;
     // 底部导航徽标与当前页计数同源：总览看全局，目录内看当前目录；大数压成 99+。
@@ -1524,7 +1546,8 @@ export component MainWindow inherits Window {
             // --------------------------------------------------------------
             // 移动端：顶栏 + 连接条（桌面由侧边导航的会话卡片承担）
             // --------------------------------------------------------------
-            if root.mobile : Rectangle {
+            // 回收站页把品牌行与页面标题合并成单块页头，这里不再占用一整行。
+            if root.mobile && root.tab != 3 : Rectangle {
                 height: 52px + root.safe-area-insets.top;
                 background: Theme.surface;
 
@@ -1567,6 +1590,12 @@ export component MainWindow inherits Window {
                         background: Theme.success;
                     }
                 }
+            }
+
+            // 回收站页头自己绘制品牌 / 返回入口；这里只为状态栏保留安全区。
+            if root.mobile && root.tab == 3 : Rectangle {
+                height: root.safe-area-insets.top;
+                background: root.connected ? Theme.surface-muted : Theme.surface;
             }
 
             if root.mobile && root.connected : Rectangle {
@@ -2992,168 +3021,139 @@ export component MainWindow inherits Window {
                 // 移动端顶部：返回 + 标题 / 副标题 + 搜索 / ⋯，不再单独占面包屑行。
                 if root.mobile : Rectangle {
                     width: 100%;
+                    height: 52px;
                     background: Theme.surface;
+                    init => { root.trash-header-height = self.height; }
                     changed height => { root.trash-header-height = self.height; }
 
-                    VerticalBox {
+                    // 品牌 / 返回 + 标题与统计 + 搜索 / 更多合并为一行；选择模式下
+                    // 全选与「完成」直接占据右侧动作位，不再额外增加一条工具栏。
+                    if root.trash-search-open && !root.trash-selection-mode : HorizontalBox {
+                        width: 100%;
+                        height: 100%;
                         padding-left: 16px;
                         padding-right: 16px;
-                        padding-top: 6px;
-                        padding-bottom: 6px;
                         spacing: 4px;
+                        cross-axis-alignment: center;
 
-                        if root.trash-search-open : HorizontalBox {
-                            width: max(0px, root.width - 32px);
-                            height: 48px;
-                            spacing: 4px;
-                            cross-axis-alignment: center;
-
-                            LineEdit {
-                                text <=> root.trash-search;
-                                placeholder-text: "搜索路径";
-                                accessible-label: "搜索回收站路径";
-                                min-width: 0px;
-                                height: 40px;
-                                horizontal-stretch: 1;
-                                edited(text) => { root.trash-search-edited(text); }
-                                init => { self.focus(); }
+                        LineEdit {
+                            text <=> root.trash-search;
+                            placeholder-text: "搜索路径";
+                            accessible-label: "搜索回收站路径";
+                            min-width: 0px;
+                            height: 40px;
+                            horizontal-stretch: 1;
+                            edited(text) => { root.trash-search-edited(text); }
+                            init => { self.focus(); }
+                        }
+                        IconButton {
+                            icon: "close";
+                            label: "收起搜索";
+                            size: 40px;
+                            clicked => {
+                                root.trash-search = "";
+                                root.trash-search-edited("");
+                                root.trash-search-open = false;
                             }
-                            IconButton {
-                                icon: "close";
-                                label: "收起搜索";
-                                size: 40px;
-                                clicked => {
-                                    root.trash-search = "";
-                                    root.trash-search-edited("");
-                                    root.trash-search-open = false;
-                                }
+                        }
+                    }
+
+                    if !root.trash-search-open || root.trash-selection-mode : HorizontalBox {
+                        width: 100%;
+                        height: 100%;
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+
+                        if root.trash-open : IconButton {
+                            icon: "arrow-left";
+                            label: "返回回收站目录总览";
+                            size: 40px;
+                            clicked => { root.trash-back(); }
+                        }
+                        if !root.trash-open : BrandMark {
+                            mark-size: 28px;
+                            icon-size: 16px;
+                        }
+
+                        VerticalBox {
+                            horizontal-stretch: 1;
+                            spacing: 0px;
+                            alignment: center;
+
+                            Text {
+                                text: root.trash-open ? root.trash-open-title : "回收站";
+                                font-size: root.trash-open ? Theme.font-title : Theme.font-heading;
+                                font-weight: 600;
+                                color: Theme.text;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.trash-open ? root.trash-open-path : root.trash-summary;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
                         }
 
-                        if !root.trash-search-open : Rectangle {
-                            width: max(0px, root.width - 32px);
-                            height: 48px;
-
-                            if root.trash-open : IconButton {
-                                x: 0px;
-                                y: 2px;
-                                icon: "arrow-left";
-                                label: "返回回收站目录总览";
-                                size: 44px;
-                                clicked => { root.trash-back(); }
-                            }
-
-                            VerticalBox {
-                                x: root.trash-open ? 48px : 0px;
-                                y: 0px;
-                                width: max(0px, parent.width - (root.trash-open ? 140px : 92px));
-                                height: 48px;
-                                spacing: 1px;
-                                alignment: start;
-                                cross-axis-alignment: start;
-                                Rectangle {
-                                    width: 100%;
-                                    height: 24px;
-                                    Text {
-                                        x: 0px;
-                                        width: 100%;
-                                        height: 100%;
-                                        text: "回收站";
-                                        horizontal-alignment: left;
-                                        vertical-alignment: center;
-                                        font-size: Theme.font-heading;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                        overflow: elide;
-                                    }
-                                }
-                                Rectangle {
-                                    width: 100%;
-                                    height: 16px;
-                                    Text {
-                                        x: 0px;
-                                        width: 100%;
-                                        height: 100%;
-                                        text: root.trash-open
-                                            ? root.trash-open-title + (root.trash-open-detail != "" ? " · " + root.trash-open-detail : "")
-                                            : root.trash-summary;
-                                        horizontal-alignment: left;
-                                        vertical-alignment: center;
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text-secondary;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-
-                            IconButton {
-                                x: parent.width - 92px;
-                                y: 2px;
-                                icon: "search";
-                                label: "搜索回收站";
-                                size: 44px;
-                                clicked => { root.trash-search-open = true; }
-                            }
-
-                            Rectangle {
-                                x: parent.width - 44px;
-                                y: 2px;
-                                width: 44px;
-                                height: 44px;
-                                IconButton {
-                                    icon: "more";
-                                    label: "更多回收站操作";
-                                    size: 44px;
-                                    clicked => { root.trash-menu-open = !root.trash-menu-open; }
-                                }
-                                if root.trash-filter-preset != 0 || root.trash-filter-status != 0
-                                    || root.trash-sort != 0 || root.trash-expiring-only : Rectangle {
-                                    x: 28px;
-                                    y: 8px;
-                                    width: 7px;
-                                    height: 7px;
-                                    border-radius: 4px;
-                                    background: Theme.accent;
-                                }
-                            }
-                        }
-
-                        if root.trash-open && root.trash-selection-mode : HorizontalBox {
-                            width: max(0px, root.width - 32px);
+                        if root.trash-open && root.trash-selection-mode : Rectangle {
+                            width: 36px;
                             height: 36px;
-                            spacing: 6px;
-                            cross-axis-alignment: center;
+                            background: transparent;
 
                             SelectBox {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
                                 checked: root.trash-all-selected;
                                 indeterminate: root.trash-partial-selected;
                                 enabled: root.mapping-actions-enabled && root.trash-selectable-count > 0;
                                 label: "全选";
                                 toggled => { root.trash-select-all(); }
                             }
-                            Text {
-                                text: "全选";
-                                font-size: Theme.font-small;
-                                color: Theme.text;
-                                vertical-alignment: center;
+                        }
+                        if root.trash-open && root.trash-selection-mode : AppButton {
+                            text: "完成";
+                            small: true;
+                            ghost: true;
+                            clicked => {
+                                root.trash-clear-selection();
+                                root.trash-selection-mode = false;
                             }
-                            Rectangle { horizontal-stretch: 1; }
-                            AppButton {
-                                text: "完成";
-                                small: true;
-                                ghost: true;
-                                clicked => {
-                                    root.trash-clear-selection();
-                                    root.trash-selection-mode = false;
-                                }
+                        }
+                        if !root.trash-selection-mode : IconButton {
+                            icon: "search";
+                            label: "搜索回收站";
+                            size: 40px;
+                            clicked => { root.trash-search-open = true; }
+                        }
+                        if !root.trash-selection-mode : Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            IconButton {
+                                icon: "more";
+                                label: "更多回收站操作";
+                                size: 40px;
+                                clicked => { root.trash-menu-open = !root.trash-menu-open; }
+                            }
+                            if root.trash-filter-preset != 0 || root.trash-filter-status != 0
+                                || root.trash-sort != 0 || root.trash-expiring-only : Rectangle {
+                                x: 26px;
+                                y: 6px;
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 4px;
+                                background: Theme.accent;
                             }
                         }
                     }
 
                     Rectangle {
-                        y: parent.height - 1px;
+                        y: parent.height - 0.5px;
                         width: 100%;
-                        height: 1px;
+                        height: 0.5px;
                         background: Theme.border;
                     }
                 }
@@ -3197,23 +3197,12 @@ export component MainWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; }
                 }
 
-                // 移动端临期汇总：可关闭；点击直接筛选到 7 天内到期（含已过期）。
-                if root.mobile && !root.trash-expiring-only && !root.trash-warning-dismissed && root.trash-warning-short != "" : VerticalBox {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    padding-top: 8px;
-                    padding-bottom: 0px;
-                    vertical-stretch: 0;
-
-                    Notice {
-                        text: root.trash-warning-short;
-                        tone: 2;
-                        action-text: "只看临期";
-                        action-ghost: false;
-                        dismissible: true;
-                        action => { root.trash-expiring-filter(); }
-                        dismissed => { root.trash-warning-dismissed = true; }
-                    }
+                // 移动端临期提示：32px 单行；选择模式下让位给上下文操作。
+                if root.mobile && !root.trash-selection-mode && !root.trash-expiring-only
+                    && !root.trash-warning-dismissed && root.trash-warning-short != "" : TrashWarningBar {
+                    text: root.trash-warning-short;
+                    action => { root.trash-expiring-filter(); }
+                    dismissed => { root.trash-warning-dismissed = true; }
                 }
 
                 // 目录总览：桌面保留一行统计 + 一行工具；移动端统计进副标题、工具进 ⋯。
@@ -3376,7 +3365,7 @@ export component MainWindow inherits Window {
                             }
                             if root.mobile : Rectangle {
                                 width: 100%;
-                                height: 1px;
+                                height: 0.5px;
                                 background: Theme.border;
                             }
                         }
@@ -3592,7 +3581,7 @@ export component MainWindow inherits Window {
 
                         if root.trash.length > 0 : ListView {
                             width: 100%;
-                            height: 100%;
+                            vertical-stretch: 1;
                             vertical-scrollbar-policy: (root.mobile || root.narrow)
                                 ? ScrollBarPolicy.always-off
                                 : ScrollBarPolicy.as-needed;
@@ -3603,12 +3592,8 @@ export component MainWindow inherits Window {
                                 if root.mobile : VerticalBox {
                                     padding: 0px;
                                     spacing: 0px;
-                                    if entry.section-header : TrashSectionHeader {
-                                        title: entry.section-title;
-                                        count: entry.section-count;
-                                        closed: entry.section-closed;
-                                        toggled => { root.trash-toggle-section(entry.section); }
-                                    }
+                                    // 分组头不再占竖向空间：状态改由行内色条表达，列表按
+                                    // 「已过期 → 即将到期 → 保留中」排序即可保留语义。
                                     if !entry.section-header && !entry.section-closed : TrashMobileRow {
                                         entry: entry;
                                         selection-mode: root.trash-selection-mode;
@@ -3721,6 +3706,30 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        // 移动端列表尾汇总：替代被删掉的三行分组头，信息不丢、高度不增。
+                        if root.mobile && root.trash.length > 0 : Rectangle {
+                            height: 22px;
+                            vertical-stretch: 0;
+                            background: Theme.surface;
+
+                            Rectangle {
+                                y: 0px;
+                                width: 100%;
+                                height: 0.5px;
+                                background: Theme.border;
+                            }
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "共 " + root.trash-open-detail;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
                         if root.trash-has-more : Rectangle {
                             height: root.mobile ? 52px : 0px;
                             vertical-stretch: 0;
@@ -3790,10 +3799,11 @@ export component MainWindow inherits Window {
         }
 
         // ------------------------------------------------------------------
-        // 移动端选择条：固定在 Tab 栏之上，列表在其上方结束，不遮住最后一行。
+        // 移动端选择条：有选中项时直接替换 Tab 栏，形成上下文操作条；
+        // 列表在它上方结束，不再同时占用「选择条 + Tab 栏」两条底栏。
         // ------------------------------------------------------------------
         if root.mobile && root.tab == 3 && root.trash-open : Rectangle {
-            height: root.trash-selected-count > 0 ? 56px : 0px;
+            height: root.trash-selected-count > 0 ? 56px + root.safe-area-insets.bottom : 0px;
             clip: true;
             background: Theme.surface;
             changed height => { root.trash-selection-bar-height = self.height; }
@@ -3808,6 +3818,7 @@ export component MainWindow inherits Window {
             HorizontalBox {
                 padding-left: 16px;
                 padding-right: 12px;
+                padding-bottom: root.safe-area-insets.bottom;
                 spacing: 8px;
                 cross-axis-alignment: center;
 
@@ -3838,7 +3849,7 @@ export component MainWindow inherits Window {
         // ------------------------------------------------------------------
         // 移动端底部导航
         // ------------------------------------------------------------------
-        if root.mobile : Rectangle {
+        if root.mobile && (root.tab != 3 || root.trash-selected-count == 0) : Rectangle {
             // NavTab 的隐式 max-width 会把整列布局的宽度压到内容宽；
             // 显式放开，保证移动端单栏始终铺满窗口。
             max-width: 100000px;
@@ -5137,37 +5148,89 @@ export component MainWindow inherits Window {
         }
     }
 
-    // 移动端条目详情：点击行进入；完整路径、状态与危险操作都在这里收口。
+    // 移动端条目详情：文件名即标题；时间、来源与不可恢复原因在这里收口。
     if root.mobile && root.trash-detail-id != "" : DialogShell {
         open: true;
-        title: "条目详情";
+        title: root.trash-detail-name != "" ? root.trash-detail-name : "条目详情";
         title-size: Theme.font-title;
-        subtitle: "点「恢复」前会再次确认影响范围";
-        confirm-text: "恢复";
-        confirm-enabled: root.trash-detail-selectable;
+        title-action-icon: "more";
+        title-action-label: "更多条目操作";
+        title-action => { root.trash-detail-menu-open = !root.trash-detail-menu-open; }
+        confirm-text: root.trash-detail-selectable ? "恢复"
+            : root.trash-detail-location-open ? "收起位置"
+            : "查看冲突位置";
+        confirm-enabled: true;
         cancel-text: "关闭";
-        panel-height: 420px;
-        cancel => { root.trash-detail-id = ""; }
-        confirm => {
-            root.trash-restore-row(root.trash-detail-id);
+        panel-height: root.trash-detail-location-open || root.trash-detail-menu-open ? 460px : 380px;
+        cancel => {
             root.trash-detail-id = "";
+            root.trash-detail-location-open = false;
+            root.trash-detail-menu-open = false;
+        }
+        confirm => {
+            if (root.trash-detail-selectable) {
+                root.trash-restore-row(root.trash-detail-id);
+                root.trash-detail-id = "";
+                root.trash-detail-location-open = false;
+                root.trash-detail-menu-open = false;
+            } else {
+                root.trash-detail-location-open = !root.trash-detail-location-open;
+                root.trash-detail-menu-open = false;
+            }
         }
 
         VerticalBox {
             spacing: Theme.space-2;
 
+            // 破坏性操作收进 ⋯ 菜单，点击后统一走彻底删除确认框。
+            if root.trash-detail-menu-open : Rectangle {
+                height: 44px;
+                background: Theme.surface-muted;
+                border-radius: Theme.radius-md;
+
+                HorizontalBox {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Icon { name: "trash"; size: 16px; color: Theme.danger; }
+                    Text {
+                        text: "彻底删除";
+                        horizontal-stretch: 1;
+                        font-size: Theme.font-small;
+                        font-weight: 600;
+                        color: Theme.danger;
+                        vertical-alignment: center;
+                    }
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "彻底删除";
+                    clicked => {
+                        root.trash-delete-row(root.trash-detail-id);
+                        root.trash-detail-menu-open = false;
+                        root.trash-detail-location-open = false;
+                        root.trash-detail-id = "";
+                    }
+                }
+            }
+
             Text {
-                text: root.trash-detail-title;
-                font-size: Theme.font-body;
-                font-weight: 600;
-                color: Theme.text;
+                text: root.trash-detail-size + " · 删除于 " + root.trash-detail-deleted;
+                font-size: 11px;
+                color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             Text {
-                text: root.trash-detail-meta;
-                font-size: Theme.font-small;
+                text: "来源：" + root.trash-detail-source;
+                font-size: 11px;
                 color: Theme.text-secondary;
+                wrap: word-wrap;
             }
+
             if root.trash-detail-badge != "" : HorizontalBox {
                 spacing: Theme.space-2;
                 Text { text: "状态"; font-size: Theme.font-caption; color: Theme.text-secondary; vertical-alignment: center; }
@@ -5175,57 +5238,104 @@ export component MainWindow inherits Window {
             }
             if root.trash-detail-countdown != "" && !root.trash-detail-is-dir : Text {
                 text: "保留期：" + root.trash-detail-countdown;
-                font-size: Theme.font-small;
+                font-size: 11px;
                 color: root.trash-detail-countdown-tone == 4 ? Theme.danger
                     : root.trash-detail-countdown-tone == 3 ? Theme.warning
                     : Theme.text-secondary;
             }
             if !root.trash-detail-selectable : Text {
-                text: "当前不可恢复；请先移走原位置的同名文件。";
+                text: "当前不可恢复：" + (root.trash-detail-reason != "" ? root.trash-detail-reason : "状态尚未校验") + "。";
                 font-size: Theme.font-small;
                 color: Theme.warning;
                 wrap: word-wrap;
             }
 
-            Rectangle {
-                height: 1px;
-                background: Theme.border;
-            }
+            if root.trash-detail-location-open : Rectangle {
+                background: Theme.surface-muted;
+                border-radius: Theme.radius-md;
 
-            AppButton {
-                text: "彻底删除";
-                small: true;
-                danger: true;
-                ghost: true;
-                clicked => {
-                    root.trash-delete-row(root.trash-detail-id);
-                    root.trash-detail-id = "";
+                VerticalBox {
+                    padding: 10px;
+                    spacing: 4px;
+
+                    Text {
+                        text: "原位置";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                    }
+                    Text {
+                        text: root.trash-detail-path;
+                        font-size: Theme.font-small;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.trash-detail-badge == "副本缺失"
+                            ? "回收站副本已缺失，无法恢复或彻底删除。"
+                            : root.trash-detail-badge == "已过期" || root.trash-detail-countdown == "已过期"
+                                ? "已超过保留期，倒计时结束后会被自动清理。"
+                                : "移走同名文件后，返回回收站刷新即可恢复。";
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }
     }
 
-    // 彻底删除确认：只删除本机回收站副本与索引，不触碰其他条目。
+    // 彻底删除确认：去掉红色描边，危险感由警示图标与红色实心主按钮承担。
     if root.trash-delete-open : DialogShell {
         open: true;
         title: "彻底删除回收站条目？";
         title-icon: "alert";
-        subtitle: root.trash-delete-count > 1
-            ? "将删除 \{root.trash-delete-count} 项及其回收站副本，删除后不可恢复。"
-            : root.trash-delete-name + "\n删除后不可恢复。";
         danger: true;
+        danger-outline: false;
+        cancel-default-focus: true;
         confirm-text: "彻底删除";
         cancel-text: "取消";
         panel-height: 300px;
-        footer-text: "只影响本机回收站，不会改动其他文件。";
+        footer-text: "只删除本机回收站副本，不影响其他位置。";
         cancel => { root.trash-cancel-delete(); }
         confirm => { root.trash-confirm-delete(); }
 
-        Text {
-            text: "彻底删除会移除本机回收站里的副本。需要保留时请先恢复。";
-            font-size: Theme.font-small;
-            color: Theme.text-secondary;
-            wrap: word-wrap;
+        VerticalBox {
+            spacing: Theme.space-2;
+
+            if root.trash-delete-count > 1 : Text {
+                text: "将彻底删除 \{root.trash-delete-count} 项回收站条目。";
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            if root.trash-delete-count == 1 : VerticalBox {
+                spacing: 2px;
+
+                Text {
+                    text: root.trash-delete-name;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.trash-delete-path;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+            Text {
+                text: "删除后不可恢复。";
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+            }
+            if root.trash-delete-countdown != "" : Text {
+                text: "保留期：" + root.trash-delete-countdown + "；需要保留时请先恢复。";
+                font-size: 11px;
+                color: root.trash-delete-countdown == "已过期" ? Theme.danger : Theme.warning;
+                wrap: word-wrap;
+            }
         }
     }
 

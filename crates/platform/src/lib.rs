@@ -16,6 +16,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod haptic;
 #[cfg(all(unix, not(target_os = "android")))]
 mod keyring;
 mod path;
@@ -26,6 +27,7 @@ mod transfer;
 mod watch;
 mod window;
 
+pub use haptic::tap as haptic_tap;
 pub use path::{decode_path, decode_relative_path, encode_path, encode_relative_path};
 pub use roots::{
     DEFAULT_MTIME_TOLERANCE_NS, FAT_MTIME_TOLERANCE_NS, RootKey, mtime_tolerance_ns, path_style,
