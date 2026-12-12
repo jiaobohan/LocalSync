@@ -20,11 +20,11 @@ use localsync_engine::{
     CompareMode, ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle,
     HostTarget, IgnoreRules, IgnoreScope, KeyProtectionView, MappingView, PeerView, PreviewAction,
     PreviewClass, PreviewItemView, RemoteFileView, ShareView, SyncPreviewView, SyncSummaryView,
-    SyncTerminalView, TrashView, TrustedDeviceView,
+    SyncTerminalView, TrashStateView, TrashView, TrustedDeviceView,
 };
 #[cfg(test)]
 use localsync_proto::PathBytes;
-use localsync_proto::{DeviceId, EntryKind, MappingId, PathKey, PeerName, SyncMode};
+use localsync_proto::{DeviceId, EntryKind, MappingId, PathKey, PathStyle, PeerName, SyncMode};
 use slint::{ComponentHandle as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 /// Slint 生成的代码带有 `unwrap` / `todo` 与非 Debug 类型，集中在这里放行；
@@ -41,7 +41,7 @@ mod generated {
 
 use generated::{
     ConflictRow, DeleteRow, DirRow, MainWindow, MappingRow, PairRequestRow, PeerRow, PreviewRow,
-    RemoteFileRow, SummaryStat, TrashRow, TrustedRow,
+    RemoteFileRow, SummaryStat, TrashGroupRow, TrashRestoreRow, TrashRow, TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
@@ -120,6 +120,8 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
     window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
     window.set_trash(ModelRc::from(Rc::clone(&models.trash)));
+    window.set_trash_groups(ModelRc::from(Rc::clone(&models.trash_groups)));
+    window.set_trash_confirm_items(ModelRc::from(Rc::clone(&models.trash_confirm_items)));
     window.set_conflicts(ModelRc::from(Rc::clone(&models.conflicts)));
     window.set_delete_paths(ModelRc::from(Rc::clone(&models.delete_paths)));
     window.set_summary_stats(ModelRc::from(Rc::clone(&models.summary_stats)));
@@ -213,6 +215,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = host.borrow().send(HostCommand::SyncCancel);
                 }
             }
+            pump_trash_classification(&host, &mut state.borrow_mut());
             let auto_connect = state.borrow_mut().pending_auto_connect.take();
             if let Some(target) = auto_connect {
                 if host.borrow().send(HostCommand::Connect { target }) {
@@ -363,17 +366,28 @@ struct UiState {
     previewing: bool,
     syncing: bool,
     dialog_pending: bool,
-    /// 已加载的回收站条目（按映射合并；打开页签时整体刷新）。
+    /// 已加载的回收站条目（全部本机目录；打开页签时整体刷新）。
     trash: Vec<TrashView>,
+    /// 导航徽标条数；来自宿主的计数事件，不依赖是否打开过页签。
+    trash_pending: usize,
+    /// 当前打开的目录分组；`None` 表示目录总览。
+    trash_open: Option<i64>,
+    /// 当前分组内已渲染的条目数（本地分页，避免一次创建所有行）。
+    trash_visible: usize,
+    /// 总览中已渲染的目录数。
+    trash_group_visible: usize,
+    /// 回收站过滤器：时间范围 / 排序 / 状态 / 路径搜索。
+    trash_filter: TrashFilterState,
     /// 已勾选、等待批量恢复的回收站行 ID。
     trash_selection: HashSet<i64>,
-    trash_reset_pending: bool,
+    /// 已请求但尚未返回的状态校验行，避免重复下发。
+    trash_classify_pending: HashSet<i64>,
+    /// 等待下发给宿主的状态校验行。
+    trash_classify_queue: Vec<i64>,
     /// 手动刷新回收站时，在数据到达后提示一次“已刷新”。
     trash_refresh_toast: bool,
-    /// 已发出恢复命令，下一次 Trash 事件用于提示成功。
-    trash_restore_pending: bool,
-    /// 本次批量恢复的条数；与 pending 一起用于成功 Toast。
-    trash_restore_count: usize,
+    /// 恢复确认框中已确定的提交 ID；确认时按此提交，避免预览与执行不一致。
+    trash_confirm_ids: Vec<i64>,
     /// 预演中的冲突与已提交的逐项选择。
     conflicts: Vec<ConflictState>,
     /// 冲突对话框的草稿选择；保存后才写回 `conflicts`。
@@ -441,6 +455,129 @@ impl RemoteFilter {
     }
 }
 
+/// 回收站时间范围。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TrashRange {
+    /// 最近 7 天。
+    #[default]
+    Week,
+    /// 最近 30 天（保留期上限）。
+    Month,
+    /// 不按时间过滤。
+    All,
+}
+
+impl TrashRange {
+    fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Month,
+            2 => Self::All,
+            _ => Self::Week,
+        }
+    }
+
+    fn index(self) -> i32 {
+        match self {
+            Self::Week => 0,
+            Self::Month => 1,
+            Self::All => 2,
+        }
+    }
+
+    /// 起始时间；`None` 表示不限。
+    fn since(self, now: i64) -> Option<i64> {
+        match self {
+            Self::Week => Some(now.saturating_sub(7 * 86_400_000)),
+            Self::Month => Some(now.saturating_sub(30 * 86_400_000)),
+            Self::All => None,
+        }
+    }
+}
+
+/// 回收站排序。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TrashSort {
+    /// 最近删除在前。
+    #[default]
+    Newest,
+    /// 最早删除在前。
+    Oldest,
+    /// 占用空间大的在前。
+    Largest,
+    /// 按剩余保留时间升序，最快过期的排在最前。
+    Expiring,
+}
+
+impl TrashSort {
+    fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Oldest,
+            2 => Self::Largest,
+            3 => Self::Expiring,
+            _ => Self::Newest,
+        }
+    }
+
+    fn index(self) -> i32 {
+        match self {
+            Self::Newest => 0,
+            Self::Oldest => 1,
+            Self::Largest => 2,
+            Self::Expiring => 3,
+        }
+    }
+}
+
+/// 回收站状态过滤。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TrashStatus {
+    /// 全部（含尚未校验的行）。
+    #[default]
+    All,
+    /// 仅可恢复。
+    Restorable,
+    /// 仅异常：目标已存在 / 副本缺失 / 已过期。
+    Blocked,
+}
+
+impl TrashStatus {
+    fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Restorable,
+            2 => Self::Blocked,
+            _ => Self::All,
+        }
+    }
+
+    fn index(self) -> i32 {
+        match self {
+            Self::All => 0,
+            Self::Restorable => 1,
+            Self::Blocked => 2,
+        }
+    }
+
+    fn keeps(self, state: TrashStateView) -> bool {
+        match self {
+            Self::All => true,
+            Self::Restorable => state == TrashStateView::Restorable,
+            Self::Blocked => matches!(
+                state,
+                TrashStateView::TargetOccupied | TrashStateView::Missing | TrashStateView::Expired
+            ),
+        }
+    }
+}
+
+/// 回收站过滤器与排序；只在界面内使用，不改协议。
+#[derive(Debug, Clone, Default)]
+struct TrashFilterState {
+    range: TrashRange,
+    sort: TrashSort,
+    status: TrashStatus,
+    search: String,
+}
+
 /// 对方共享目录的浏览状态。条目来自宿主事件，树形结构只由 UI 组织。
 #[derive(Default)]
 struct RemoteBrowse {
@@ -491,6 +628,8 @@ struct Models {
     preview: Rc<VecModel<PreviewRow>>,
     trusted_names: Rc<VecModel<SharedString>>,
     trash: Rc<VecModel<TrashRow>>,
+    trash_groups: Rc<VecModel<TrashGroupRow>>,
+    trash_confirm_items: Rc<VecModel<TrashRestoreRow>>,
     conflicts: Rc<VecModel<ConflictRow>>,
     delete_paths: Rc<VecModel<DeleteRow>>,
     summary_stats: Rc<VecModel<SummaryStat>>,
@@ -510,6 +649,8 @@ impl Models {
             preview: Rc::new(VecModel::default()),
             trusted_names: Rc::new(VecModel::default()),
             trash: Rc::new(VecModel::default()),
+            trash_groups: Rc::new(VecModel::default()),
+            trash_confirm_items: Rc::new(VecModel::default()),
             conflicts: Rc::new(VecModel::default()),
             delete_paths: Rc::new(VecModel::default()),
             summary_stats: Rc::new(VecModel::default()),
@@ -662,6 +803,14 @@ fn wire_callbacks(
             return;
         }
         window.set_tab(index);
+        // 离开回收站页签：回到目录总览并清空选择，避免下次进入停在旧分组。
+        if index != 3 {
+            let mut st = shared.borrow_mut();
+            st.trash_open = None;
+            st.trash_selection.clear();
+            clear_trash_confirm(&window, &mut st, &tab_models);
+            window.set_trash_filter_open(false);
+        }
         // 详情页只在设备页签可见：离开时通知宿主停止即时刷新，回来时恢复。
         if index != 0 {
             let _ = handle
@@ -1228,15 +1377,213 @@ fn wire_callbacks(
     });
 
     let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let clear_models = models.clone();
+    window.on_trash_clear_selection(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_selection.clear();
+        refresh_trash_view(&window, &st, &clear_models);
+    });
+
+    let weak = window.as_weak();
     let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let reset_models = models.clone();
+    window.on_trash_reset_filters(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_filter.status = TrashStatus::All;
+        st.trash_filter.sort = TrashSort::Newest;
+        st.trash_selection.clear();
+        window.set_trash_filter_open(false);
+        refresh_trash_view(&window, &st, &reset_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
     let shared = Rc::clone(state);
     let trash_restore_models = models.clone();
     window.on_trash_restore_selected(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
+        if !window.get_mapping_actions_enabled() {
+            return;
+        }
+        open_trash_restore_dialog(&window, &mut shared.borrow_mut(), &trash_restore_models);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let group_models = models.clone();
+    window.on_trash_open_group(move |id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let Ok(directory_id) = id.parse::<i64>() else {
+            return;
+        };
         let mut st = shared.borrow_mut();
-        restore_selected_trash(&window, &handle, &mut st, &trash_restore_models);
+        st.trash_open = Some(directory_id);
+        st.trash_visible = TRASH_PAGE;
+        st.trash_selection.clear();
+        window.set_trash_warning_open(false);
+        refresh_trash_view(&window, &st, &group_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let back_models = models.clone();
+    window.on_trash_back(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_open = None;
+        st.trash_selection.clear();
+        window.set_trash_warning_open(false);
+        clear_trash_confirm(&window, &mut st, &back_models);
+        refresh_trash_view(&window, &st, &back_models);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let more_models = models.clone();
+    window.on_trash_load_more(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_visible = st.trash_visible.saturating_add(TRASH_PAGE);
+        refresh_trash_view(&window, &st, &more_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let more_groups_models = models.clone();
+    window.on_trash_load_more_groups(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_group_visible = st.trash_group_visible.saturating_add(TRASH_GROUP_PAGE);
+        refresh_trash_view(&window, &st, &more_groups_models);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let range_models = models.clone();
+    window.on_trash_preset_changed(move |index| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        match index {
+            3 => {
+                st.trash_filter.range = TrashRange::All;
+                st.trash_filter.sort = TrashSort::Expiring;
+            }
+            0..=2 => {
+                st.trash_filter.range = TrashRange::from_index(index);
+                if st.trash_filter.sort == TrashSort::Expiring {
+                    st.trash_filter.sort = TrashSort::Newest;
+                }
+            }
+            _ => return,
+        }
+        st.trash_selection.clear();
+        st.trash_visible = TRASH_PAGE;
+        refresh_trash_view(&window, &st, &range_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let status_models = models.clone();
+    window.on_trash_status_changed(move |index| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_filter.status = TrashStatus::from_index(index);
+        st.trash_selection.clear();
+        st.trash_visible = TRASH_PAGE;
+        refresh_trash_view(&window, &st, &status_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let sort_models = models.clone();
+    window.on_trash_sort_changed(move |index| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_filter.sort = TrashSort::from_index(index);
+        if st.trash_filter.sort == TrashSort::Expiring {
+            st.trash_filter.range = TrashRange::All;
+        }
+        st.trash_selection.clear();
+        refresh_trash_view(&window, &st, &sort_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let search_models = models.clone();
+    window.on_trash_search_edited(move |text| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        st.trash_filter.search = text.to_string();
+        st.trash_selection.clear();
+        st.trash_visible = TRASH_PAGE;
+        refresh_trash_view(&window, &st, &search_models);
+        queue_visible_trash_classification(&mut st);
+        pump_trash_classification(&handle, &mut st);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let confirm_models = models.clone();
+    window.on_trash_confirm_restore(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        confirm_restore_trash(&window, &handle, &mut st, &confirm_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let cancel_models = models.clone();
+    window.on_trash_cancel_restore(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        clear_trash_confirm(&window, &mut shared.borrow_mut(), &cancel_models);
     });
 
     let weak = window.as_weak();
@@ -1774,13 +2121,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             clear_preview(window, state, models);
             clear_remote(window, state, models);
             clear_selected(window);
-            state.trash.clear();
-            state.trash_selection.clear();
-            state.trash_reset_pending = false;
-            state.trash_restore_pending = false;
-            state.trash_restore_count = 0;
-            state.trash_refresh_toast = false;
-            refresh_trash_view(window, state, models);
+            reset_trash_state(window, state, models);
             models.mappings.set_vec(Vec::new());
             models.published.set_vec(Vec::new());
             window.set_mapping_count(0);
@@ -2051,12 +2392,6 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 });
                 refresh_remote_view(window, state, models);
             }
-            state.trash.retain(|entry| {
-                state
-                    .mappings
-                    .iter()
-                    .any(|mapping| mapping.mapping_id == entry.mapping_id)
-            });
             refresh_views(window, state, models);
             // 忽略规则随 MappingView 下发；映射事件到达后重算树上的“已忽略”标记。
             refresh_remote_view(window, state, models);
@@ -2279,41 +2614,68 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status(format!("同步结束：{}", terminal_label(summary.terminal)).into());
             refresh_views(window, state, models);
         }
-        HostEvent::Trash {
-            mapping_id,
-            entries,
-        } => {
-            if state.trash_reset_pending {
-                state.trash.clear();
-                state.trash_reset_pending = false;
-                if state.trash_refresh_toast {
-                    state.trash_refresh_toast = false;
-                    show_toast(window, state, "回收站已刷新", false);
-                }
+        HostEvent::Trash { pending, entries } => {
+            state.trash = entries;
+            state.trash_pending = pending;
+            // 新列表把状态重置为 `Unknown`；旧请求的 pending / queue 一并作废。
+            state.trash_classify_pending.clear();
+            state.trash_classify_queue.clear();
+            if state.trash_refresh_toast {
+                state.trash_refresh_toast = false;
+                show_toast(window, state, "回收站已刷新", false);
             }
-            state.trash.retain(|entry| entry.mapping_id != mapping_id);
-            state.trash.extend(entries);
-            state.trash.sort_by(|a, b| {
-                b.deleted_at
-                    .cmp(&a.deleted_at)
-                    .then_with(|| a.trash_id.cmp(&b.trash_id))
-            });
             let active: HashSet<i64> = state.trash.iter().map(|entry| entry.trash_id).collect();
             state.trash_selection.retain(|id| active.contains(id));
+            // 当前分组已被恢复干净：回到目录总览，避免停在空列表。
+            if let Some(directory_id) = state.trash_open
+                && !state
+                    .trash
+                    .iter()
+                    .any(|entry| entry.directory_id == directory_id)
+            {
+                state.trash_open = None;
+                clear_trash_confirm(window, state, models);
+            }
             refresh_trash_view(window, state, models);
-            if state.trash_restore_pending {
-                state.trash_restore_pending = false;
-                let count = state.trash_restore_count;
-                state.trash_restore_count = 0;
-                let message = if count <= 1 {
+            // 列表阶段不探测文件系统；只校验当前可见行。
+            queue_visible_trash_classification(state);
+        }
+        HostEvent::TrashStates { states } => {
+            for update in states {
+                state.trash_classify_pending.remove(&update.trash_id);
+                if let Some(entry) = state
+                    .trash
+                    .iter_mut()
+                    .find(|entry| entry.trash_id == update.trash_id)
+                {
+                    entry.state = update.state;
+                }
+            }
+            refresh_trash_view(window, state, models);
+        }
+        HostEvent::TrashCounts { pending } => {
+            state.trash_pending = pending;
+            window.set_trash_pending_count(i32::try_from(pending).unwrap_or(i32::MAX));
+        }
+        HostEvent::TrashRestored {
+            restored,
+            failed,
+            detail,
+        } => {
+            if failed == 0 {
+                let message = if restored <= 1 {
                     "已恢复回收站条目".to_owned()
                 } else {
-                    format!("已恢复 {count} 项回收站条目")
+                    format!("已恢复 {restored} 项回收站条目")
                 };
                 show_toast(window, state, &message, false);
+            } else {
+                let message = match detail {
+                    Some(detail) => format!("已恢复 {restored} 项，{failed} 项失败：{detail}"),
+                    None => format!("已恢复 {restored} 项，{failed} 项失败"),
+                };
+                show_toast(window, state, &message, true);
             }
-            // 回收站列表是页内数据：条数由页头显示，不占用全局状态行。
-            // 刷新使用 Toast 反馈，避免“正在刷新”覆盖会话状态或卡在顶部。
         }
         HostEvent::Error { detail } => {
             window.set_connecting(false);
@@ -2336,9 +2698,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_summary_text(format!("同步失败：{detail}").into());
                 window.set_can_execute(false);
             }
-            state.trash_restore_pending = false;
-            state.trash_restore_count = 0;
             state.trash_refresh_toast = false;
+            clear_trash_confirm(window, state, models);
             window.set_preview_warning("".into());
             window.set_needs_delete_confirm(false);
             window.set_status_kind(3);
@@ -2378,14 +2739,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_previewing(false);
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
-            state.trash.clear();
-            state.trash_selection.clear();
-            state.trash_reset_pending = false;
-            state.trash_restore_pending = false;
-            state.trash_restore_count = 0;
+            reset_trash_state(window, state, models);
             state.mappings.clear();
             state.shares.clear();
-            refresh_trash_view(window, state, models);
             clear_preview(window, state, models);
             clear_remote(window, state, models);
             clear_selected(window);
@@ -2596,72 +2952,596 @@ fn chosen_count(choices: &[Option<ConflictChoice>]) -> i32 {
     i32::try_from(choices.iter().filter(|choice| choice.is_some()).count()).unwrap_or(i32::MAX)
 }
 
-fn trash_rows(
-    entries: &[TrashView],
-    mappings: &[MappingView],
-    trusted: &[TrustedDeviceView],
-    now: i64,
+/// 一次渲染的条目数；展开分组 / 加载更多时按页递增。
+const TRASH_PAGE: usize = 200;
+/// 回收站总览一次渲染的目录数。
+const TRASH_GROUP_PAGE: usize = 50;
+
+/// 搜索词转成与 `path_key` 同口径的字节：分隔符统一、按平台风格折叠大小写。
+fn trash_query_bytes(search: &str) -> Vec<u8> {
+    let mut bytes = search.trim().replace('\\', "/").into_bytes();
+    if localsync_platform::path_style() == PathStyle::Insensitive {
+        bytes.make_ascii_lowercase();
+    }
+    bytes
+}
+
+fn trash_matches(entry: &TrashView, filter: &TrashFilterState, now: i64, query: &[u8]) -> bool {
+    if let Some(since) = filter.range.since(now)
+        && entry.deleted_at < since
+    {
+        return false;
+    }
+    if !query.is_empty()
+        && !entry
+            .path_key
+            .as_bytes()
+            .windows(query.len())
+            .any(|window| window == query)
+    {
+        return false;
+    }
+    true
+}
+
+/// 当前分组内满足时间 / 搜索 / 状态条件的全部条目（未截断）。
+fn trash_filtered_entries(state: &UiState, now: i64) -> Vec<&TrashView> {
+    let Some(directory_id) = state.trash_open else {
+        return Vec::new();
+    };
+    let query = trash_query_bytes(&state.trash_filter.search);
+    state
+        .trash
+        .iter()
+        .filter(|entry| entry.directory_id == directory_id)
+        .filter(|entry| trash_matches(entry, &state.trash_filter, now, &query))
+        .filter(|entry| state.trash_filter.status.keeps(entry.state))
+        .collect()
+}
+
+/// 当前界面真正渲染的条目（已按分页截断）。
+fn trash_visible_entries(state: &UiState, now: i64) -> Vec<&TrashView> {
+    let mut entries = trash_filtered_entries(state, now);
+    sort_trash_entries(&mut entries, state.trash_filter.sort);
+    entries.truncate(state.trash_visible);
+    entries
+}
+
+/// 待校验的候选行：只按时间与搜索过滤，**不**应用状态过滤。
+///
+/// 状态过滤为「可恢复 / 异常」时，未校验行本来就不满足条件；若用渲染列表去
+/// 排队校验，它们会永远停在 `Unknown`，列表也就永远是空的。
+fn trash_candidate_entries(state: &UiState, now: i64) -> Vec<&TrashView> {
+    let Some(directory_id) = state.trash_open else {
+        return Vec::new();
+    };
+    let query = trash_query_bytes(&state.trash_filter.search);
+    let mut entries: Vec<&TrashView> = state
+        .trash
+        .iter()
+        .filter(|entry| entry.directory_id == directory_id)
+        .filter(|entry| trash_matches(entry, &state.trash_filter, now, &query))
+        .collect();
+    sort_trash_entries(&mut entries, state.trash_filter.sort);
+    entries.truncate(state.trash_visible);
+    entries
+}
+
+fn sort_trash_entries(entries: &mut [&TrashView], sort: TrashSort) {
+    match sort {
+        TrashSort::Newest => entries.sort_by(|left, right| {
+            right
+                .deleted_at
+                .cmp(&left.deleted_at)
+                .then_with(|| right.trash_id.cmp(&left.trash_id))
+        }),
+        TrashSort::Oldest => entries.sort_by(|left, right| {
+            left.deleted_at
+                .cmp(&right.deleted_at)
+                .then_with(|| left.trash_id.cmp(&right.trash_id))
+        }),
+        TrashSort::Largest => entries.sort_by(|left, right| {
+            right
+                .size
+                .cmp(&left.size)
+                .then_with(|| right.deleted_at.cmp(&left.deleted_at))
+                .then_with(|| right.trash_id.cmp(&left.trash_id))
+        }),
+        TrashSort::Expiring => entries.sort_by(|left, right| {
+            left.expires_at
+                .cmp(&right.expires_at)
+                .then_with(|| left.trash_id.cmp(&right.trash_id))
+        }),
+    }
+}
+
+/// 倒计时拆成前缀 / 数值 / 单位：数值固定槽位右对齐，1 小时与 23 小时不再参差。
+struct TrashCountdownParts {
+    text: String,
+    prefix: &'static str,
+    value: String,
+    unit: &'static str,
+    tone: i32,
+}
+
+fn trash_countdown(expires_at: i64, now: i64) -> TrashCountdownParts {
+    if expires_at <= now {
+        return TrashCountdownParts {
+            text: "已过期".to_owned(),
+            prefix: "已过期",
+            value: String::new(),
+            unit: "",
+            tone: 4,
+        };
+    }
+    let remaining = expires_at - now;
+    if remaining < 3_600_000 {
+        return TrashCountdownParts {
+            text: "不足 1 小时".to_owned(),
+            prefix: "不足",
+            value: "1".to_owned(),
+            unit: "小时",
+            tone: 4,
+        };
+    }
+    if remaining < 86_400_000 {
+        let hours = remaining / 3_600_000;
+        return TrashCountdownParts {
+            text: format!("剩 {hours} 小时"),
+            prefix: "剩",
+            value: hours.to_string(),
+            unit: "小时",
+            tone: 4,
+        };
+    }
+    let days = remaining.div_euclid(86_400_000);
+    TrashCountdownParts {
+        text: format!("剩 {days} 天"),
+        prefix: "剩",
+        value: days.to_string(),
+        unit: "天",
+        tone: if days <= 7 { 3 } else { 0 },
+    }
+}
+
+/// 条目大小；“文件”是每行重复的噪音，目录保留类型以区分。
+fn trash_entry_meta(entry: &TrashView) -> String {
+    match entry.kind {
+        EntryKind::File => format_bytes(entry.size),
+        EntryKind::Dir => "目录".to_owned(),
+    }
+}
+
+/// 当前过滤结果的最长公共目录前缀；列表头只展示一次，行内不再重复。
+fn trash_common_prefix(entries: &[&TrashView]) -> PathBuf {
+    let mut common: Option<PathBuf> = None;
+    for entry in entries {
+        let parent = entry
+            .original
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        match &mut common {
+            None => common = Some(parent.to_path_buf()),
+            Some(current) => {
+                let mut shared = PathBuf::new();
+                for (left, right) in current.components().zip(parent.components()) {
+                    if left != right {
+                        break;
+                    }
+                    shared.push(left.as_os_str());
+                }
+                *current = shared;
+            }
+        }
+        if common
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            break;
+        }
+    }
+    common.unwrap_or_default()
+}
+
+/// 把相对路径拆成“灰色父目录 / 深色文件名”，视觉落点优先文件名。
+fn trash_path_parts(path: &std::path::Path) -> (String, String) {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| format!("{}/", parent.display()))
+        .unwrap_or_default();
+    (parent, name)
+}
+
+fn trash_entry_rows(
+    entries: &[&TrashView],
     selection: &HashSet<i64>,
+    now: i64,
+    prefix: &std::path::Path,
 ) -> Vec<TrashRow> {
     entries
         .iter()
         .map(|entry| {
-            let peer = mappings
-                .iter()
-                .find(|mapping| mapping.mapping_id == entry.mapping_id)
-                .map_or_else(
-                    || format!("共享目录 {}", entry.mapping_id.short()),
-                    |mapping| peer_label(mapping.peer, trusted),
-                );
-            let kind = match entry.kind {
-                EntryKind::File => "文件",
-                EntryKind::Dir => "目录",
+            let (badge, tone) = match entry.state {
+                TrashStateView::Unknown => ("", 0),
+                TrashStateView::Restorable => ("", 0),
+                TrashStateView::TargetOccupied => ("目标已存在", 3),
+                TrashStateView::Missing => ("副本缺失", 4),
+                // 已过期由倒计时徽标表达，避免右侧出现两个“已过期”。
+                TrashStateView::Expired => ("", 0),
             };
+            let countdown = trash_countdown(entry.expires_at, now);
+            let relative = if prefix.as_os_str().is_empty() {
+                entry.original.as_path()
+            } else {
+                entry
+                    .original
+                    .strip_prefix(prefix)
+                    .unwrap_or(&entry.original)
+            };
+            let (parent, name) = trash_path_parts(relative);
             TrashRow {
                 id: entry.trash_id.to_string().into(),
                 title: entry.original.display().to_string().into(),
+                parent: parent.into(),
+                name: name.into(),
                 detail: format!(
-                    "{peer} · {kind} · {} · {}",
-                    format_bytes(entry.size),
+                    "{} · {}",
+                    trash_entry_meta(entry),
                     relative_time(now, entry.deleted_at)
                 )
                 .into(),
-                restorable: entry.restorable,
-                selected: entry.restorable && selection.contains(&entry.trash_id),
-                selectable: entry.restorable,
+                badge: badge.into(),
+                badge_tone: tone,
+                countdown: countdown.text.into(),
+                countdown_prefix: countdown.prefix.into(),
+                countdown_value: countdown.value.into(),
+                countdown_unit: countdown.unit.into(),
+                countdown_tone: countdown.tone,
+                selected: entry.state.is_restorable() && selection.contains(&entry.trash_id),
+                selectable: entry.state.is_restorable(),
             }
         })
         .collect()
 }
 
-/// 刷新回收站标题徽标与行状态；选择只统计当前仍可恢复的条目。
-fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
-    let selectable_count = state.trash.iter().filter(|entry| entry.restorable).count();
-    let selected_count = state
+/// 目录总览的聚合中间态。
+struct TrashGroupAccum {
+    directory_id: i64,
+    name: String,
+    root: Option<PathBuf>,
+    count: usize,
+    size: u64,
+    latest: i64,
+    earliest_expires: i64,
+    expired: usize,
+}
+
+/// 目录总览：按本机目录聚合，只统计时间 / 搜索过滤后的条目。
+fn trash_group_rows(
+    entries: &[TrashView],
+    filter: &TrashFilterState,
+    now: i64,
+    limit: usize,
+) -> (Vec<TrashGroupRow>, bool) {
+    let query = trash_query_bytes(&filter.search);
+    let mut groups: Vec<TrashGroupAccum> = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| trash_matches(entry, filter, now, &query))
+    {
+        let index = match groups
+            .iter()
+            .position(|group| group.directory_id == entry.directory_id)
+        {
+            Some(index) => index,
+            None => {
+                groups.push(TrashGroupAccum {
+                    directory_id: entry.directory_id,
+                    name: entry.directory_name.clone(),
+                    root: entry.directory_root.clone(),
+                    count: 0,
+                    size: 0,
+                    latest: entry.deleted_at,
+                    earliest_expires: entry.expires_at,
+                    expired: 0,
+                });
+                groups.len() - 1
+            }
+        };
+        let group = &mut groups[index];
+        group.count += 1;
+        group.size = group.size.saturating_add(entry.size);
+        group.latest = group.latest.max(entry.deleted_at);
+        group.earliest_expires = group.earliest_expires.min(entry.expires_at);
+        if entry.expires_at <= now {
+            group.expired += 1;
+        }
+    }
+    if filter.sort == TrashSort::Expiring {
+        groups.sort_by(|left, right| {
+            left.earliest_expires
+                .cmp(&right.earliest_expires)
+                .then_with(|| left.directory_id.cmp(&right.directory_id))
+        });
+    } else {
+        groups.sort_by(|left, right| {
+            right
+                .latest
+                .cmp(&left.latest)
+                .then_with(|| left.directory_id.cmp(&right.directory_id))
+        });
+    }
+    let has_more = groups.len() > limit;
+    let rows = groups
+        .into_iter()
+        .take(limit)
+        .map(|group| {
+            let location = group
+                .root
+                .as_ref()
+                .map(|root| root.display().to_string())
+                .unwrap_or_else(|| group.name.clone());
+            TrashGroupRow {
+                id: group.directory_id.to_string().into(),
+                title: group.name.into(),
+                detail: format!(
+                    "{location} · {} · 已知大小 {}",
+                    if filter.sort == TrashSort::Expiring {
+                        format!(
+                            "最近到期 {}",
+                            trash_countdown(group.earliest_expires, now).text
+                        )
+                    } else {
+                        format!("最近 {}", relative_time(now, group.latest))
+                    },
+                    format_bytes(group.size)
+                )
+                .into(),
+                count: format!("{} 条", group.count).into(),
+                badge: if group.expired > 0 {
+                    format!("{} 条已过期", group.expired)
+                } else {
+                    String::new()
+                }
+                .into(),
+                badge_tone: if group.expired > 0 { 3 } else { 0 },
+            }
+        })
+        .collect();
+    (rows, has_more)
+}
+
+fn trash_summary(state: &UiState, now: i64) -> String {
+    let size: u64 = state.trash.iter().map(|entry| entry.size).sum();
+    let expiring = state
         .trash
         .iter()
-        .filter(|entry| entry.restorable && state.trash_selection.contains(&entry.trash_id))
+        .filter(|entry| entry.expires_at > now && entry.expires_at <= now + 7 * 86_400_000)
         .count();
-    window.set_trash_selected_count(i32::try_from(selected_count).unwrap_or(i32::MAX));
-    window.set_trash_selectable_count(i32::try_from(selectable_count).unwrap_or(i32::MAX));
-    window.set_trash_all_selected(selectable_count > 0 && selected_count == selectable_count);
-    models.trash.set_vec(trash_rows(
-        &state.trash,
-        &state.mappings,
-        &state.trusted,
-        now_ms(),
-        &state.trash_selection,
-    ));
+    let expired = state
+        .trash
+        .iter()
+        .filter(|entry| entry.expires_at <= now)
+        .count();
+    let older = state.trash_filter.range.since(now).map_or(0, |since| {
+        state
+            .trash
+            .iter()
+            .filter(|entry| entry.deleted_at < since)
+            .count()
+    });
+    let mut text = format!("已知大小 {}", format_bytes(size));
+    if expiring > 0 {
+        text.push_str(&format!(" · {expiring} 项 7 天内到期"));
+    }
+    if expired > 0 {
+        text.push_str(&format!(" · 已过期 {expired}"));
+    }
+    if older > 0 {
+        text.push_str(&format!(" · 更早 {older} 条"));
+    }
+    text
+}
+
+fn reset_trash_state(window: &MainWindow, state: &mut UiState, models: &Models) {
+    state.trash.clear();
+    state.trash_pending = 0;
+    state.trash_open = None;
+    state.trash_visible = TRASH_PAGE;
+    state.trash_group_visible = TRASH_GROUP_PAGE;
+    state.trash_filter = TrashFilterState::default();
+    state.trash_selection.clear();
+    state.trash_classify_pending.clear();
+    state.trash_classify_queue.clear();
+    state.trash_refresh_toast = false;
+    clear_trash_confirm(window, state, models);
+    window.set_trash_filter_open(false);
+    window.set_trash_warning_open(false);
+    refresh_trash_view(window, state, models);
+}
+
+/// 刷新回收站视图；列表阶段不做文件系统探测，状态由 `TrashClassify` 回填。
+fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
+    let now = now_ms();
+    window.set_trash_pending_count(i32::try_from(state.trash_pending).unwrap_or(i32::MAX));
+    let preset = if state.trash_filter.sort == TrashSort::Expiring {
+        3
+    } else {
+        state.trash_filter.range.index()
+    };
+    window.set_trash_filter_preset(preset);
+    window.set_trash_filter_status(state.trash_filter.status.index());
+    window.set_trash_sort(state.trash_filter.sort.index());
+    window.set_trash_summary(
+        if state.trash.is_empty() {
+            String::new()
+        } else {
+            trash_summary(state, now)
+        }
+        .into(),
+    );
+
+    if let Some(directory_id) = state.trash_open {
+        let entries = trash_filtered_entries(state, now);
+        let total = entries.len();
+        if total == 0 && !state.trash.iter().any(|e| e.directory_id == directory_id) {
+            window.set_trash_open(false);
+            models.trash_groups.set_vec(Vec::new());
+            models.trash.set_vec(Vec::new());
+            return;
+        }
+        let prefix = trash_common_prefix(&entries);
+        let mut sorted = entries;
+        sort_trash_entries(&mut sorted, state.trash_filter.sort);
+        let visible: Vec<&TrashView> = sorted.iter().take(state.trash_visible).copied().collect();
+        let name = state
+            .trash
+            .iter()
+            .find(|entry| entry.directory_id == directory_id)
+            .map(|entry| entry.directory_name.clone())
+            .unwrap_or_else(|| "目录".to_owned());
+        let root = state
+            .trash
+            .iter()
+            .find(|entry| entry.directory_id == directory_id)
+            .and_then(|entry| entry.directory_root.as_ref())
+            .map(|root| root.display().to_string())
+            .unwrap_or_default();
+        let group_size: u64 = sorted.iter().map(|entry| entry.size).sum();
+        let group_expiring = sorted
+            .iter()
+            .filter(|entry| entry.expires_at > now && entry.expires_at <= now + 7 * 86_400_000)
+            .count();
+        let group_expired = sorted
+            .iter()
+            .filter(|entry| entry.expires_at <= now)
+            .count();
+        let prefix_label = if prefix.as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("{}/", prefix.display())
+        };
+        let location = if root.is_empty() {
+            prefix_label
+        } else if prefix_label.is_empty() {
+            root
+        } else {
+            format!("{}/{prefix_label}", root.trim_end_matches('/'))
+        };
+        let detail = format!("{total} 条 · {}", format_bytes(group_size));
+        if group_expiring > 0 || group_expired > 0 {
+            let short = if group_expiring > 0 {
+                format!("{group_expiring} 临期")
+            } else {
+                format!("{group_expired} 已过期")
+            };
+            let mut full = String::new();
+            if group_expiring > 0 {
+                full.push_str(&format!("{group_expiring} 项将在 7 天内到期"));
+            }
+            if group_expired > 0 {
+                if !full.is_empty() {
+                    full.push('；');
+                }
+                full.push_str(&format!("{group_expired} 项已过期"));
+            }
+            window.set_trash_warning_short(short.into());
+            window.set_trash_warning_full(full.into());
+            window.set_trash_warning_tone(3);
+        } else {
+            window.set_trash_warning_short("".into());
+            window.set_trash_warning_full("".into());
+            window.set_trash_warning_open(false);
+        }
+        window.set_trash_open(true);
+        window.set_trash_open_title(name.into());
+        window.set_trash_open_detail(detail.into());
+        window.set_trash_open_path(location.into());
+        window.set_trash_has_more(total > visible.len());
+        let selectable_count = visible
+            .iter()
+            .filter(|entry| entry.state.is_restorable())
+            .count();
+        let selected_count = visible
+            .iter()
+            .filter(|entry| {
+                entry.state.is_restorable() && state.trash_selection.contains(&entry.trash_id)
+            })
+            .count();
+        window.set_trash_selectable_count(i32::try_from(selectable_count).unwrap_or(i32::MAX));
+        window.set_trash_selected_count(i32::try_from(selected_count).unwrap_or(i32::MAX));
+        window.set_trash_all_selected(selectable_count > 0 && selected_count == selectable_count);
+        models.trash.set_vec(trash_entry_rows(
+            &visible,
+            &state.trash_selection,
+            now,
+            &prefix,
+        ));
+        models.trash_groups.set_vec(Vec::new());
+    } else {
+        window.set_trash_open(false);
+        let (groups, has_more) = trash_group_rows(
+            &state.trash,
+            &state.trash_filter,
+            now,
+            state.trash_group_visible,
+        );
+        window.set_trash_groups_has_more(has_more);
+        models.trash_groups.set_vec(groups);
+        models.trash.set_vec(Vec::new());
+        window.set_trash_selected_count(0);
+        window.set_trash_selectable_count(0);
+        window.set_trash_all_selected(false);
+        window.set_trash_open_path("".into());
+        window.set_trash_warning_short("".into());
+        window.set_trash_warning_full("".into());
+        window.set_trash_warning_open(false);
+    }
+}
+
+/// 把当前可见但尚未校验的条目排进队列；真正的命令发送在 [`pump_trash_classification`]。
+fn queue_visible_trash_classification(state: &mut UiState) {
+    let now = now_ms();
+    let missing: Vec<i64> = trash_candidate_entries(state, now)
+        .into_iter()
+        .filter(|entry| entry.state == TrashStateView::Unknown)
+        .map(|entry| entry.trash_id)
+        .filter(|trash_id| {
+            !state.trash_classify_pending.contains(trash_id)
+                && !state.trash_classify_queue.contains(trash_id)
+        })
+        .collect();
+    state.trash_classify_queue.extend(missing);
+}
+
+/// 发送排队的校验命令；界面定时器与需要即时反馈的回调都会调用。
+fn pump_trash_classification(host: &Rc<RefCell<HostHandle>>, state: &mut UiState) {
+    if state.trash_classify_queue.is_empty() {
+        return;
+    }
+    let ids = std::mem::take(&mut state.trash_classify_queue);
+    state.trash_classify_pending.extend(ids.iter().copied());
+    if !host
+        .borrow()
+        .send(HostCommand::TrashClassify { trash_ids: ids })
+    {
+        state.trash_classify_pending.clear();
+    }
 }
 
 fn toggle_trash_selection(window: &MainWindow, state: &mut UiState, models: &Models, id: &str) {
     let Ok(trash_id) = id.parse::<i64>() else {
         return;
     };
-    if !state
-        .trash
+    let now = now_ms();
+    if !trash_visible_entries(state, now)
         .iter()
-        .any(|entry| entry.trash_id == trash_id && entry.restorable)
+        .any(|entry| entry.trash_id == trash_id && entry.state.is_restorable())
     {
         return;
     }
@@ -2672,10 +3552,10 @@ fn toggle_trash_selection(window: &MainWindow, state: &mut UiState, models: &Mod
 }
 
 fn select_all_trash(window: &MainWindow, state: &mut UiState, models: &Models) {
-    let selectable: Vec<i64> = state
-        .trash
+    let now = now_ms();
+    let selectable: Vec<i64> = trash_visible_entries(state, now)
         .iter()
-        .filter(|entry| entry.restorable)
+        .filter(|entry| entry.state.is_restorable())
         .map(|entry| entry.trash_id)
         .collect();
     let all_selected = !selectable.is_empty()
@@ -2690,11 +3570,11 @@ fn select_all_trash(window: &MainWindow, state: &mut UiState, models: &Models) {
     refresh_trash_view(window, state, models);
 }
 
-/// 批量恢复时折叠同一映射内被祖先覆盖的后代：恢复目录已经会带回整棵子树。
+/// 批量恢复时折叠同一目录内被祖先覆盖的后代：恢复目录已经会带回整棵子树。
 fn trash_restore_ids(entries: &[TrashView], selection: &HashSet<i64>) -> Vec<i64> {
     let mut selected: Vec<&TrashView> = entries
         .iter()
-        .filter(|entry| entry.restorable && selection.contains(&entry.trash_id))
+        .filter(|entry| entry.state.is_restorable() && selection.contains(&entry.trash_id))
         .collect();
     selected.sort_by(|left, right| {
         left.original
@@ -2706,7 +3586,7 @@ fn trash_restore_ids(entries: &[TrashView], selection: &HashSet<i64>) -> Vec<i64
     let mut kept: Vec<&TrashView> = Vec::new();
     for entry in selected {
         if kept.iter().any(|ancestor| {
-            ancestor.mapping_id == entry.mapping_id
+            ancestor.directory_id == entry.directory_id
                 && entry.original.starts_with(&ancestor.original)
         }) {
             continue;
@@ -2716,27 +3596,89 @@ fn trash_restore_ids(entries: &[TrashView], selection: &HashSet<i64>) -> Vec<i64
     kept.iter().map(|entry| entry.trash_id).collect()
 }
 
-fn restore_selected_trash(
+/// 恢复预览：提交 ID（已折叠祖先）与逐行明细；跳过项只在选中行已不再可恢复时出现。
+fn trash_restore_plan(state: &UiState) -> (Vec<i64>, Vec<TrashRestoreRow>, usize) {
+    let restore_ids = trash_restore_ids(&state.trash, &state.trash_selection);
+    let restore_entries: Vec<&TrashView> = restore_ids
+        .iter()
+        .filter_map(|trash_id| state.trash.iter().find(|entry| entry.trash_id == *trash_id))
+        .collect();
+    let mut rows: Vec<TrashRestoreRow> = restore_entries
+        .iter()
+        .map(|entry| TrashRestoreRow {
+            title: entry.original.display().to_string().into(),
+            detail: format!("将恢复 · {}", trash_entry_meta(entry)).into(),
+            skip: false,
+        })
+        .collect();
+    let mut skipped = 0;
+    for entry in &state.trash {
+        if !state.trash_selection.contains(&entry.trash_id) || entry.state.is_restorable() {
+            continue;
+        }
+        // 已被选中的父目录覆盖的后代随目录恢复，不再单列为跳过。
+        if restore_entries.iter().any(|ancestor| {
+            ancestor.directory_id == entry.directory_id
+                && entry.original.starts_with(&ancestor.original)
+        }) {
+            continue;
+        }
+        let reason = match entry.state {
+            TrashStateView::TargetOccupied => "目标已存在",
+            TrashStateView::Missing => "副本缺失",
+            TrashStateView::Expired => "已过期",
+            TrashStateView::Unknown => "状态未校验",
+            TrashStateView::Restorable => continue,
+        };
+        skipped += 1;
+        rows.push(TrashRestoreRow {
+            title: entry.original.display().to_string().into(),
+            detail: format!("跳过 · {reason}").into(),
+            skip: true,
+        });
+    }
+    (restore_ids, rows, skipped)
+}
+
+/// 关闭恢复确认并清空预览，避免下一次打开残留上一次的 ID / 行。
+fn clear_trash_confirm(window: &MainWindow, state: &mut UiState, models: &Models) {
+    state.trash_confirm_ids.clear();
+    models.trash_confirm_items.set_vec(Vec::new());
+    window.set_trash_confirm_count(0);
+    window.set_trash_confirm_skipped(0);
+    window.set_trash_confirm_open(false);
+}
+
+fn open_trash_restore_dialog(window: &MainWindow, state: &mut UiState, models: &Models) {
+    if !window.get_mapping_actions_enabled() {
+        return;
+    }
+    let (restore_ids, rows, skipped) = trash_restore_plan(state);
+    if restore_ids.is_empty() {
+        return;
+    }
+    let count = restore_ids.len();
+    state.trash_confirm_ids = restore_ids;
+    window.set_trash_confirm_count(i32::try_from(count).unwrap_or(i32::MAX));
+    window.set_trash_confirm_skipped(i32::try_from(skipped).unwrap_or(i32::MAX));
+    models.trash_confirm_items.set_vec(rows);
+    window.set_trash_confirm_open(true);
+}
+
+fn confirm_restore_trash(
     window: &MainWindow,
     host: &Rc<RefCell<HostHandle>>,
     state: &mut UiState,
     models: &Models,
 ) {
-    if !window.get_mapping_actions_enabled() {
-        return;
-    }
-    let count = state
-        .trash
-        .iter()
-        .filter(|entry| entry.restorable && state.trash_selection.contains(&entry.trash_id))
-        .count();
-    let trash_ids = trash_restore_ids(&state.trash, &state.trash_selection);
+    window.set_trash_confirm_open(false);
+    let trash_ids = std::mem::take(&mut state.trash_confirm_ids);
+    let count = trash_ids.len();
+    models.trash_confirm_items.set_vec(Vec::new());
     if trash_ids.is_empty() {
         return;
     }
     if host.borrow().send(HostCommand::TrashRestore { trash_ids }) {
-        state.trash_restore_pending = true;
-        state.trash_restore_count = count;
         state.trash_selection.clear();
         refresh_trash_view(window, state, models);
         window.set_status_kind(0);
@@ -3227,9 +4169,11 @@ fn request_trash(
     manual: bool,
 ) {
     state.trash_selection.clear();
-    state.trash_restore_count = 0;
+    state.trash_visible = TRASH_PAGE;
+    clear_trash_confirm(window, state, models);
+    window.set_trash_filter_open(false);
+    window.set_trash_warning_open(false);
     refresh_trash_view(window, state, models);
-    state.trash_reset_pending = true;
     state.trash_refresh_toast = manual;
     if host
         .borrow()
@@ -4752,7 +5696,9 @@ fn default_peer_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use localsync_engine::{ConnectionView, DeletePreviewView, PreviewCounts, RemoteFilesView};
+    use localsync_engine::{
+        ConnectionView, DeletePreviewView, PreviewCounts, RemoteFilesView, TrashStateEntryView,
+    };
     use slint::Model as _;
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
@@ -4789,6 +5735,8 @@ mod tests {
             window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
             window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
             window.set_trash(ModelRc::from(Rc::clone(&models.trash)));
+            window.set_trash_groups(ModelRc::from(Rc::clone(&models.trash_groups)));
+            window.set_trash_confirm_items(ModelRc::from(Rc::clone(&models.trash_confirm_items)));
             window.set_conflicts(ModelRc::from(Rc::clone(&models.conflicts)));
             window.set_delete_paths(ModelRc::from(Rc::clone(&models.delete_paths)));
             window.set_summary_stats(ModelRc::from(Rc::clone(&models.summary_stats)));
@@ -7728,76 +8676,371 @@ mod tests {
 
     fn trash_entry(
         trash_id: i64,
-        mapping_id: MappingId,
+        directory_id: i64,
         path: &str,
         size: u64,
         deleted_at: i64,
-        restorable: bool,
+        state: TrashStateView,
     ) -> TrashView {
         TrashView {
             trash_id,
-            mapping_id,
+            mapping_id: None,
+            directory_id,
+            directory_name: match directory_id {
+                10 => "Documents".to_owned(),
+                20 => "Photos".to_owned(),
+                30 => "reports".to_owned(),
+                _ => "archive".to_owned(),
+            },
+            directory_root: Some(PathBuf::from(format!("/root/{directory_id}"))),
+            path_key: PathBytes::from_utf8(path)
+                .unwrap()
+                .key(localsync_platform::path_style()),
             original: PathBuf::from(path),
             kind: EntryKind::File,
             size,
             deleted_at,
-            restorable,
+            expires_at: deleted_at.saturating_add(30 * 86_400_000),
+            state,
+        }
+    }
+
+    fn trash_states(updates: &[(i64, TrashStateView)]) -> HostEvent {
+        HostEvent::TrashStates {
+            states: updates
+                .iter()
+                .map(|(trash_id, state)| TrashStateEntryView {
+                    trash_id: *trash_id,
+                    state: *state,
+                })
+                .collect(),
+        }
+    }
+
+    fn trash_event(entries: Vec<TrashView>) -> HostEvent {
+        HostEvent::Trash {
+            pending: entries.len(),
+            entries,
         }
     }
 
     #[test]
-    fn trash_rows_show_peer_kind_size_and_time() {
-        let now = 10 * 86_400_000;
-        let mapping_id = MappingId::from_bytes([0x02; 16]);
-        let entries = vec![trash_entry(
-            7,
-            mapping_id,
-            "docs/old.txt",
-            2048,
-            now - 120_000,
-            true,
-        )];
-        let mappings = vec![mapping(0x02, 0xab, true, true, false, SyncMode::Loose)];
-        let rows = trash_rows(
-            &entries,
-            &mappings,
-            &[trusted(0xab, "laptop")],
-            now,
-            &HashSet::new(),
-        );
-        assert_eq!(rows[0].id, "7");
-        assert_eq!(rows[0].title, "docs/old.txt");
-        assert!(rows[0].detail.contains("laptop"));
-        assert!(rows[0].detail.contains("文件"));
-        assert!(rows[0].detail.contains("2.0 KiB"));
-        assert!(rows[0].detail.contains("2 分钟前"));
-        assert!(rows[0].restorable);
+    fn trash_countdown_tones_track_the_retention_window() {
+        let day = 86_400_000;
+        let now = 100 * day;
+        for (expires_at, text, tone) in [
+            (now - 1, "已过期", 4),
+            (now + 1, "不足 1 小时", 4),
+            (now + 30 * 60_000, "不足 1 小时", 4),
+            (now + 5 * 3_600_000, "剩 5 小时", 4),
+            (now + day, "剩 1 天", 3),
+            (now + 2 * day, "剩 2 天", 3),
+            (now + 7 * day, "剩 7 天", 3),
+            (now + 20 * day, "剩 20 天", 0),
+        ] {
+            let mut entry = trash_entry(1, 10, "docs/a.txt", 1, now, TrashStateView::Restorable);
+            entry.expires_at = expires_at;
+            let rows = trash_entry_rows(&[&entry], &HashSet::new(), now, std::path::Path::new(""));
+            assert_eq!(rows[0].countdown, text);
+            assert_eq!(rows[0].countdown_tone, tone);
+        }
     }
 
     #[test]
-    fn trash_selection_skips_unrestorable_and_collapses_ancestors() {
+    fn trash_expiring_sort_puts_urgent_rows_first() {
+        let day = 86_400_000;
+        let now = 100 * day;
+        let entries = [
+            {
+                let mut entry = trash_entry(1, 10, "a.txt", 1, now, TrashStateView::Restorable);
+                entry.expires_at = now + 20 * day;
+                entry
+            },
+            {
+                let mut entry = trash_entry(2, 10, "b.txt", 1, now, TrashStateView::Restorable);
+                entry.expires_at = now + 2 * 3_600_000;
+                entry
+            },
+            {
+                let mut entry = trash_entry(3, 10, "c.txt", 1, now, TrashStateView::Restorable);
+                entry.expires_at = now + 5 * day;
+                entry
+            },
+        ];
+        let mut rows: Vec<&TrashView> = entries.iter().collect();
+        sort_trash_entries(&mut rows, TrashSort::Expiring);
+        assert_eq!(
+            rows.iter().map(|entry| entry.trash_id).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+    }
+
+    #[test]
+    fn trash_common_prefix_collapses_repeated_directories() {
+        let now = 100 * 86_400_000;
+        let entries = [
+            trash_entry(
+                1,
+                10,
+                "docs/reports/a.md",
+                1,
+                now,
+                TrashStateView::Restorable,
+            ),
+            trash_entry(
+                2,
+                10,
+                "docs/reports/sub/b.md",
+                1,
+                now - 1,
+                TrashStateView::Restorable,
+            ),
+        ];
+        let refs: Vec<&TrashView> = entries.iter().collect();
+        let prefix = trash_common_prefix(&refs);
+        assert_eq!(prefix, PathBuf::from("docs/reports"));
+        let rows = trash_entry_rows(&refs, &HashSet::new(), now, &prefix);
+        assert_eq!(rows[0].parent, "");
+        assert_eq!(rows[0].name, "a.md");
+        assert_eq!(rows[1].parent, "sub/");
+        assert_eq!(rows[1].name, "b.md");
+    }
+
+    #[test]
+    fn trash_rows_split_path_and_countdown_columns() {
+        let day = 86_400_000;
+        let now = 100 * day;
+        let mut entry = trash_entry(
+            1,
+            10,
+            "docs/reports/2026-12-plan.md",
+            4096,
+            now,
+            TrashStateView::Restorable,
+        );
+        entry.expires_at = now + 5 * day + 60_000;
+        let rows = trash_entry_rows(&[&entry], &HashSet::new(), now, std::path::Path::new(""));
+        assert_eq!(rows[0].parent, "docs/reports/");
+        assert_eq!(rows[0].name, "2026-12-plan.md");
+        assert!(!rows[0].detail.contains("文件"));
+        assert!(rows[0].detail.contains("4.0 KiB"));
+        assert_eq!(rows[0].countdown_prefix, "剩");
+        assert_eq!(rows[0].countdown_value, "5");
+        assert_eq!(rows[0].countdown_unit, "天");
+    }
+
+    #[test]
+    fn trash_group_rows_aggregate_by_directory_and_filter() {
         init_headless_backend();
         let mut h = Harness::new();
         h.apply(ready_event());
-        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
-        let first = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
-        let second = mapping(0x03, 0xab, true, true, false, SyncMode::Loose);
-        h.apply(HostEvent::Mappings(vec![first.clone(), second.clone()]));
         let now = now_ms();
-        h.apply(HostEvent::Trash {
-            mapping_id: first.mapping_id,
-            entries: vec![
-                trash_entry(1, first.mapping_id, "docs/old.txt", 10, now, true),
-                trash_entry(2, first.mapping_id, "docs/existing.txt", 20, now - 1, false),
-                trash_entry(3, first.mapping_id, "docs", 0, now - 2, true),
-            ],
-        });
-        h.apply(HostEvent::Trash {
-            mapping_id: second.mapping_id,
-            entries: vec![trash_entry(4, second.mapping_id, "docs", 0, now - 3, true)],
-        });
-        assert_eq!(h.window.get_trash_selectable_count(), 3);
-        assert_eq!(h.window.get_trash_selected_count(), 0);
+        h.apply(trash_event(vec![
+            trash_entry(
+                1,
+                10,
+                "docs/a.txt",
+                2048,
+                now - 1_000,
+                TrashStateView::Unknown,
+            ),
+            trash_entry(
+                2,
+                10,
+                "docs/b.txt",
+                1024,
+                now - 2_000,
+                TrashStateView::Unknown,
+            ),
+            trash_entry(
+                3,
+                20,
+                "photos/c.jpg",
+                4096,
+                now - 3_000,
+                TrashStateView::Unknown,
+            ),
+        ]));
+        assert_eq!(h.window.get_trash_pending_count(), 3);
+        assert_eq!(h.models.trash_groups.row_count(), 2);
+        let group = h.models.trash_groups.row_data(0).unwrap();
+        assert_eq!(group.id, "10");
+        assert_eq!(group.count, "2 条");
+        assert!(group.detail.contains("/root/10"));
+        assert!(group.detail.contains("3.0 KiB"));
+        assert_eq!(h.models.trash_groups.row_data(1).unwrap().id, "20");
+
+        // 打开目录：只渲染该目录；列表阶段状态未知，不允许勾选。
+        h.state.trash_open = Some(10);
+        h.state.trash_visible = TRASH_PAGE;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.trash.row_count(), 2);
+        assert_eq!(h.window.get_trash_selectable_count(), 0);
+        assert_eq!(
+            h.models.trash.row_data(0).unwrap().badge,
+            "",
+            "未校验行不显示噪声徽标，仍通过禁用勾选框表达不可操作"
+        );
+
+        // 先选「可恢复」过滤时列表为空，但候选行仍要排队校验，否则永远不显示。
+        h.state.trash_filter.status = TrashStatus::Restorable;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.trash.row_count(), 0);
+        h.state.trash_classify_queue.clear();
+        queue_visible_trash_classification(&mut h.state);
+        assert_eq!(h.state.trash_classify_queue, vec![1, 2]);
+        h.state.trash_filter.status = TrashStatus::All;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+
+        // 状态回填后：可恢复行可勾选，目标已存在行保留原因徽标。
+        h.apply(trash_states(&[
+            (1, TrashStateView::Restorable),
+            (2, TrashStateView::TargetOccupied),
+        ]));
+        assert_eq!(h.window.get_trash_selectable_count(), 1);
+        assert_eq!(h.models.trash.row_data(0).unwrap().badge, "");
+        assert_eq!(h.models.trash.row_data(1).unwrap().badge, "目标已存在");
+
+        // 状态过滤只保留异常行；切换排序后最近删除仍在最前。
+        h.state.trash_filter.status = TrashStatus::Blocked;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.trash.row_count(), 1);
+        assert_eq!(h.models.trash.row_data(0).unwrap().id, "2");
+
+        h.state.trash_filter.status = TrashStatus::All;
+        h.state.trash_filter.search = "a.txt".to_owned();
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.trash.row_count(), 1);
+        assert_eq!(h.models.trash.row_data(0).unwrap().id, "1");
+    }
+
+    #[test]
+    fn trash_pages_limit_rendered_rows_and_groups() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let now = now_ms();
+
+        h.apply(trash_event(vec![
+            trash_entry(1, 10, "a.txt", 1, now, TrashStateView::Unknown),
+            trash_entry(2, 10, "b.txt", 1, now - 1, TrashStateView::Unknown),
+            trash_entry(3, 10, "c.txt", 1, now - 2, TrashStateView::Unknown),
+        ]));
+        h.state.trash_open = Some(10);
+        h.state.trash_visible = 1;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.trash.row_count(), 1);
+        assert!(h.window.get_trash_has_more());
+        h.state.trash_visible = TRASH_PAGE;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.models.trash.row_count(), 3);
+        assert!(!h.window.get_trash_has_more());
+
+        // 目录总览同样按页渲染，避免一次创建上百个分组。
+        h.state.trash_open = None;
+        h.state.trash_group_visible = TRASH_GROUP_PAGE;
+        let many = (1..=TRASH_GROUP_PAGE as i64 + 1)
+            .map(|directory_id| {
+                trash_entry(
+                    directory_id + 100,
+                    directory_id,
+                    "a.txt",
+                    1,
+                    now,
+                    TrashStateView::Unknown,
+                )
+            })
+            .collect();
+        h.apply(trash_event(many));
+        assert_eq!(h.models.trash_groups.row_count(), TRASH_GROUP_PAGE);
+        assert!(h.window.get_trash_groups_has_more());
+    }
+
+    #[test]
+    fn trash_restore_dialog_counts_only_selectable_rows() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let now = now_ms();
+        h.apply(trash_event(vec![
+            trash_entry(1, 10, "a.txt", 1, now, TrashStateView::Restorable),
+            trash_entry(2, 10, "b.txt", 1, now - 1, TrashStateView::TargetOccupied),
+        ]));
+        h.state.trash_open = Some(10);
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        toggle_trash_selection(&h.window, &mut h.state, &h.models, "1");
+        toggle_trash_selection(&h.window, &mut h.state, &h.models, "2");
+        open_trash_restore_dialog(&h.window, &mut h.state, &h.models);
+        assert!(h.window.get_trash_confirm_open());
+        assert_eq!(h.window.get_trash_confirm_count(), 1);
+        assert_eq!(h.window.get_trash_confirm_skipped(), 0);
+        assert_eq!(h.state.trash_selection.len(), 1);
+        assert_eq!(h.models.trash_confirm_items.row_count(), 1);
+        let row = h.models.trash_confirm_items.row_data(0).unwrap();
+        assert!(!row.skip);
+        assert!(row.detail.contains("将恢复"));
+        // 确认框必须能实际渲染：DialogShell 的焦点与高度都依赖真实布局。
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+    }
+
+    #[test]
+    fn trash_restore_dialog_marks_skipped_rows_and_warns() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let now = now_ms();
+        h.apply(trash_event(vec![
+            trash_entry(1, 10, "a.txt", 1, now, TrashStateView::Restorable),
+            trash_entry(2, 10, "b.txt", 1, now - 1, TrashStateView::TargetOccupied),
+            trash_entry(3, 10, "c.txt", 1, now - 2, TrashStateView::Missing),
+        ]));
+        h.state.trash_open = Some(10);
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        // 模拟状态在勾选后变化：被选中的行不再可恢复，确认框必须显式标为跳过。
+        h.state.trash_selection.extend([1, 2, 3]);
+        open_trash_restore_dialog(&h.window, &mut h.state, &h.models);
+        assert!(h.window.get_trash_confirm_open());
+        assert_eq!(h.window.get_trash_confirm_count(), 1);
+        assert_eq!(h.window.get_trash_confirm_skipped(), 2);
+        assert_eq!(h.models.trash_confirm_items.row_count(), 3);
+        let rows: Vec<_> = (0..3)
+            .map(|index| h.models.trash_confirm_items.row_data(index).unwrap())
+            .collect();
+        assert!(!rows[0].skip);
+        assert!(rows[0].detail.contains("将恢复"));
+        assert!(rows[1].skip);
+        assert!(rows[1].detail.contains("目标已存在"));
+        assert!(rows[2].skip);
+        assert!(rows[2].detail.contains("副本缺失"));
+        // 有跳过项时标题旁显示警示图标。
+        assert_eq!(h.window.get_trash_confirm_skipped(), 2);
+    }
+
+    #[test]
+    fn trash_selection_skips_blocked_and_collapses_ancestors() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let now = now_ms();
+        let entries = vec![
+            trash_entry(1, 10, "docs/old.txt", 10, now, TrashStateView::Restorable),
+            trash_entry(
+                2,
+                10,
+                "docs/existing.txt",
+                20,
+                now - 1,
+                TrashStateView::TargetOccupied,
+            ),
+            trash_entry(3, 10, "docs", 0, now - 2, TrashStateView::Restorable),
+            trash_entry(4, 20, "docs", 0, now - 3, TrashStateView::Restorable),
+        ];
+        h.apply(trash_event(entries));
+        h.state.trash_open = Some(10);
+        h.state.trash_visible = TRASH_PAGE;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.window.get_trash_selectable_count(), 2);
 
         toggle_trash_selection(&h.window, &mut h.state, &h.models, "1");
         assert_eq!(h.window.get_trash_selected_count(), 1);
@@ -7807,16 +9050,22 @@ mod tests {
             1,
             "目标已存在的行不可勾选"
         );
+        toggle_trash_selection(&h.window, &mut h.state, &h.models, "4");
+        assert_eq!(
+            h.window.get_trash_selected_count(),
+            1,
+            "不在当前目录的行不可勾选"
+        );
 
         select_all_trash(&h.window, &mut h.state, &h.models);
-        assert_eq!(h.window.get_trash_selected_count(), 3);
+        assert_eq!(h.window.get_trash_selected_count(), 2);
         assert!(h.window.get_trash_all_selected());
-        let ids = trash_restore_ids(&h.state.trash, &h.state.trash_selection);
-        assert_eq!(
-            ids,
-            vec![3, 4],
-            "同一映射内父目录已覆盖子项；不同映射的同名路径必须分别恢复"
-        );
+
+        // 同一目录内父目录覆盖子项；不同目录的同名路径分别恢复。
+        let mut selection = HashSet::new();
+        selection.extend([1, 3, 4]);
+        let ids = trash_restore_ids(&h.state.trash, &selection);
+        assert_eq!(ids, vec![3, 4]);
 
         select_all_trash(&h.window, &mut h.state, &h.models);
         assert_eq!(
@@ -7827,52 +9076,50 @@ mod tests {
     }
 
     #[test]
-    fn trash_events_merge_per_mapping_and_reset_on_refresh() {
+    fn trash_events_replace_the_matching_snapshot() {
         init_headless_backend();
         let mut harness = Harness::new();
         harness.apply(ready_event());
-        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
-        let first = mapping(0x01, 0xab, true, true, false, SyncMode::Loose);
-        let second = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
-        harness.apply(HostEvent::Mappings(vec![first.clone(), second.clone()]));
-
         let now = now_ms();
-        harness.apply(HostEvent::Trash {
-            mapping_id: first.mapping_id,
-            entries: vec![
-                trash_entry(1, first.mapping_id, "a/old-1.txt", 10, now - 1_000, true),
-                trash_entry(2, first.mapping_id, "a/old-2.txt", 20, now - 2_000, true),
-            ],
-        });
-        harness.apply(HostEvent::Trash {
-            mapping_id: second.mapping_id,
-            entries: vec![trash_entry(
-                3,
-                second.mapping_id,
-                "b/old.txt",
-                30,
-                now - 3_000,
-                false,
-            )],
-        });
-        assert_eq!(harness.models.trash.row_count(), 3);
-        assert_eq!(harness.models.trash.row_data(0).unwrap().id, "1");
+        harness.apply(trash_event(vec![
+            trash_entry(
+                1,
+                10,
+                "a/old-1.txt",
+                10,
+                now - 1_000,
+                TrashStateView::Unknown,
+            ),
+            trash_entry(
+                2,
+                10,
+                "a/old-2.txt",
+                20,
+                now - 2_000,
+                TrashStateView::Unknown,
+            ),
+            trash_entry(3, 20, "b/old.txt", 30, now - 3_000, TrashStateView::Unknown),
+        ]));
+        assert_eq!(harness.models.trash_groups.row_count(), 2);
+        assert_eq!(harness.window.get_trash_pending_count(), 3);
 
-        // 打开页签时的刷新：第一个 Trash 事件先清空旧数据，再按映射合并。
-        harness.state.trash_reset_pending = true;
-        harness.apply(HostEvent::Trash {
-            mapping_id: first.mapping_id,
-            entries: vec![trash_entry(
-                4,
-                first.mapping_id,
-                "a/old-3.txt",
-                40,
-                now,
-                true,
-            )],
-        });
-        assert_eq!(harness.models.trash.row_count(), 1);
-        assert_eq!(harness.models.trash.row_data(0).unwrap().id, "4");
+        // 刷新事件整体替换列表，不做按目录合并；旧分组不会残留。
+        harness.apply(trash_event(vec![trash_entry(
+            4,
+            10,
+            "a/old-3.txt",
+            40,
+            now,
+            TrashStateView::Unknown,
+        )]));
+        assert_eq!(harness.models.trash_groups.row_count(), 1);
+        assert_eq!(harness.window.get_trash_pending_count(), 1);
+        assert_eq!(harness.models.trash_groups.row_data(0).unwrap().id, "10");
+
+        // 徽标计数独立于列表：启动 / 同步结束只更新数字，不要求先打开页签。
+        harness.apply(HostEvent::TrashCounts { pending: 7 });
+        assert_eq!(harness.window.get_trash_pending_count(), 7);
+        assert_eq!(harness.models.trash_groups.row_count(), 1);
     }
 
     /// 空公开目录页不能把标题行撑高：`公开新目录` 按钮必须保持普通按钮高度。
@@ -7919,18 +9166,16 @@ mod tests {
         );
 
         harness.window.set_tab(3);
-        harness.apply(HostEvent::Trash {
-            mapping_id: accepted.mapping_id,
-            entries: vec![trash_entry(
-                1,
-                accepted.mapping_id,
-                "docs/old.txt",
-                10,
-                1_000,
-                true,
-            )],
-        });
-        assert_eq!(harness.models.trash.row_count(), 1);
+        let now = now_ms();
+        harness.apply(trash_event(vec![trash_entry(
+            1,
+            10,
+            "docs/old.txt",
+            10,
+            now - 1_000,
+            TrashStateView::Unknown,
+        )]));
+        assert_eq!(harness.models.trash_groups.row_count(), 1);
         assert_eq!(
             harness.window.get_status(),
             "已连接：laptop（192.168.1.20:47001）"
@@ -9567,42 +10812,174 @@ mod tests {
         trash.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
         trash.apply(HostEvent::Mappings(vec![accepted.clone()]));
         let now = now_ms();
-        trash.apply(HostEvent::Trash {
-            mapping_id: accepted.mapping_id,
-            entries: vec![
-                trash_entry(
-                    11,
-                    accepted.mapping_id,
-                    "docs/old-report.md",
-                    2048,
-                    now - 60_000,
-                    true,
-                ),
-                trash_entry(
-                    12,
-                    accepted.mapping_id,
-                    "docs/archive/2025/plan.md",
-                    1024,
-                    now - 3_600_000,
-                    true,
-                ),
-                trash_entry(
-                    13,
-                    accepted.mapping_id,
-                    "docs/existing.txt",
-                    512,
-                    now - 86_400_000,
-                    false,
-                ),
-            ],
-        });
+        trash.apply(trash_event(vec![
+            trash_entry(
+                11,
+                10,
+                "docs/old-report.md",
+                2048,
+                now - 60_000,
+                TrashStateView::Unknown,
+            ),
+            trash_entry(
+                12,
+                10,
+                "docs/archive/2025/plan.md",
+                1024,
+                now - 3_600_000,
+                TrashStateView::Unknown,
+            ),
+            trash_entry(
+                13,
+                10,
+                "docs/existing.txt",
+                512,
+                now - 86_400_000,
+                TrashStateView::Unknown,
+            ),
+        ]));
         trash.window.set_tab(3);
+        assert_eq!(trash.state.trash_group_visible, TRASH_GROUP_PAGE);
+        assert_eq!(trash.models.trash_groups.row_count(), 1);
+        trash.snapshot(&out.join("m7e-trash-groups-900x600.png"), 900.0, 600.0);
+        trash.window.set_mobile(true);
+        trash.snapshot(
+            &out.join("m7e-trash-groups-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+        trash.window.set_mobile(false);
+        trash.state.trash_open = Some(10);
+        refresh_trash_view(&trash.window, &trash.state, &trash.models);
+        trash.apply(trash_states(&[
+            (11, TrashStateView::Restorable),
+            (12, TrashStateView::Restorable),
+            (13, TrashStateView::TargetOccupied),
+        ]));
         toggle_trash_selection(&trash.window, &mut trash.state, &trash.models, "11");
         toggle_trash_selection(&trash.window, &mut trash.state, &trash.models, "12");
         trash.snapshot(&out.join("m7e-trash-900x600.png"), 900.0, 600.0);
         trash.snapshot(&out.join("m7e-trash-min-640x420.png"), 640.0, 420.0);
         trash.window.set_mobile(true);
         trash.snapshot(&out.join("m7e-trash-mobile-360x760.png"), 360.0, 760.0);
+        trash.window.set_mobile(false);
+
+        trash.window.set_trash_filter_open(true);
+        trash.snapshot(&out.join("m7e-trash-filters-900x600.png"), 900.0, 600.0);
+        trash.window.set_mobile(true);
+        trash.snapshot(
+            &out.join("m7e-trash-filters-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+        trash.window.set_mobile(false);
+        trash.window.set_trash_filter_open(false);
+
+        open_trash_restore_dialog(&trash.window, &mut trash.state, &trash.models);
+        assert!(trash.window.get_trash_confirm_open());
+        trash.snapshot(&out.join("m7e-trash-confirm-900x600.png"), 900.0, 600.0);
+        trash.snapshot(&out.join("m7e-trash-confirm-min-640x420.png"), 640.0, 420.0);
+        trash.window.set_mobile(true);
+        trash.snapshot(
+            &out.join("m7e-trash-confirm-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+
+        clear_trash_confirm(&trash.window, &mut trash.state, &trash.models);
+        trash.window.set_mobile(false);
+
+        // 跳过项：目标已存在行被强行选中时，标题旁出现警示图标，明细标黄。
+        trash.state.trash_selection.insert(13);
+        open_trash_restore_dialog(&trash.window, &mut trash.state, &trash.models);
+        assert_eq!(trash.window.get_trash_confirm_skipped(), 1);
+        trash.snapshot(
+            &out.join("m7e-trash-confirm-skip-900x600.png"),
+            900.0,
+            600.0,
+        );
+        trash.window.set_mobile(true);
+        trash.snapshot(
+            &out.join("m7e-trash-confirm-skip-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+        clear_trash_confirm(&trash.window, &mut trash.state, &trash.models);
+        trash.window.set_mobile(false);
+
+        // 高密度条目：30 条同目录，核对一屏能显示的行数与行内信息量。
+        let mut dense_trash = Harness::new();
+        dense_trash.apply(ready_event());
+        dense_trash.apply(trash_event(
+            (0..30)
+                .map(|index| {
+                    let mut entry = trash_entry(
+                        100 + index,
+                        30,
+                        &format!("docs/reports/2026-12-plan-{index:02}.md"),
+                        1024 + index as u64 * 128,
+                        now - index * 60_000,
+                        TrashStateView::Restorable,
+                    );
+                    // 混排倒计时档位：1 天（红）/ 5 天（橙）/ 20 天（中性）/ 2 小时（红）。
+                    entry.expires_at = now
+                        + match index % 4 {
+                            0 => 86_400_000,
+                            1 => 5 * 86_400_000,
+                            2 => 20 * 86_400_000,
+                            _ => 2 * 3_600_000,
+                        };
+                    entry
+                })
+                .collect(),
+        ));
+        dense_trash.state.trash_open = Some(30);
+        dense_trash.state.trash_filter.range = TrashRange::All;
+        dense_trash.state.trash_filter.sort = TrashSort::Expiring;
+        dense_trash.window.set_tab(3);
+        refresh_trash_view(&dense_trash.window, &dense_trash.state, &dense_trash.models);
+        dense_trash.snapshot(&out.join("m7e-trash-dense-900x600.png"), 900.0, 600.0);
+        dense_trash.window.set_mobile(true);
+        dense_trash.snapshot(
+            &out.join("m7e-trash-dense-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+        dense_trash.window.set_trash_warning_open(true);
+        dense_trash.snapshot(
+            &out.join("m7e-trash-warning-expanded-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
+        dense_trash.window.set_trash_warning_open(false);
+
+        dense_trash.window.set_mobile(false);
+        select_all_trash(
+            &dense_trash.window,
+            &mut dense_trash.state,
+            &dense_trash.models,
+        );
+        open_trash_restore_dialog(
+            &dense_trash.window,
+            &mut dense_trash.state,
+            &dense_trash.models,
+        );
+        assert_eq!(
+            dense_trash.models.trash_confirm_items.row_count(),
+            30,
+            "明细行全部进入模型，由列表内部滚动承载"
+        );
+        dense_trash.snapshot(
+            &out.join("m7e-trash-confirm-many-900x600.png"),
+            900.0,
+            600.0,
+        );
+        dense_trash.window.set_mobile(true);
+        dense_trash.snapshot(
+            &out.join("m7e-trash-confirm-many-mobile-360x760.png"),
+            360.0,
+            760.0,
+        );
 
         // M7f：头部重排后的预演密度（7 项差异）与 640 宽模式按钮。
         let mut dense = Harness::new();

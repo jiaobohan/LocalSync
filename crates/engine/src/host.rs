@@ -25,7 +25,7 @@ use std::{
 
 use localsync_diff::{CompareMode, ConflictChoice};
 use localsync_discovery::Discovery;
-use localsync_fs::restore_available;
+use localsync_fs::{restore_available, trash_exists};
 use localsync_identity::Identity;
 use localsync_pairing::{
     AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, ShortCode,
@@ -36,7 +36,7 @@ use localsync_proto::{
     Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, ManifestEntry,
     MappingId, MappingsChanged, Msg, PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
 };
-use localsync_store::{NewDevice, Store, SyncStatus, TrustState};
+use localsync_store::{NewDevice, Store, SyncStatus, TrashEntry, TrustState};
 use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportError};
 use tokio::sync::mpsc;
 
@@ -217,10 +217,15 @@ pub enum HostCommand {
     },
     /// 取消当前预演（不执行）。
     SyncCancel,
-    /// 列出回收站；`None` 表示全部映射。
+    /// 列出回收站；`None` 表示全部本机目录。
     TrashList {
         /// 映射过滤。
         mapping_id: Option<MappingId>,
+    },
+    /// 校验一组回收站条目当前是否可恢复；只检查传入的行，供界面按需加载。
+    TrashClassify {
+        /// 回收站行 ID。
+        trash_ids: Vec<i64>,
     },
     /// 撤销一组回收站记录；单条失败不影响其余记录。
     TrashRestore {
@@ -518,13 +523,54 @@ pub struct SyncSummaryView {
     pub verify_diff: u64,
 }
 
+/// 回收站条目的可恢复状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrashStateView {
+    /// 尚未校验（界面按需请求 `TrashClassify`）。
+    #[default]
+    Unknown,
+    /// 副本存在且原路径空闲。
+    Restorable,
+    /// 副本存在但原路径已被占用。
+    TargetOccupied,
+    /// 副本已不在回收站内。
+    Missing,
+    /// 已超过保留期，等待清理。
+    Expired,
+}
+
+impl TrashStateView {
+    /// 当前是否可恢复。
+    #[must_use]
+    pub const fn is_restorable(self) -> bool {
+        matches!(self, Self::Restorable)
+    }
+}
+
+/// 一条回收站条目的校验结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrashStateEntryView {
+    /// 行 ID。
+    pub trash_id: i64,
+    /// 状态。
+    pub state: TrashStateView,
+}
+
 /// 回收站条目视图。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashView {
     /// 行 ID。
     pub trash_id: i64,
-    /// 映射。
-    pub mapping_id: MappingId,
+    /// 产生该条目的映射；目录未物化映射时为 `None`。
+    pub mapping_id: Option<MappingId>,
+    /// 所属本机目录。
+    pub directory_id: i64,
+    /// 目录展示名。
+    pub directory_name: String,
+    /// 本机目录根；路径损坏时为 `None`。
+    pub directory_root: Option<PathBuf>,
+    /// 原位置的归一化键（界面搜索用，不展示）。
+    pub path_key: PathKey,
     /// 原位置。
     pub original: PathBuf,
     /// 文件 / 目录。
@@ -533,8 +579,10 @@ pub struct TrashView {
     pub size: u64,
     /// 删除时间（Unix 毫秒）。
     pub deleted_at: i64,
-    /// 内容是否还在回收站内。
-    pub restorable: bool,
+    /// 过期时间（Unix 毫秒）。
+    pub expires_at: i64,
+    /// 可恢复状态；列表阶段为 `Unknown`，按需校验。
+    pub state: TrashStateView,
 }
 
 /// 已配对设备视图（信任库中 `Trusted` 的记录）。
@@ -665,10 +713,29 @@ pub enum HostEvent {
     Finished(SyncSummaryView),
     /// 回收站列表。
     Trash {
-        /// 映射。
-        mapping_id: MappingId,
-        /// 条目。
+        /// 待恢复条目总数（导航徽标；可能大于本次返回的条目）。
+        pending: usize,
+        /// 条目（全部本机目录）。
         entries: Vec<TrashView>,
+    },
+    /// 按需校验的回收站条目状态。
+    TrashStates {
+        /// 状态。
+        states: Vec<TrashStateEntryView>,
+    },
+    /// 待恢复条目总数（导航徽标）。
+    TrashCounts {
+        /// 条数。
+        pending: usize,
+    },
+    /// 一次批量恢复的结果。
+    TrashRestored {
+        /// 成功恢复数。
+        restored: usize,
+        /// 失败数。
+        failed: usize,
+        /// 首个失败原因。
+        detail: Option<String>,
     },
     /// 错误。
     Error {
@@ -993,6 +1060,8 @@ impl Host {
         if let Some(discovery) = discovery {
             host.discovery = Some(DiscoveryPump::start(discovery, host.events.clone()));
         }
+        // 回收站徽标不依赖是否打开过页签；启动时只读一个计数。
+        host.emit_trash_count();
         Ok(host)
     }
 
@@ -1294,36 +1363,40 @@ impl Host {
                     self.error(&error);
                 }
             }
-            HostCommand::TrashList { mapping_id } => self.emit_trash(mapping_id),
+            HostCommand::TrashList { mapping_id } => {
+                // 进入回收站即清理已到期条目：沿用“先删文件、后删索引行”的规则。
+                match self.engine.cleanup_expired_trash_all() {
+                    Ok(_) => {}
+                    Err(error) => self.error(&error),
+                }
+                self.emit_trash(mapping_id);
+                self.emit_trash_count();
+            }
+            HostCommand::TrashClassify { trash_ids } => self.emit_trash_states(&trash_ids),
             HostCommand::TrashRestore { trash_ids } => {
                 let now = self.engine.now_ms();
-                let mut affected = std::collections::HashSet::new();
+                let mut restored = 0;
+                let mut failed = 0;
                 let mut first_error = None;
                 for trash_id in trash_ids {
                     match restore_trash(self.engine.store_mut(), trash_id, now) {
-                        Ok(entry) => {
-                            if let Ok(Some(mapping_id)) = self
-                                .engine
-                                .store()
-                                .first_mapping_on_directory(entry.directory_id)
-                            {
-                                affected.insert(mapping_id);
-                            }
-                        }
+                        Ok(_) => restored += 1,
                         // 单条失败不影响其余条目；界面按已恢复的部分刷新。
                         Err(error) => {
+                            failed += 1;
                             if first_error.is_none() {
-                                first_error = Some(error);
+                                first_error = Some(error.to_string());
                             }
                         }
                     }
                 }
-                for mapping_id in affected {
-                    self.emit_trash(Some(mapping_id));
-                }
-                if let Some(error) = first_error {
-                    self.error(&error);
-                }
+                self.emit_trash(None);
+                self.emit_trash_count();
+                self.emit(HostEvent::TrashRestored {
+                    restored,
+                    failed,
+                    detail: first_error,
+                });
             }
             HostCommand::Shutdown
             | HostCommand::Connect { .. }
@@ -1890,6 +1963,7 @@ impl Host {
                 );
                 self.emit(HostEvent::Finished(summary_view(mapping_id, &summary)));
                 self.emit_mappings();
+                self.emit_trash_count();
             }
             Err(error) => {
                 let finished_at = self.engine.now_ms();
@@ -1901,6 +1975,8 @@ impl Host {
                     finished_at,
                 );
                 self.error(&error);
+                // 执行中途失败也可能已经产生回收站条目；徽标仍要反映真实数量。
+                self.emit_trash_count();
             }
         }
     }
@@ -2535,61 +2611,127 @@ impl Host {
     }
 
     fn emit_trash(&self, mapping_id: Option<MappingId>) {
-        let targets: Vec<MappingId> = match mapping_id {
-            Some(mapping_id) => vec![mapping_id],
-            None => self
-                .engine
-                .mappings()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|record| record.mapping_id)
-                .collect(),
+        let filter_directory = match mapping_id {
+            Some(mapping_id) => match self.engine.mapping(mapping_id) {
+                Ok(Some(record)) => record.local_directory_id,
+                Ok(None) => {
+                    self.error(&EngineError::UnknownMapping(mapping_id));
+                    return;
+                }
+                Err(error) => {
+                    self.error(&error);
+                    return;
+                }
+            },
+            None => None,
         };
-        let mut seen_directories = std::collections::HashSet::new();
-        for mapping_id in targets {
-            let Some(record) = self.engine.mapping(mapping_id).ok().flatten() else {
-                continue;
-            };
-            let Some(directory_id) = record.local_directory_id else {
-                continue;
-            };
-            if !seen_directories.insert(directory_id) {
+        // 映射存在但尚未选择本机目录（待接受）：没有可展示的目录，不能退化成“全部”。
+        if mapping_id.is_some() && filter_directory.is_none() {
+            let pending = self.engine.store().trash_pending_count().unwrap_or(0);
+            self.emit(HostEvent::Trash {
+                pending,
+                entries: Vec::new(),
+            });
+            return;
+        }
+        let directories = match self.engine.store().local_directories_with_trash() {
+            Ok(directories) => directories,
+            Err(error) => {
+                self.error(&error);
+                return;
+            }
+        };
+        let mappings = self.engine.mappings().unwrap_or_default();
+        let mut views = Vec::new();
+        for directory in directories {
+            if filter_directory.is_some_and(|directory_id| directory_id != directory.directory_id) {
                 continue;
             }
-            let root = platform::root_from_bytes(&record.local_root).ok();
-            let entries = match self.engine.store().trash_entries(mapping_id, false) {
+            let root = platform::root_from_bytes(&directory.local_path).ok();
+            let name =
+                directory_display_name(&directory.name, root.as_deref(), directory.directory_id);
+            let mapping_id = mappings
+                .iter()
+                .find(|record| record.local_directory_id == Some(directory.directory_id))
+                .map(|record| record.mapping_id);
+            let entries = match self
+                .engine
+                .store()
+                .trash_entries_for_directory(directory.directory_id, false)
+            {
                 Ok(entries) => entries,
                 Err(error) => {
                     self.error(&error);
                     continue;
                 }
             };
-            let views: Vec<TrashView> = entries
-                .into_iter()
-                .map(|entry| {
-                    // 能用 "恢复" 的唯一条件：副本存在且原路径空闲（与 fs 层拒绝条件同源）。
-                    let restorable = platform::decode_path(&entry.original_path)
-                        .ok()
-                        .zip(platform::decode_path(&entry.trash_path).ok())
-                        .zip(root.as_ref())
-                        .is_some_and(|((original, trash), root)| {
-                            restore_available(root, &original, &trash)
-                        });
-                    TrashView {
-                        trash_id: entry.trash_id,
-                        mapping_id,
-                        original: decode_or_bytes(&entry.original_path),
-                        kind: entry.kind,
-                        size: entry.size,
-                        deleted_at: entry.deleted_at,
-                        restorable,
-                    }
-                })
-                .collect();
-            self.emit(HostEvent::Trash {
+            views.extend(entries.into_iter().map(|entry| TrashView {
+                trash_id: entry.trash_id,
                 mapping_id,
-                entries: views,
+                directory_id: directory.directory_id,
+                directory_name: name.clone(),
+                directory_root: root.clone(),
+                path_key: PathKey::from_bytes(entry.path_key),
+                original: decode_or_bytes(&entry.original_path),
+                kind: entry.kind,
+                size: entry.size,
+                deleted_at: entry.deleted_at,
+                expires_at: entry.expires_at,
+                state: TrashStateView::Unknown,
+            }));
+        }
+        // 默认最近删除在前；界面仍可切换排序。
+        views.sort_by(|left, right| {
+            right
+                .deleted_at
+                .cmp(&left.deleted_at)
+                .then_with(|| right.trash_id.cmp(&left.trash_id))
+        });
+        let pending = self
+            .engine
+            .store()
+            .trash_pending_count()
+            .unwrap_or(views.len());
+        self.emit(HostEvent::Trash {
+            pending,
+            entries: views,
+        });
+    }
+
+    /// 只校验界面当前需要的行；列表阶段不做任何文件系统探测。
+    fn emit_trash_states(&self, trash_ids: &[i64]) {
+        let entries = match self.engine.store().trash_entries_by_ids(trash_ids) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.error(&error);
+                return;
+            }
+        };
+        let now = self.engine.now_ms();
+        let mut roots: HashMap<i64, Option<PathBuf>> = HashMap::new();
+        let mut states = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let root = roots.entry(entry.directory_id).or_insert_with(|| {
+                self.engine
+                    .store()
+                    .directory(entry.directory_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|record| record.local_path)
+                    .and_then(|bytes| platform::root_from_bytes(&bytes).ok())
             });
+            states.push(TrashStateEntryView {
+                trash_id: entry.trash_id,
+                state: classify_trash_entry(&entry, root.as_deref(), now),
+            });
+        }
+        self.emit(HostEvent::TrashStates { states });
+    }
+
+    fn emit_trash_count(&self) {
+        match self.engine.store().trash_pending_count() {
+            Ok(pending) => self.emit(HostEvent::TrashCounts { pending }),
+            Err(error) => self.error(&error),
         }
     }
 
@@ -2800,6 +2942,43 @@ fn decode_or_label(path: &PathBytes) -> PathBuf {
 
 fn decode_or_bytes(bytes: &[u8]) -> PathBuf {
     platform::decode_path(bytes).unwrap_or_else(|_| PathBuf::from("<路径损坏>"))
+}
+
+/// 目录展示名：优先发布名，其次根目录名，最后回落到目录 ID。
+fn directory_display_name(name: &str, root: Option<&Path>, directory_id: i64) -> String {
+    let name = name.trim();
+    if !name.is_empty() {
+        return name.to_owned();
+    }
+    if let Some(root) = root
+        && let Some(name) = root.file_name()
+    {
+        return name.to_string_lossy().into_owned();
+    }
+    format!("目录 #{directory_id}")
+}
+
+/// 一条回收站条目当前的可恢复状态；与 `fs::restore_available` 同一判定。
+fn classify_trash_entry(entry: &TrashEntry, root: Option<&Path>, now: i64) -> TrashStateView {
+    if entry.expires_at <= now {
+        return TrashStateView::Expired;
+    }
+    let Some(root) = root else {
+        return TrashStateView::Missing;
+    };
+    let (Ok(original), Ok(trash)) = (
+        platform::decode_path(&entry.original_path),
+        platform::decode_path(&entry.trash_path),
+    ) else {
+        return TrashStateView::Missing;
+    };
+    if restore_available(root, &original, &trash) {
+        TrashStateView::Restorable
+    } else if trash_exists(root, &trash) {
+        TrashStateView::TargetOccupied
+    } else {
+        TrashStateView::Missing
+    }
 }
 
 fn remote_files_view(mapping_id: MappingId, entries: &[ManifestEntry]) -> RemoteFilesView {

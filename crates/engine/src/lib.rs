@@ -40,7 +40,8 @@ pub use host::{
     ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
     IgnoredPathView, KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass,
     PreviewCounts, PreviewItemView, ProgressView, RemoteFileView, RemoteFilesView, ShareView,
-    SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashView, TrustedDeviceView,
+    SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashStateEntryView, TrashStateView,
+    TrashView, TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use localsync_diff::{CompareMode, ConflictChoice, IgnoreRules, IgnoreScope};

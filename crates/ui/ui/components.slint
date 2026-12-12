@@ -8,6 +8,12 @@
 import { HorizontalBox, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
+// 标题行小胶囊：恢复 / 跳过等计数。
+export struct DialogTitleBadge {
+    text: string,
+    tone: int,
+}
+
 // 单色线性图标。用 Path 描述，不依赖图标字体或平台 emoji。
 export component Icon {
     in property <string> name;
@@ -44,6 +50,8 @@ export component Icon {
             : root.name == "shield" ? "M12 3 L20 6 V12 C20 17 16 20 12 22 C8 20 4 17 4 12 V6 Z M8 12 L11 15 L16 9"
             : root.name == "info" ? "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M12 11 V17 M12 7 V7"
             : root.name == "search" ? "M10 4 A6 6 0 1 0 10 16 A6 6 0 1 0 10 4 M15 15 L21 21"
+            : root.name == "refresh" ? "M20 5 V11 H14 M20 11 A8 8 0 0 0 6.5 6.5 M4 19 V13 H10 M4 13 A8 8 0 0 0 17.5 17.5"
+            : root.name == "filter" ? "M4 5 H20 L14 12 V19 L10 21 V12 Z"
             : root.name == "settings" ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22 M5 5 L7 7 M17 17 L19 19 M19 5 L17 7 M7 17 L5 19"
             : "M5 12 H19";
     }
@@ -611,9 +619,12 @@ export component Notice inherits Rectangle {
 // 内容卡片：不做固定高度，内容决定高度。
 export component Card inherits Rectangle {
     in property <bool> selected: false;
+    /// 选中态的描边粗细与填充可被列表覆盖，避免所有卡片都高饱和。
+    in property <length> selected-border-width: 2px;
+    in property <brush> selected-fill: Theme.surface-selected;
 
-    background: root.selected ? Theme.surface-selected : Theme.surface;
-    border-width: root.selected ? 2px : 1px;
+    background: root.selected ? root.selected-fill : Theme.surface;
+    border-width: root.selected ? root.selected-border-width : 1px;
     border-color: root.selected ? Theme.accent : Theme.border;
     border-radius: Theme.radius-lg;
 
@@ -1060,7 +1071,15 @@ export component EmptyState inherits VerticalBox {
 export component DialogShell inherits Rectangle {
     in property <bool> open;
     in property <string> title;
+    /// 标题字号；窄屏可传入更小值，让标题旁的计数胶囊保持同行。
+    in property <length> title-size: Theme.font-heading;
+    // 标题前的可选警示图标；空字符串不显示。
+    in property <string> title-icon: "";
+    // 标题右侧的紧凑计数胶囊。
+    in property <[DialogTitleBadge]> title-badges: [];
     in property <string> subtitle;
+    // 页脚说明（与按钮同一行）；用于安全承诺等一行提示。
+    in property <string> footer-text: "";
     in property <string> error;
     in property <bool> busy: false;
     in property <bool> danger: false;
@@ -1104,13 +1123,32 @@ export component DialogShell inherits Rectangle {
                 padding: Theme.dialog-padding;
                 spacing: Theme.space-3;
 
-                Text {
-                    text: root.title;
+                HorizontalBox {
                     vertical-stretch: 0;
-                    font-size: Theme.font-heading;
-                    font-weight: 600;
-                    color: Theme.text;
-                    overflow: elide;
+                    spacing: Theme.space-2;
+
+                    if root.title-icon != "" : Icon {
+                        name: root.title-icon;
+                        size: 18px;
+                        color: Theme.warning;
+                        cross-axis-self-alignment: center;
+                    }
+                    Text {
+                        text: root.title;
+                        horizontal-stretch: 0;
+                        vertical-stretch: 0;
+                        font-size: root.title-size;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                        max-width: 220px;
+                    }
+                    for badge in root.title-badges : Badge {
+                        text: badge.text;
+                        tone: badge.tone;
+                        cross-axis-self-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                 }
 
                 if root.subtitle != "" : Text {
@@ -1144,7 +1182,16 @@ export component DialogShell inherits Rectangle {
                     alignment: end;
                     vertical-stretch: 0;
                     spacing: Theme.space-2;
+                    cross-axis-alignment: center;
 
+                    if root.footer-text != "" : Text {
+                        text: root.footer-text;
+                        horizontal-stretch: 1;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
                     AppButton {
                         text: root.cancel-text;
                         enabled: !root.busy;

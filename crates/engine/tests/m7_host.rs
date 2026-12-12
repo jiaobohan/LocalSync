@@ -14,7 +14,7 @@ use std::{
 
 use localsync_engine::{
     CompareMode, ConflictChoice, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
-    MappingView, PreviewClass, SyncTerminalView,
+    MappingView, PreviewClass, SyncTerminalView, TrashStateView,
 };
 use localsync_proto::{Bye, ByeReason, Msg, PeerName, SyncMode};
 
@@ -67,6 +67,27 @@ async fn wait_for(
             panic!("等待 {label} 时宿主报错：{detail}");
         }
     }
+}
+
+/// 请求一组回收站条目的可恢复状态；返回按行 ID 索引的结果。
+async fn classify(
+    handle: &mut HostHandle,
+    trash_ids: &[i64],
+) -> std::collections::HashMap<i64, TrashStateView> {
+    handle.send(HostCommand::TrashClassify {
+        trash_ids: trash_ids.to_vec(),
+    });
+    let event = wait_for(handle, "回收站状态校验", |event| {
+        matches!(event, HostEvent::TrashStates { .. })
+    })
+    .await;
+    let HostEvent::TrashStates { states } = event else {
+        unreachable!();
+    };
+    states
+        .into_iter()
+        .map(|state| (state.trash_id, state.state))
+        .collect()
 }
 
 fn mappings(event: &HostEvent) -> Option<&[MappingView]> {
@@ -977,6 +998,26 @@ async fn connecting_to_an_offline_peer_reports_timeout_before_idle_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn startup_reports_trash_counts_without_listing() {
+    let data = temp_dir("trash-counts");
+    let mut handle = host(&data, "counts");
+    let event = wait_for(&mut handle, "启动回收站计数", |event| {
+        matches!(event, HostEvent::TrashCounts { .. })
+    })
+    .await;
+    let HostEvent::TrashCounts { pending } = event else {
+        unreachable!();
+    };
+    assert_eq!(pending, 0, "空回收站启动时徽标计数为 0");
+    handle.send(HostCommand::Shutdown);
+    wait_for(&mut handle, "宿主停止", |event| {
+        matches!(event, HostEvent::Shutdown)
+    })
+    .await;
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     let a_data = temp_dir("trash-a");
     let b_data = temp_dir("trash-b");
@@ -1084,9 +1125,21 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
         .iter()
         .find(|entry| entry.original == Path::new("other.txt"))
         .expect("other.txt 必须进入回收站");
-    assert!(local.restorable && other.restorable);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.state == TrashStateView::Unknown),
+        "列表阶段不探测文件系统，状态按需校验"
+    );
     let local_id = local.trash_id;
     let other_id = other.trash_id;
+    let states = classify(&mut b, &[local_id, other_id]).await;
+    assert_eq!(
+        states.get(&local_id),
+        Some(&TrashStateView::Restorable),
+        "副本存在且原路径空闲时可恢复"
+    );
+    assert_eq!(states.get(&other_id), Some(&TrashStateView::Restorable));
 
     // 恢复目标重新出现后必须显示为不可恢复：界面据此禁用按钮并提示「目标已存在」。
     fs::write(b_root.join("local.txt"), b"blocker").unwrap();
@@ -1103,17 +1156,15 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
         unreachable!();
     };
     assert_eq!(entries.len(), 2);
-    let local = entries
-        .iter()
-        .find(|entry| entry.original == Path::new("local.txt"))
-        .unwrap();
-    assert!(!local.restorable, "恢复目标已存在时不得标记为可恢复");
-    assert!(
-        entries
-            .iter()
-            .find(|entry| entry.original == Path::new("other.txt"))
-            .unwrap()
-            .restorable,
+    let states = classify(&mut b, &[local_id, other_id]).await;
+    assert_eq!(
+        states.get(&local_id),
+        Some(&TrashStateView::TargetOccupied),
+        "恢复目标已存在时不得标记为可恢复"
+    );
+    assert_eq!(
+        states.get(&other_id),
+        Some(&TrashStateView::Restorable),
         "另一条未被占用的记录仍可恢复"
     );
 
@@ -1132,7 +1183,12 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
         unreachable!();
     };
     assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|entry| entry.restorable));
+    let states = classify(&mut b, &[local_id, other_id]).await;
+    assert!(
+        states
+            .values()
+            .all(|state| *state == TrashStateView::Restorable)
+    );
 
     // 两条记录用同一条命令批量恢复。
     b.send(HostCommand::TrashRestore {
@@ -1145,6 +1201,20 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     )
     .await;
     assert!(matches!(event, HostEvent::Trash { .. }));
+    let event = wait_for(&mut b, "B 的回收站恢复结果", |event| {
+        matches!(event, HostEvent::TrashRestored { .. })
+    })
+    .await;
+    let HostEvent::TrashRestored {
+        restored,
+        failed,
+        detail,
+    } = event
+    else {
+        unreachable!();
+    };
+    assert_eq!((restored, failed), (2, 0));
+    assert!(detail.is_none());
     assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
     assert_eq!(fs::read(b_root.join("other.txt")).unwrap(), b"second local");
 

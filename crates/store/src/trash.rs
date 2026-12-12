@@ -38,6 +38,17 @@ pub struct NewTrashEntry<'a> {
     pub deleted_at: i64,
 }
 
+/// 一个带待恢复条目的本机目录；列表按目录分组时使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashDirectory {
+    /// 目录 ID。
+    pub directory_id: i64,
+    /// 本机目录的平台编码路径。
+    pub local_path: Vec<u8>,
+    /// 展示名；未发布的本机目录可能为空。
+    pub name: String,
+}
+
 /// 一条回收站记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashEntry {
@@ -166,6 +177,17 @@ impl Store {
         let Some(directory_id) = self.local_directory_for_mapping(mapping_id)? else {
             return Ok(Vec::new());
         };
+        self.trash_entries_for_directory(directory_id, include_restored)
+    }
+
+    /// 某本机目录的回收站记录；默认不包含已恢复的行。
+    ///
+    /// 回收站按目录存，同一目录的共享与镜像关系看到同一份列表。
+    pub fn trash_entries_for_directory(
+        &self,
+        directory_id: i64,
+        include_restored: bool,
+    ) -> Result<Vec<TrashEntry>> {
         let sql = if include_restored {
             "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
                     size, hash, trash_path, deleted_at, expires_at, restored_at
@@ -183,6 +205,37 @@ impl Store {
             entries.push(row?);
         }
         Ok(entries)
+    }
+
+    /// 全部有待恢复条目的本机目录；列表分组与过期清理共用。
+    ///
+    /// 只返回本机目录（`local_path` 非空）。已删除目录的索引行由外键级联清掉。
+    pub fn local_directories_with_trash(&self) -> Result<Vec<TrashDirectory>> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT d.directory_id, d.local_path, d.name
+               FROM trash_index t
+               JOIN directories d ON d.directory_id = t.directory_id
+              WHERE t.restored_at IS NULL AND d.local_path IS NOT NULL
+              ORDER BY d.directory_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(TrashDirectory {
+                directory_id: row.get(0)?,
+                local_path: row.get(1)?,
+                name: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// 待恢复条目总数（导航徽标用，不读取路径与哈希）。
+    pub fn trash_pending_count(&self) -> Result<usize> {
+        let count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM trash_index WHERE restored_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     /// 按行 ID 读取一条回收站记录。
@@ -222,6 +275,15 @@ impl Store {
         let Some(directory_id) = self.local_directory_for_mapping(mapping_id)? else {
             return Ok(Vec::new());
         };
+        self.expired_trash_on_directory(directory_id, now_ms)
+    }
+
+    /// 某本机目录的到期记录（`expires_at <= now`，未恢复）。
+    pub fn expired_trash_on_directory(
+        &self,
+        directory_id: i64,
+        now_ms: i64,
+    ) -> Result<Vec<TrashEntry>> {
         let mut statement = self.connection.prepare(
             "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
                     size, hash, trash_path, deleted_at, expires_at, restored_at
@@ -235,6 +297,33 @@ impl Store {
             entries.push(row?);
         }
         Ok(entries)
+    }
+
+    /// 一组回收站记录；用于界面按需校验可恢复状态。
+    ///
+    /// 分块查询，避免 SQLite 变量数上限；返回顺序与入参一致，未知 ID 被跳过。
+    pub fn trash_entries_by_ids(&self, trash_ids: &[i64]) -> Result<Vec<TrashEntry>> {
+        let mut by_id = std::collections::HashMap::with_capacity(trash_ids.len());
+        for chunk in trash_ids.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT trash_id, directory_id, session_id, original_path, path_key, kind,
+                        size, hash, trash_path, deleted_at, expires_at, restored_at
+                   FROM trash_index WHERE trash_id IN ({placeholders})"
+            );
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), map_entry)?;
+            for row in rows {
+                let entry = row?;
+                by_id.insert(entry.trash_id, entry);
+            }
+        }
+        Ok(trash_ids
+            .iter()
+            .filter_map(|trash_id| by_id.remove(trash_id))
+            .collect())
     }
 
     /// 删除一条索引行（文件已删除或记录已丢失）。
@@ -445,6 +534,85 @@ mod tests {
         assert!(store.expired_trash(mapping, 999).unwrap().is_empty());
         assert!(store.delete_trash_row(id).unwrap());
         assert!(store.trash_entry(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn directories_with_trash_and_pending_count_are_scoped() {
+        let (mut store, first) = store();
+        let peer = DeviceId::from_bytes([7; 32]);
+        let second = store
+            .create_mapping(
+                MappingId::from_bytes([2; 16]),
+                peer,
+                b"/root2",
+                SyncMode::Loose,
+                0,
+            )
+            .unwrap()
+            .mapping_id;
+
+        let mut entry = new_entry(first);
+        store.record_trash(&entry, None).unwrap();
+        entry.mapping_id = second;
+        entry.original_path = b"/root2/b.txt";
+        entry.path_key = b"b.txt";
+        entry.trash_path = b"/root2/.localsync/trash/1/b.txt";
+        entry.deleted_at = 2_000;
+        store.record_trash(&entry, None).unwrap();
+
+        assert_eq!(store.trash_pending_count().unwrap(), 2);
+        let directories = store.local_directories_with_trash().unwrap();
+        assert_eq!(directories.len(), 2);
+        assert!(
+            directories
+                .iter()
+                .all(|directory| !directory.local_path.is_empty())
+        );
+
+        let first_directory = store
+            .mapping(first)
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
+        let second_directory = store
+            .mapping(second)
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
+        assert_eq!(
+            store
+                .trash_entries_for_directory(first_directory, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .trash_entries_by_ids(&[1, 2])
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.trash_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(store.trash_entries_by_ids(&[999]).unwrap().is_empty());
+
+        // 过期读取按目录隔离：只有第一条到期时，第二条仍不返回。
+        assert_eq!(
+            store
+                .expired_trash_on_directory(first_directory, 1_000 + TRASH_RETENTION_MS)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .expired_trash_on_directory(second_directory, 1_000 + TRASH_RETENTION_MS)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -1633,16 +1633,58 @@ impl Engine {
     }
 
     /// 清理过期回收站：先删文件，再删索引行；单条失败不影响本轮同步。
-    fn cleanup_expired_trash(&mut self, mapping_id: MappingId, root: &Path) -> Result<()> {
-        for entry in self.store().expired_trash(mapping_id, self.now_ms())? {
+    /// 返回删除的条目数。
+    fn cleanup_expired_trash(&mut self, mapping_id: MappingId, root: &Path) -> Result<usize> {
+        let Some(directory_id) = self
+            .store()
+            .mapping(mapping_id)?
+            .and_then(|mapping| mapping.local_directory_id)
+        else {
+            return Ok(0);
+        };
+        self.cleanup_expired_trash_on_directory(directory_id, root)
+    }
+
+    /// 清理全部本机目录的过期回收站条目；进入回收站页时调用。
+    ///
+    /// 与同步执行时的清理共用同一条规则：先删文件、成功后才删索引行。
+    /// 单个目录失败不影响其它目录，返回成功删除的条目数。
+    pub fn cleanup_expired_trash_all(&mut self) -> Result<usize> {
+        let directories = self.store().local_directories_with_trash()?;
+        let mut removed = 0;
+        for directory in directories {
+            let Ok(root) = platform::root_from_bytes(&directory.local_path) else {
+                continue;
+            };
+            if let Ok(count) =
+                self.cleanup_expired_trash_on_directory(directory.directory_id, &root)
+            {
+                removed += count;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 按目录清理到期条目。
+    fn cleanup_expired_trash_on_directory(
+        &mut self,
+        directory_id: i64,
+        root: &Path,
+    ) -> Result<usize> {
+        let mut removed = 0;
+        for entry in self
+            .store()
+            .expired_trash_on_directory(directory_id, self.now_ms())?
+        {
             let Ok(trash_relative) = platform::decode_path(&entry.trash_path) else {
                 continue;
             };
             if remove_trash(root, &trash_relative).is_ok() {
                 let _ = self.store_mut().delete_trash_row(entry.trash_id);
+                removed += 1;
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// 服务一个 `FileOpen`：校验授权 / 快照 / 路径 / 文件戳，发送数据流并等待 `FileDone`。
@@ -2059,6 +2101,88 @@ mod tests {
             engine.cleanup_stale_temps_occasionally(&other.0),
             "节流按映射根独立计算"
         );
+    }
+
+    #[test]
+    fn cleanup_expired_trash_all_removes_only_expired_entries() {
+        use localsync_proto::{Digest, EntryKind, MappingId, SyncMode};
+        use localsync_store::{NewDevice, NewTrashEntry, TrustState};
+
+        let mut engine = Engine::with_scanning(
+            Store::open_in_memory().unwrap(),
+            Capabilities::STREAMING_MANIFEST,
+            localsync_proto::PathStyle::Sensitive,
+        );
+        let root = TempDir::new("trash-cleanup");
+        let peer = localsync_proto::DeviceId::from_bytes([7; 32]);
+        engine
+            .store_mut()
+            .upsert_device(&NewDevice {
+                device_id: peer,
+                public_key: vec![1; 44],
+                display_name: "peer".to_owned(),
+                trust_state: TrustState::Trusted,
+                now_ms: 0,
+            })
+            .unwrap();
+        let mapping = engine
+            .store_mut()
+            .create_mapping(
+                MappingId::from_bytes([1; 16]),
+                peer,
+                &platform::encode_path(&root.0).unwrap(),
+                SyncMode::Loose,
+                0,
+            )
+            .unwrap()
+            .mapping_id;
+
+        let now = engine.now_ms();
+        let expired = now - localsync_store::TRASH_RETENTION_MS - 86_400_000;
+        for (name, deleted_at) in [("old.txt", expired), ("fresh.txt", now)] {
+            let trash_relative = PathBuf::from(format!(".localsync/trash/{deleted_at}/{name}"));
+            let absolute = root.0.join(&trash_relative);
+            fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+            fs::write(&absolute, name.as_bytes()).unwrap();
+            let original_path = platform::encode_path(Path::new(name)).unwrap();
+            let trash_path = platform::encode_path(&trash_relative).unwrap();
+            engine
+                .store_mut()
+                .record_trash(
+                    &NewTrashEntry {
+                        mapping_id: mapping,
+                        original_path: &original_path,
+                        path_key: name.as_bytes(),
+                        kind: EntryKind::File,
+                        size: name.len() as u64,
+                        hash: Some(Digest::from_bytes([9; 32])),
+                        trash_path: &trash_path,
+                        deleted_at,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(engine.cleanup_expired_trash_all().unwrap(), 1);
+        assert!(
+            !root
+                .0
+                .join(".localsync/trash")
+                .join(expired.to_string())
+                .join("old.txt")
+                .exists(),
+            "过期条目必须连同文件一起清理"
+        );
+        assert!(
+            root.0
+                .join(".localsync/trash")
+                .join(now.to_string())
+                .join("fresh.txt")
+                .exists(),
+            "未过期条目不受影响"
+        );
+        assert_eq!(engine.store().trash_pending_count().unwrap(), 1);
     }
 
     #[test]

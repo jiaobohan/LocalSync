@@ -25,7 +25,7 @@ pub use mappings::{DirectoryRecord, ListingChange, MappingOrigin, MappingRecord,
 pub use schema::SCHEMA_VERSION;
 pub use stage::{ManifestStage, StageError};
 pub use state::{BaselineRecord, BaselineStatus};
-pub use trash::{NewTrashEntry, TRASH_RETENTION_MS, TrashEntry};
+pub use trash::{NewTrashEntry, TRASH_RETENTION_MS, TrashDirectory, TrashEntry};
 
 use std::path::Path;
 
