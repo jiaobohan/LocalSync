@@ -41,9 +41,9 @@ use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportErr
 use tokio::sync::mpsc;
 
 use crate::{
-    Engine, EngineError, PreparedSync, PullProgress, Result, SyncTerminal,
-    discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id, purge_trash,
-    restore_trash,
+    Engine, EngineError, PreparedSync, PullProgress, PurgeSummary, Result, SyncTerminal,
+    discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id, purge_all_trash,
+    purge_trash_entries, restore_trash,
 };
 
 /// 宿主的连接目标。
@@ -237,6 +237,11 @@ pub enum HostCommand {
     TrashDelete {
         /// 回收站行 ID。
         trash_ids: Vec<i64>,
+    },
+    /// 清空回收站：彻底删除全部待恢复条目，或只清理一个本机目录。
+    TrashEmpty {
+        /// 本机目录 ID；`None` 表示全部目录。
+        directory_id: Option<i64>,
     },
     /// 关闭宿主。
     Shutdown,
@@ -1414,27 +1419,14 @@ impl Host {
                 });
             }
             HostCommand::TrashDelete { trash_ids } => {
-                let mut deleted = 0;
-                let mut failed = 0;
-                let mut first_error = None;
-                for trash_id in trash_ids {
-                    match purge_trash(self.engine.store_mut(), trash_id) {
-                        Ok(()) => deleted += 1,
-                        Err(error) => {
-                            failed += 1;
-                            if first_error.is_none() {
-                                first_error = Some(error.to_string());
-                            }
-                        }
-                    }
+                let summary = purge_trash_entries(self.engine.store_mut(), &trash_ids);
+                self.finish_trash_delete(summary);
+            }
+            HostCommand::TrashEmpty { directory_id } => {
+                match purge_all_trash(self.engine.store_mut(), directory_id) {
+                    Ok(summary) => self.finish_trash_delete(summary),
+                    Err(error) => self.error(&error),
                 }
-                self.emit_trash(None);
-                self.emit_trash_count();
-                self.emit(HostEvent::TrashDeleted {
-                    deleted,
-                    failed,
-                    detail: first_error,
-                });
             }
             HostCommand::Shutdown
             | HostCommand::Connect { .. }
@@ -1448,6 +1440,17 @@ impl Host {
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {}
         }
+    }
+
+    /// 批量彻底删除结束：刷新列表与徽标，再回报结果。
+    fn finish_trash_delete(&self, summary: PurgeSummary) {
+        self.emit_trash(None);
+        self.emit_trash_count();
+        self.emit(HostEvent::TrashDeleted {
+            deleted: summary.deleted,
+            failed: summary.failed,
+            detail: summary.first_error.as_ref().map(ToString::to_string),
+        });
     }
 
     fn cancel_prepared_for_share(&mut self, share_id: i64) {

@@ -1389,9 +1389,14 @@ export component MainWindow inherits Window {
     in-out property <bool> trash-detail-menu-open: false;
     in property <bool> trash-delete-open: false;
     in property <int> trash-delete-count: 0;
+    in property <string> trash-delete-title: "删除回收站条目？";
     in property <string> trash-delete-name: "";
     in property <string> trash-delete-path: "";
     in property <string> trash-delete-countdown: "";
+    // 清空回收站的作用范围（全部目录 / 当前目录）；单项删除时为空。
+    in property <string> trash-delete-scope: "";
+    in property <string> trash-delete-size: "";
+    in property <int> trash-directory-count: 0;
     out property <length> trash-header-height: 0px;
     in-out property <length> trash-selection-bar-height: 0px;
     // 底部导航徽标与当前页计数同源：总览看全局，目录内看当前目录；大数压成 99+。
@@ -1493,6 +1498,8 @@ export component MainWindow inherits Window {
     callback trash-delete-row(id: string);
     callback trash-confirm-delete();
     callback trash-cancel-delete();
+    callback trash-empty-all();
+    callback trash-empty-directory();
     callback open-conflicts();
     callback choose-conflict(index: int, choice: int);
     callback choose-all-conflicts(choice: int);
@@ -3195,6 +3202,26 @@ export component MainWindow inherits Window {
                         cross-axis-self-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
+
+                    // 一键彻底删除：总览清空全部目录，目录内只清空当前目录。
+                    if !root.trash-open && root.trash-pending-count > 0 : AppButton {
+                        text: "清空回收站";
+                        danger: true;
+                        ghost: true;
+                        small: true;
+                        enabled: root.mapping-actions-enabled;
+                        tooltip: "删除回收站中的全部待恢复条目";
+                        clicked => { root.trash-empty-all(); }
+                    }
+                    if root.trash-open && root.trash-directory-count > 0 : AppButton {
+                        text: "清空本目录";
+                        danger: true;
+                        ghost: true;
+                        small: true;
+                        enabled: root.mapping-actions-enabled;
+                        tooltip: "删除当前目录的全部待恢复条目";
+                        clicked => { root.trash-empty-directory(); }
+                    }
                 }
 
                 // 移动端临期提示：32px 单行；选择模式下让位给上下文操作。
@@ -5016,7 +5043,10 @@ export component MainWindow inherits Window {
             x: 0;
             y: parent.height - self.height;
             width: 100%;
-            height: 161px + (root.trash-open && !root.trash-selection-mode ? 48px : 0px)
+            height: 161px
+                + ((root.trash-open ? root.trash-directory-count : root.trash-pending-count) > 0
+                    ? 48px : 0px)
+                + (root.trash-open && !root.trash-selection-mode ? 48px : 0px)
                 + (root.trash-filter-preset != 0 || root.trash-filter-status != 0
                     || root.trash-sort != 0 || root.trash-expiring-only ? 48px : 0px)
                 + root.safe-area-insets.bottom;
@@ -5101,6 +5131,38 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.trash-menu-open = false;
                             root.trash-selection-mode = true;
+                        }
+                    }
+                }
+
+                // 一键清空：总览清空全部目录，目录内只清空当前目录；仍走二次确认。
+                if (root.trash-open ? root.trash-directory-count : root.trash-pending-count) > 0 : Rectangle {
+                    height: 48px;
+                    border-radius: Theme.radius-md;
+
+                    HorizontalBox {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        cross-axis-alignment: center;
+                        Icon { name: "trash"; size: 18px; color: Theme.danger; }
+                        Text {
+                            text: root.trash-open ? "清空本目录" : "清空回收站";
+                            horizontal-stretch: 1;
+                            font-size: Theme.font-body;
+                            color: Theme.danger;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        enabled: root.mapping-actions-enabled;
+                        clicked => {
+                            root.trash-menu-open = false;
+                            if (root.trash-open) {
+                                root.trash-empty-directory();
+                            } else {
+                                root.trash-empty-all();
+                            }
                         }
                     }
                 }
@@ -5195,7 +5257,7 @@ export component MainWindow inherits Window {
                     cross-axis-alignment: center;
                     Icon { name: "trash"; size: 16px; color: Theme.danger; }
                     Text {
-                        text: "彻底删除";
+                        text: "删除";
                         horizontal-stretch: 1;
                         font-size: Theme.font-small;
                         font-weight: 600;
@@ -5208,7 +5270,7 @@ export component MainWindow inherits Window {
                     height: 100%;
                     mouse-cursor: pointer;
                     accessible-role: button;
-                    accessible-label: "彻底删除";
+                    accessible-label: "删除";
                     clicked => {
                         root.trash-delete-row(root.trash-detail-id);
                         root.trash-detail-menu-open = false;
@@ -5271,7 +5333,7 @@ export component MainWindow inherits Window {
                     }
                     Text {
                         text: root.trash-detail-badge == "副本缺失"
-                            ? "回收站副本已缺失，无法恢复或彻底删除。"
+                            ? "回收站副本已缺失，无法恢复或删除。"
                             : root.trash-detail-badge == "已过期" || root.trash-detail-countdown == "已过期"
                                 ? "已超过保留期，倒计时结束后会被自动清理。"
                                 : "移走同名文件后，返回回收站刷新即可恢复。";
@@ -5287,12 +5349,12 @@ export component MainWindow inherits Window {
     // 彻底删除确认：去掉红色描边，危险感由警示图标与红色实心主按钮承担。
     if root.trash-delete-open : DialogShell {
         open: true;
-        title: "彻底删除回收站条目？";
+        title: root.trash-delete-title;
         title-icon: "alert";
         danger: true;
         danger-outline: false;
         cancel-default-focus: true;
-        confirm-text: "彻底删除";
+        confirm-text: "删除";
         cancel-text: "取消";
         panel-height: 300px;
         footer-text: "只删除本机回收站副本，不影响其他位置。";
@@ -5302,13 +5364,14 @@ export component MainWindow inherits Window {
         VerticalBox {
             spacing: Theme.space-2;
 
-            if root.trash-delete-count > 1 : Text {
-                text: "将彻底删除 \{root.trash-delete-count} 项回收站条目。";
+            if root.trash-delete-count > 1
+                || (root.trash-delete-count == 1 && root.trash-delete-name == "") : Text {
+                text: "将删除 \{root.trash-delete-count} 项回收站条目。";
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
-            if root.trash-delete-count == 1 : VerticalBox {
+            if root.trash-delete-count == 1 && root.trash-delete-name != "" : VerticalBox {
                 spacing: 2px;
 
                 Text {
@@ -5324,6 +5387,13 @@ export component MainWindow inherits Window {
                     color: Theme.text-muted;
                     wrap: word-wrap;
                 }
+            }
+            if root.trash-delete-scope != "" : Text {
+                text: "范围：" + root.trash-delete-scope
+                    + (root.trash-delete-size != "" ? " · 已知大小 " + root.trash-delete-size : "");
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
             }
             Text {
                 text: "删除后不可恢复。";

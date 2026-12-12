@@ -1218,6 +1218,51 @@ async fn strict_sync_trash_can_be_listed_and_restored_over_the_channel() {
     assert_eq!(fs::read(b_root.join("local.txt")).unwrap(), b"local only");
     assert_eq!(fs::read(b_root.join("other.txt")).unwrap(), b"second local");
 
+    // 一键清空：再制造一条回收站条目，用一条命令清空全部目录。
+    fs::write(b_root.join("again.txt"), b"again").unwrap();
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Strict,
+        compare: CompareMode::Hash,
+    });
+    wait_for(&mut b, "B 的二次严格预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    wait_for(&mut b, "B 的二次严格同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    assert!(!b_root.join("again.txt").exists());
+
+    b.send(HostCommand::TrashEmpty { directory_id: None });
+    let event = wait_for(&mut b, "B 的一键清空", |event| {
+        matches!(event, HostEvent::TrashDeleted { .. })
+    })
+    .await;
+    let HostEvent::TrashDeleted {
+        deleted,
+        failed,
+        detail,
+    } = event
+    else {
+        unreachable!();
+    };
+    assert_eq!((deleted, failed), (3, 0), "{detail:?}");
+    b.send(HostCommand::TrashList { mapping_id: None });
+    let event = wait_for(&mut b, "清空后的回收站列表", |event| {
+        matches!(event, HostEvent::Trash { .. })
+    })
+    .await;
+    let HostEvent::Trash { pending, entries } = event else {
+        unreachable!();
+    };
+    assert!(entries.is_empty() && pending == 0, "清空后不得残留索引行");
+
     b.send(HostCommand::Disconnect);
     wait_for(&mut b, "B 断开", |event| {
         matches!(event, HostEvent::Disconnected { .. })

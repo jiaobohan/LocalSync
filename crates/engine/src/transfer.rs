@@ -2087,6 +2087,49 @@ pub fn purge_trash(store: &mut Store, trash_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// 一次批量彻底删除的结果。
+#[derive(Debug, Default)]
+pub struct PurgeSummary {
+    /// 成功删除的本机副本与索引行数。
+    pub deleted: usize,
+    /// 失败条数。
+    pub failed: usize,
+    /// 首个失败原因；没有失败时为 `None`。
+    pub first_error: Option<EngineError>,
+}
+
+/// 逐条彻底删除一批回收站行；单条失败不影响其余条目。
+///
+/// 与 [`purge_trash`] 共用同一条删除路径：先删本机副本，成功后才删索引行。
+pub fn purge_trash_entries(store: &mut Store, trash_ids: &[i64]) -> PurgeSummary {
+    let mut summary = PurgeSummary::default();
+    for trash_id in trash_ids {
+        match purge_trash(store, *trash_id) {
+            Ok(()) => summary.deleted += 1,
+            Err(error) => {
+                summary.failed += 1;
+                if summary.first_error.is_none() {
+                    summary.first_error = Some(error);
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// 清空回收站：按执行时的全量待恢复行逐条彻底删除。
+///
+/// `directory_id` 为 `None` 时覆盖全部本机目录；单条失败不影响其余条目。
+/// 行集合由 `store` 重新查询，不复用界面的分页 / 过滤结果。
+///
+/// # Errors
+///
+/// 读取待恢复行失败时返回错误；单条删除失败只记入 [`PurgeSummary`]。
+pub fn purge_all_trash(store: &mut Store, directory_id: Option<i64>) -> Result<PurgeSummary> {
+    let trash_ids = store.pending_trash_ids(directory_id)?;
+    Ok(purge_trash_entries(store, &trash_ids))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2299,6 +2342,92 @@ mod tests {
             "彻底删除成功后索引行必须消失"
         );
         assert_eq!(engine.store().trash_pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn purge_all_trash_clears_only_the_selected_directory() {
+        use localsync_proto::{Digest, EntryKind, MappingId, SyncMode};
+        use localsync_store::{NewDevice, NewTrashEntry, TrustState};
+
+        let mut engine = Engine::with_scanning(
+            Store::open_in_memory().unwrap(),
+            Capabilities::STREAMING_MANIFEST,
+            localsync_proto::PathStyle::Sensitive,
+        );
+        let first_root = TempDir::new("trash-empty-first");
+        let second_root = TempDir::new("trash-empty-second");
+        let peer = localsync_proto::DeviceId::from_bytes([9; 32]);
+        engine
+            .store_mut()
+            .upsert_device(&NewDevice {
+                device_id: peer,
+                public_key: vec![1; 44],
+                display_name: "peer".to_owned(),
+                trust_state: TrustState::Trusted,
+                now_ms: 0,
+            })
+            .unwrap();
+
+        let now = engine.now_ms();
+        let mut roots = Vec::new();
+        let mut copies = Vec::new();
+        for (index, root) in [&first_root, &second_root].into_iter().enumerate() {
+            let name = format!("item{index}.txt");
+            let mapping = engine
+                .store_mut()
+                .create_mapping(
+                    MappingId::from_bytes([index as u8 + 1; 16]),
+                    peer,
+                    &platform::encode_path(&root.0).unwrap(),
+                    SyncMode::Loose,
+                    0,
+                )
+                .unwrap()
+                .mapping_id;
+            let trash_relative = PathBuf::from(format!(".localsync/trash/{now}/{name}"));
+            let absolute = root.0.join(&trash_relative);
+            fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+            fs::write(&absolute, name.as_bytes()).unwrap();
+            let original_path = platform::encode_path(Path::new(&name)).unwrap();
+            let trash_path = platform::encode_path(&trash_relative).unwrap();
+            engine
+                .store_mut()
+                .record_trash(
+                    &NewTrashEntry {
+                        mapping_id: mapping,
+                        original_path: &original_path,
+                        path_key: name.as_bytes(),
+                        kind: EntryKind::File,
+                        size: name.len() as u64,
+                        hash: Some(Digest::from_bytes([9; 32])),
+                        trash_path: &trash_path,
+                        deleted_at: now + index as i64,
+                    },
+                    None,
+                )
+                .unwrap();
+            roots.push(mapping);
+            copies.push(absolute);
+        }
+
+        let first_directory = engine
+            .store()
+            .mapping(roots[0])
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
+        let summary = purge_all_trash(engine.store_mut(), Some(first_directory)).unwrap();
+        assert_eq!((summary.deleted, summary.failed), (1, 0));
+        assert!(summary.first_error.is_none());
+        assert!(!copies[0].exists(), "选中目录的本机副本必须删除");
+        assert!(copies[1].exists(), "其它目录的副本不受影响");
+        assert_eq!(engine.store().trash_pending_count().unwrap(), 1);
+
+        let summary = purge_all_trash(engine.store_mut(), None).unwrap();
+        assert_eq!((summary.deleted, summary.failed), (1, 0));
+        assert!(!copies[1].exists());
+        assert_eq!(engine.store().trash_pending_count().unwrap(), 0);
     }
 
     #[test]

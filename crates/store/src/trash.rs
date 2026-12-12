@@ -326,6 +326,20 @@ impl Store {
             .collect())
     }
 
+    /// 待恢复条目的行 ID；`directory_id` 为 `None` 时覆盖全部本机目录。
+    ///
+    /// 「清空回收站」按执行时的全量取行，不复用界面的分页 / 过滤结果，
+    /// 避免用户看到的范围与实际删除范围不一致。
+    pub fn pending_trash_ids(&self, directory_id: Option<i64>) -> Result<Vec<i64>> {
+        let mut statement = self.connection.prepare(
+            "SELECT trash_id FROM trash_index
+              WHERE restored_at IS NULL AND (?1 IS NULL OR directory_id = ?1)
+              ORDER BY trash_id",
+        )?;
+        let rows = statement.query_map([directory_id], |row| row.get::<_, i64>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// 删除一条索引行（文件已删除或记录已丢失）。
     pub fn delete_trash_row(&mut self, trash_id: i64) -> Result<bool> {
         let changed = self
@@ -613,6 +627,62 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pending_trash_ids_follow_directory_scope() {
+        let (mut store, first) = store();
+        let peer = DeviceId::from_bytes([7; 32]);
+        let second = store
+            .create_mapping(
+                MappingId::from_bytes([2; 16]),
+                peer,
+                b"/root2",
+                SyncMode::Loose,
+                0,
+            )
+            .unwrap()
+            .mapping_id;
+
+        let first_directory = store
+            .mapping(first)
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
+        let second_directory = store
+            .mapping(second)
+            .unwrap()
+            .unwrap()
+            .local_directory_id
+            .unwrap();
+
+        let mut entry = new_entry(first);
+        let kept = store.record_trash(&entry, None).unwrap();
+        entry.path_key = b"b.txt";
+        entry.trash_path = b"/root/.localsync/trash/2/b.txt";
+        entry.deleted_at = 2_000;
+        let restored = store.record_trash(&entry, None).unwrap();
+        entry.mapping_id = second;
+        entry.original_path = b"/root2/c.txt";
+        entry.path_key = b"c.txt";
+        entry.trash_path = b"/root2/.localsync/trash/3/c.txt";
+        entry.deleted_at = 3_000;
+        let other = store.record_trash(&entry, None).unwrap();
+
+        store.mark_trash_restored(restored, 4_000).unwrap();
+
+        assert_eq!(
+            store.pending_trash_ids(None).unwrap(),
+            vec![kept, other],
+            "整批清理只取未恢复行"
+        );
+        assert_eq!(
+            store.pending_trash_ids(Some(first_directory)).unwrap(),
+            vec![kept],
+            "目录作用域不得波及其它目录"
+        );
+        assert!(store.pending_trash_ids(Some(second_directory)).unwrap() == vec![other]);
     }
 
     #[test]

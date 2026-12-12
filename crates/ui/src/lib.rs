@@ -393,6 +393,8 @@ struct UiState {
     trash_collapsed: HashSet<i32>,
     /// 彻底删除确认框中待删除的条目 ID。
     trash_delete_ids: Vec<i64>,
+    /// 清空确认框的作用域；`None` 表示单项彻底删除。
+    trash_empty_scope: Option<TrashEmptyScope>,
     /// 预演中的冲突与已提交的逐项选择。
     conflicts: Vec<ConflictState>,
     /// 冲突对话框的草稿选择；保存后才写回 `conflicts`。
@@ -583,6 +585,15 @@ struct TrashFilterState {
     search: String,
     /// 临期提示条的直接筛选：只保留 7 天内到期（含已过期）的条目。
     expiring_only: bool,
+}
+
+/// 「清空回收站」确认框的作用域；确认时发送 `TrashEmpty` 而非逐条 `TrashDelete`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrashEmptyScope {
+    /// 全部本机目录。
+    All,
+    /// 当前打开的本机目录。
+    Directory(i64),
 }
 
 /// 对方共享目录的浏览状态。条目来自宿主事件，树形结构只由 UI 组织。
@@ -816,6 +827,7 @@ fn wire_callbacks(
             st.trash_open = None;
             st.trash_selection.clear();
             clear_trash_confirm(&window, &mut st, &tab_models);
+            clear_trash_delete(&window, &mut st);
             window.set_trash_filter_open(false);
             window.set_trash_search_open(false);
             window.set_trash_menu_open(false);
@@ -1767,7 +1779,7 @@ fn wire_callbacks(
             return;
         };
         if missing {
-            show_toast(&window, &mut st, "副本已缺失，无法彻底删除", true);
+            show_toast(&window, &mut st, "副本已缺失，无法删除", true);
             return;
         }
         st.trash_delete_ids = vec![trash_id];
@@ -1784,13 +1796,35 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
+        clear_trash_delete(&window, &mut shared.borrow_mut());
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    window.on_trash_empty_all(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !window.get_mapping_actions_enabled() {
+            return;
+        }
+        open_trash_empty(&window, &mut shared.borrow_mut(), TrashEmptyScope::All);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    window.on_trash_empty_directory(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !window.get_mapping_actions_enabled() {
+            return;
+        }
         let mut st = shared.borrow_mut();
-        st.trash_delete_ids.clear();
-        window.set_trash_delete_open(false);
-        window.set_trash_delete_count(0);
-        window.set_trash_delete_name("".into());
-        window.set_trash_delete_path("".into());
-        window.set_trash_delete_countdown("".into());
+        let Some(directory_id) = st.trash_open else {
+            return;
+        };
+        open_trash_empty(&window, &mut st, TrashEmptyScope::Directory(directory_id));
     });
 
     let weak = window.as_weak();
@@ -1802,27 +1836,7 @@ fn wire_callbacks(
             return;
         };
         localsync_platform::haptic_tap();
-        let mut st = shared.borrow_mut();
-        let trash_ids = std::mem::take(&mut st.trash_delete_ids);
-        window.set_trash_delete_open(false);
-        window.set_trash_delete_count(0);
-        window.set_trash_delete_name("".into());
-        window.set_trash_delete_path("".into());
-        window.set_trash_delete_countdown("".into());
-        if trash_ids.is_empty() {
-            return;
-        }
-        if handle.borrow().send(HostCommand::TrashDelete { trash_ids }) {
-            st.trash_selection.clear();
-            window.set_trash_selection_mode(false);
-            refresh_trash_view(&window, &st, &delete_models);
-            window.set_status_kind(0);
-            window.set_status_error(false);
-            window.set_status("正在彻底删除回收站条目……".into());
-        } else {
-            window.set_status("宿主已停止，无法删除".into());
-            window.set_status_error(true);
-        }
+        confirm_trash_delete(&window, &handle, &mut shared.borrow_mut(), &delete_models);
     });
 
     let weak = window.as_weak();
@@ -2923,18 +2937,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             failed,
             detail,
         } => {
-            state.trash_delete_ids.clear();
-            window.set_trash_delete_open(false);
-            window.set_trash_delete_count(0);
-            window.set_trash_delete_name("".into());
-            window.set_trash_delete_path("".into());
-            window.set_trash_delete_countdown("".into());
+            clear_trash_delete(window, state);
             refresh_trash_view(window, state, models);
             if failed == 0 {
                 let message = if deleted <= 1 {
-                    "已彻底删除回收站条目".to_owned()
+                    "已删除回收站条目".to_owned()
                 } else {
-                    format!("已彻底删除 {deleted} 项回收站条目")
+                    format!("已删除 {deleted} 项回收站条目")
                 };
                 show_toast(window, state, &message, false);
             } else {
@@ -3819,8 +3828,8 @@ fn reset_trash_state(window: &MainWindow, state: &mut UiState, models: &Models) 
     state.trash_classify_queue.clear();
     state.trash_refresh_toast = false;
     state.trash_collapsed.clear();
-    state.trash_delete_ids.clear();
     clear_trash_confirm(window, state, models);
+    clear_trash_delete(window, state);
     window.set_trash_filter_open(false);
     window.set_trash_warning_open(false);
     window.set_trash_warning_dismissed(false);
@@ -3828,6 +3837,7 @@ fn reset_trash_state(window: &MainWindow, state: &mut UiState, models: &Models) 
     window.set_trash_menu_open(false);
     window.set_trash_selection_mode(false);
     window.set_trash_open_count(0);
+    window.set_trash_directory_count(0);
     window.set_trash_partial_selected(false);
     window.set_trash_detail_id("".into());
     window.set_trash_detail_title("".into());
@@ -3842,11 +3852,6 @@ fn reset_trash_state(window: &MainWindow, state: &mut UiState, models: &Models) 
     window.set_trash_detail_countdown("".into());
     window.set_trash_detail_location_open(false);
     window.set_trash_detail_menu_open(false);
-    window.set_trash_delete_open(false);
-    window.set_trash_delete_count(0);
-    window.set_trash_delete_name("".into());
-    window.set_trash_delete_path("".into());
-    window.set_trash_delete_countdown("".into());
     refresh_trash_view(window, state, models);
 }
 
@@ -3887,9 +3892,16 @@ fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
     if let Some(directory_id) = state.trash_open {
         let entries = trash_filtered_entries(state, now);
         let total = entries.len();
-        if total == 0 && !state.trash.iter().any(|e| e.directory_id == directory_id) {
+        // 「清空本目录」按未过滤的全部条目计数，筛选不改变删除范围。
+        let directory_count = state
+            .trash
+            .iter()
+            .filter(|entry| entry.directory_id == directory_id)
+            .count();
+        if total == 0 && directory_count == 0 {
             window.set_trash_open(false);
             window.set_trash_open_count(0);
+            window.set_trash_directory_count(0);
             window.set_trash_partial_selected(false);
             window.set_trash_selection_mode(false);
             window.set_trash_selection_bar_height(0.0);
@@ -3961,6 +3973,7 @@ fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
         }
         window.set_trash_open(true);
         window.set_trash_open_count(i32::try_from(total).unwrap_or(i32::MAX));
+        window.set_trash_directory_count(i32::try_from(directory_count).unwrap_or(i32::MAX));
         window.set_trash_open_title(name.into());
         window.set_trash_open_detail(detail.into());
         window.set_trash_open_path(location.into());
@@ -4014,6 +4027,7 @@ fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
     } else {
         window.set_trash_open(false);
         window.set_trash_open_count(0);
+        window.set_trash_directory_count(0);
         window.set_trash_partial_selected(false);
         window.set_trash_selection_mode(false);
         let (groups, has_more) = trash_group_rows(
@@ -4202,6 +4216,116 @@ fn trash_restore_plan(state: &UiState) -> (Vec<i64>, Vec<TrashRestoreRow>, usize
         });
     }
     (restore_ids, rows, skipped)
+}
+
+/// 关闭彻底删除 / 清空确认框并复位文案，避免下一次打开残留上一次的范围。
+fn clear_trash_delete(window: &MainWindow, state: &mut UiState) {
+    state.trash_delete_ids.clear();
+    state.trash_empty_scope = None;
+    window.set_trash_delete_open(false);
+    window.set_trash_delete_count(0);
+    window.set_trash_delete_title("删除回收站条目？".into());
+    window.set_trash_delete_name("".into());
+    window.set_trash_delete_path("".into());
+    window.set_trash_delete_countdown("".into());
+    window.set_trash_delete_scope("".into());
+    window.set_trash_delete_size("".into());
+}
+
+/// 打开「清空回收站 / 清空本目录」确认框。
+///
+/// 条数取界面当前快照中的全部条目，不受时间 / 状态 / 搜索筛选影响：清空的
+/// 是范围本身。实际删除由宿主按执行时的全量行重新查询，界面分页不参与范围。
+fn open_trash_empty(window: &MainWindow, state: &mut UiState, scope: TrashEmptyScope) {
+    let entries: Vec<&TrashView> = state
+        .trash
+        .iter()
+        .filter(|entry| match scope {
+            TrashEmptyScope::All => true,
+            TrashEmptyScope::Directory(directory_id) => entry.directory_id == directory_id,
+        })
+        .collect();
+    let count = match scope {
+        // 列表尚未加载时，待恢复计数仍是可用的下界；目录作用域没有这个来源。
+        TrashEmptyScope::All => entries.len().max(state.trash_pending),
+        TrashEmptyScope::Directory(_) => entries.len(),
+    };
+    if count == 0 {
+        show_toast(window, state, "回收站已为空", false);
+        return;
+    }
+    let loaded = entries.len();
+    let size: u64 = entries.iter().map(|entry| entry.size).sum();
+    let (title, label) = match scope {
+        TrashEmptyScope::All => ("清空回收站？", "全部目录".to_owned()),
+        TrashEmptyScope::Directory(directory_id) => {
+            let name = state
+                .trash
+                .iter()
+                .find(|entry| entry.directory_id == directory_id)
+                .map(|entry| entry.directory_name.clone())
+                .unwrap_or_else(|| format!("目录 {directory_id}"));
+            ("清空本目录？", name)
+        }
+    };
+    let single = entries
+        .first()
+        .map(|entry| (trash_entry_name(entry), trash_entry_full_path(entry)));
+    clear_trash_delete(window, state);
+    state.trash_empty_scope = Some(scope);
+    window.set_trash_delete_title(title.into());
+    window.set_trash_delete_scope(label.into());
+    window.set_trash_delete_count(i32::try_from(count).unwrap_or(i32::MAX));
+    if loaded == count {
+        window.set_trash_delete_size(format_bytes(size).into());
+    }
+    if count == 1
+        && let Some((name, path)) = single
+    {
+        window.set_trash_delete_name(name.into());
+        window.set_trash_delete_path(path.into());
+    }
+    window.set_trash_delete_open(true);
+}
+
+/// 执行确认后的彻底删除：清空范围发 `TrashEmpty`，勾选删除发 `TrashDelete`。
+fn confirm_trash_delete(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+) {
+    let empty_scope = state.trash_empty_scope.take();
+    let trash_ids = std::mem::take(&mut state.trash_delete_ids);
+    clear_trash_delete(window, state);
+    let (command, message) = match empty_scope {
+        Some(TrashEmptyScope::All) => (
+            HostCommand::TrashEmpty { directory_id: None },
+            "正在清空回收站……",
+        ),
+        Some(TrashEmptyScope::Directory(directory_id)) => (
+            HostCommand::TrashEmpty {
+                directory_id: Some(directory_id),
+            },
+            "正在清空本目录……",
+        ),
+        None if !trash_ids.is_empty() => (
+            HostCommand::TrashDelete { trash_ids },
+            "正在删除回收站条目……",
+        ),
+        None => return,
+    };
+    if host.borrow().send(command) {
+        state.trash_selection.clear();
+        window.set_trash_selection_mode(false);
+        refresh_trash_view(window, state, models);
+        window.set_status_kind(0);
+        window.set_status_error(false);
+        window.set_status(message.into());
+    } else {
+        window.set_status("宿主已停止，无法删除".into());
+        window.set_status_error(true);
+    }
 }
 
 /// 关闭恢复确认并清空预览，避免下一次打开残留上一次的 ID / 行。
@@ -9693,6 +9817,69 @@ mod tests {
         );
     }
 
+    /// 一键清空：范围固定为全部目录或当前目录，不受筛选影响。
+    #[test]
+    fn trash_empty_dialog_scopes_all_or_current_directory() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let now = now_ms();
+        h.apply(trash_event(vec![
+            trash_entry(1, 10, "docs/a.txt", 1024, now, TrashStateView::Restorable),
+            trash_entry(
+                2,
+                10,
+                "docs/b.txt",
+                2048,
+                now - 1,
+                TrashStateView::TargetOccupied,
+            ),
+            trash_entry(
+                3,
+                20,
+                "photos/c.jpg",
+                4096,
+                now - 2,
+                TrashStateView::Missing,
+            ),
+        ]));
+        assert_eq!(h.window.get_trash_pending_count(), 3);
+
+        open_trash_empty(&h.window, &mut h.state, TrashEmptyScope::All);
+        assert!(h.window.get_trash_delete_open());
+        assert_eq!(h.window.get_trash_delete_title(), "清空回收站？");
+        assert_eq!(h.window.get_trash_delete_count(), 3);
+        assert_eq!(h.window.get_trash_delete_scope(), "全部目录");
+        assert_eq!(h.window.get_trash_delete_size(), "7.0 KiB");
+        assert_eq!(h.window.get_trash_delete_name(), "");
+
+        // 进入目录后只清空本目录；计数取未过滤的全部条目。
+        h.state.trash_open = Some(10);
+        h.state.trash_filter.status = TrashStatus::Restorable;
+        refresh_trash_view(&h.window, &h.state, &h.models);
+        assert_eq!(h.window.get_trash_directory_count(), 2);
+        open_trash_empty(&h.window, &mut h.state, TrashEmptyScope::Directory(10));
+        assert_eq!(h.window.get_trash_delete_title(), "清空本目录？");
+        assert_eq!(h.window.get_trash_delete_count(), 2);
+        assert_eq!(h.window.get_trash_delete_scope(), "Documents");
+        assert_eq!(h.window.get_trash_delete_size(), "3.0 KiB");
+
+        // 结果事件复位确认框，避免下一次打开残留上一次的范围。
+        h.apply(HostEvent::TrashDeleted {
+            deleted: 2,
+            failed: 0,
+            detail: None,
+        });
+        assert!(!h.window.get_trash_delete_open());
+        assert!(h.state.trash_empty_scope.is_none());
+        assert_eq!(h.window.get_trash_delete_scope(), "");
+
+        // 范围内没有条目时只提示，不打开空确认框。
+        open_trash_empty(&h.window, &mut h.state, TrashEmptyScope::Directory(99));
+        assert!(!h.window.get_trash_delete_open());
+        assert_eq!(h.window.get_toast(), "回收站已为空");
+    }
+
     #[test]
     fn trash_events_replace_the_matching_snapshot() {
         init_headless_backend();
@@ -9942,7 +10129,7 @@ mod tests {
             failed: 0,
             detail: None,
         });
-        assert_eq!(h.window.get_toast(), "已彻底删除 2 项回收站条目");
+        assert_eq!(h.window.get_toast(), "已删除 2 项回收站条目");
         h.apply(HostEvent::TrashDeleted {
             deleted: 1,
             failed: 1,

@@ -69,7 +69,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 **退出标准**：真实目录完成一次同步，冲突与删除均可在界面内处理完毕。
 
-切片（顺序即依赖，状态截至 2026-12-11）：
+切片（顺序即依赖，状态截至 2026-12-12）：
 
 | 切片 | 内容 | 状态 |
 | --- | --- | --- |
@@ -82,6 +82,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 | M7x–M7aa | 设备名、文件结构浏览 / 忽略 / 折叠 | 完成 |
 | M7ab–M7ac | 会话内列表通知、跨卷与 `.localsync` 预检 | 完成 |
 | M7ad–M7ag | 批量忽略、面板紧凑化、回收站批量与规模 | 完成 |
+| M7ah | 回收站一键清空（全部目录 / 当前目录，二次确认） | 完成 |
 
 **现状**：设备中心与同步闭环可用（发现 / 配对、信任列表、共享目录、映射、预演、执行、冲突、回收站）。M7 仍不标完成：Debian 双机与系统内视觉清单未执行，下节功能缺口未关闭。
 
@@ -121,7 +122,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 | 里程碑 | 最近验收 | workspace 测试 | 代表性用例 |
 | --- | --- | --- | --- |
-| M7 | 2026-12-11（M7ag） | 512 passed / 0 failed / 10 ignored | `share_added_mid_session_reaches_peer_without_reconnect`、`name_only_strict_still_trashes_local_only_files`、`trash_selection_skips_blocked_and_collapses_ancestors` |
+| M7 | 2026-12-12（M7ah） | 524 passed / 0 failed / 6 ignored | `trash_empty_dialog_scopes_all_or_current_directory`、`purge_all_trash_clears_only_the_selected_directory`、`strict_sync_trash_can_be_listed_and_restored_over_the_channel` |
 | M8 | 2026-12-12（M8b） | 520 passed / 0 failed / 6 ignored | `trash_mobile_sections_group_rows_and_counts`、`trash_mobile_header_stays_compact_and_selection_bar_is_fixed`、`purge_trash_removes_selected_copy_and_index_only` |
 
 M0–M6 的逐轮验收记录在各自提交说明中；M7 / M8 完成新切片后更新对应行，进入新的里程碑时才新增行。表中每一行对应当轮 `fmt` / `clippy` / `test` / `build` 四条门禁全绿；Android arm64 check 单独执行。
