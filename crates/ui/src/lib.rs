@@ -1355,6 +1355,31 @@ fn wire_callbacks(
     let weak = window.as_weak();
     let handle = Rc::clone(host);
     let shared = Rc::clone(state);
+    window.on_cancel_sync(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !shared.borrow().syncing {
+            return;
+        }
+        // 只置位一次：重复点击不会再发命令，也不再覆盖状态文案。
+        if window.get_stopping() {
+            return;
+        }
+        if handle.borrow().send(HostCommand::SyncCancel) {
+            window.set_stopping(true);
+            window.set_status_kind(0);
+            window.set_status_error(false);
+            window.set_status("正在停止……".into());
+        } else {
+            window.set_status("宿主已停止，无法取消同步".into());
+            window.set_status_error(true);
+        }
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
     let refresh_models = models.clone();
     window.on_refresh_trash(move || {
         let Some(window) = weak.upgrade() else {
@@ -2511,6 +2536,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connecting(false);
             window.set_pairing(false);
             window.set_syncing(false);
+            window.set_stopping(false);
             window.set_previewing(false);
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
@@ -2826,6 +2852,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         HostEvent::Finished(summary) => {
             state.syncing = false;
             window.set_syncing(false);
+            window.set_stopping(false);
             if state.selected == Some(summary.mapping_id) {
                 state.pending_remote = Some(summary.mapping_id);
             }
@@ -2837,12 +2864,16 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             let stats = summary_stats(&summary);
             models.summary_stats.set_vec(stats);
             window.set_summary_title(
-                format!("同步完成 · {}", terminal_label(summary.terminal)).into(),
+                match summary.terminal {
+                    SyncTerminalView::Cancelled => "同步已停止".to_owned(),
+                    _ => format!("同步完成 · {}", terminal_label(summary.terminal)),
+                }
+                .into(),
             );
             window.set_summary_subtitle(summary_subtitle(&summary).into());
             window.set_summary_tone(match summary.terminal {
                 SyncTerminalView::Consistent => 1,
-                SyncTerminalView::Pending => 2,
+                SyncTerminalView::Pending | SyncTerminalView::Cancelled => 2,
                 SyncTerminalView::Inconsistent => 3,
             });
             window.set_progress(1.0);
@@ -2861,10 +2892,16 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status_error(false);
             window.set_status_kind(match summary.terminal {
                 SyncTerminalView::Consistent => 1,
-                SyncTerminalView::Pending => 2,
+                SyncTerminalView::Pending | SyncTerminalView::Cancelled => 2,
                 SyncTerminalView::Inconsistent => 3,
             });
-            window.set_status(format!("同步结束：{}", terminal_label(summary.terminal)).into());
+            window.set_status(
+                match summary.terminal {
+                    SyncTerminalView::Cancelled => "同步已停止".to_owned(),
+                    _ => format!("同步结束：{}", terminal_label(summary.terminal)),
+                }
+                .into(),
+            );
             refresh_views(window, state, models);
         }
         HostEvent::Trash { pending, entries } => {
@@ -2960,6 +2997,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connecting(false);
             window.set_previewing(false);
             window.set_syncing(false);
+            window.set_stopping(false);
             state.previewing = false;
             state.syncing = false;
             window.set_conflict_dialog_open(false);
@@ -3015,6 +3053,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_pair_request_busy(false);
             clear_pair_requests(window, state);
             window.set_syncing(false);
+            window.set_stopping(false);
             window.set_previewing(false);
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
@@ -3081,6 +3120,17 @@ fn summary_subtitle(summary: &SyncSummaryView) -> String {
         }
         SyncTerminalView::Inconsistent => {
             let mut text = format!("校验有 {} 处差异；请重新检查。", summary.verify_diff);
+            if name_only {
+                text.push_str(" 按名称比较，未校验内容。");
+            }
+            text
+        }
+        SyncTerminalView::Cancelled => {
+            let mut text = format!(
+                "已停止；本次传输 {} 个文件 / {}。重新检查变化可继续。",
+                summary.pulled_files,
+                format_bytes(summary.pulled_bytes)
+            );
             if name_only {
                 text.push_str(" 按名称比较，未校验内容。");
             }
@@ -4757,6 +4807,7 @@ fn execute_with_choices(
         }
         state.syncing = true;
         window.set_syncing(true);
+        window.set_stopping(false);
         window.set_can_execute(false);
         window.set_summary_open(false);
         window.set_progress(0.0);
@@ -6408,6 +6459,7 @@ fn terminal_label(terminal: SyncTerminalView) -> &'static str {
         SyncTerminalView::Consistent => "一致",
         SyncTerminalView::Pending => "有未决项",
         SyncTerminalView::Inconsistent => "校验未通过",
+        SyncTerminalView::Cancelled => "已停止",
     }
 }
 
@@ -10427,6 +10479,93 @@ mod tests {
         assert!(!harness.window.get_can_execute());
     }
 
+    /// M7ai：同步中提供「停止同步」，点击触发回调；取消终局写成「已停止」，
+    /// 不把用户主动停止误报成失败。
+    #[test]
+    fn stop_sync_is_available_while_running_and_reports_stopped() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.apply(connected_event(0xab, "laptop"));
+        harness.select(ready.mapping_id);
+        let counts = PreviewCounts {
+            total: 1,
+            remote_only: 1,
+            pulls: 1,
+            ..PreviewCounts::default()
+        };
+        harness.apply(preview_event(ready.mapping_id, counts, Vec::new(), None));
+        harness.apply(HostEvent::Progress(localsync_engine::ProgressView {
+            mapping_id: ready.mapping_id,
+            path: PathBuf::from("docs/a.txt"),
+            received: 512,
+            total: 1024,
+            resumed_from: 0,
+            file_index: 0,
+            files_total: 1,
+            bytes_done: 512,
+            bytes_total: 1024,
+        }));
+        assert!(harness.window.get_syncing());
+        assert!(harness.window.get_can_stop_sync(), "同步中必须提供停止入口");
+        // 已请求停止后按钮置灰，避免重复发送。
+        harness.window.set_stopping(true);
+        assert!(!harness.window.get_can_stop_sync());
+        harness.window.set_stopping(false);
+
+        let fired = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fired);
+        harness.window.on_cancel_sync(move || flag.set(true));
+        show_sized(&harness.window, 900.0, 600.0);
+        'probe: for y in (470..=600).step_by(4) {
+            for x in (540..=890).step_by(8) {
+                let (x, y) = (f64::from(x) as f32, f64::from(y) as f32);
+                click_at(&harness.window, x, y);
+                if fired.get() {
+                    break 'probe;
+                }
+            }
+        }
+        assert!(fired.get(), "同步中的停止按钮必须响应鼠标点击");
+
+        harness.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
+            mapping_id: ready.mapping_id,
+            terminal: SyncTerminalView::Cancelled,
+            compare: CompareMode::Hash,
+            pulled_files: 1,
+            pulled_bytes: 1024,
+            resumed_files: 0,
+            created_dirs: 0,
+            retained_local: 0,
+            deleted_files: 0,
+            deleted_dirs: 0,
+            deleted_bytes: 0,
+            archived_conflicts: 0,
+            conflicts_resolved: 0,
+            pending: 0,
+            collisions: 0,
+            verify_diff: 0,
+        }));
+        assert!(!harness.window.get_syncing());
+        assert!(!harness.window.get_can_stop_sync());
+        assert_eq!(harness.window.get_summary_title(), "同步已停止");
+        assert_eq!(harness.window.get_summary_tone(), 2);
+        assert_eq!(harness.window.get_status(), "同步已停止");
+        assert!(
+            harness
+                .window
+                .get_summary_subtitle()
+                .contains("重新检查变化"),
+            "停止后要提示可继续，而不是只报终局"
+        );
+        assert!(
+            !harness.window.get_can_execute(),
+            "必须重新检查后才能再执行"
+        );
+    }
+
     /// 错误状态行只展示可执行原因；红色提示条本身已表达“错误”，
     /// 不再拼接前缀和泛化建议，避免手机上多占两行。
     #[test]
@@ -11169,6 +11308,7 @@ mod tests {
         assert_eq!(terminal_label(SyncTerminalView::Consistent), "一致");
         assert_eq!(terminal_label(SyncTerminalView::Pending), "有未决项");
         assert_eq!(terminal_label(SyncTerminalView::Inconsistent), "校验未通过");
+        assert_eq!(terminal_label(SyncTerminalView::Cancelled), "已停止");
         assert_eq!(mode_label(SyncMode::Loose), "合并");
         assert_eq!(mode_label(SyncMode::Strict), "镜像");
         assert_eq!(mode_index(SyncMode::Loose), 0);

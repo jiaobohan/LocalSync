@@ -579,11 +579,14 @@ async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
                     SyncTerminal::Consistent => SyncStatus::Consistent,
                     SyncTerminal::Pending => SyncStatus::Pending,
                     SyncTerminal::Inconsistent => SyncStatus::Failed,
+                    // CLI 不接取消令牌；保留分支只为穷举。
+                    SyncTerminal::Cancelled => SyncStatus::Failed,
                 };
                 let reason = match summary.terminal {
                     SyncTerminal::Inconsistent => {
                         Some(format!("一致性校验仍有 {} 项差异", summary.verify_diff))
                     }
+                    SyncTerminal::Cancelled => Some("用户取消".to_owned()),
                     _ => None,
                 };
                 engine.store_mut().finish_sync(
@@ -627,6 +630,7 @@ async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
                         "结论：失败（同步后校验仍有 {} 项差异）",
                         summary.verify_diff
                     ),
+                    SyncTerminal::Cancelled => println!("结论：已停止（用户取消）"),
                 }
                 finish_session(&session).await;
                 if summary.terminal == SyncTerminal::Inconsistent {

@@ -1259,6 +1259,10 @@ export component MainWindow inherits Window {
     in property <bool> can-execute: false;
     in property <string> can-execute-reason: "";
     in property <bool> syncing: false;
+    // 已请求停止、等待宿主回报终局：按钮置灰，避免重复发送。
+    in property <bool> stopping: false;
+    // 停止入口只在同步中可用；写入不再开始新件，已写入项保留。
+    out property <bool> can-stop-sync: root.syncing && !root.stopping;
     in property <float> progress: 0;
     in property <string> progress-label: "";
     in property <string> progress-count: "";
@@ -1468,6 +1472,7 @@ export component MainWindow inherits Window {
     callback remote-filter-changed(index: int);
     callback preview-mapping();
     callback execute-sync();
+    callback cancel-sync();
     callback leave-preview();
     callback edit-mapping-root(id: string);
     callback remove-mapping(id: string);
@@ -2360,16 +2365,20 @@ export component MainWindow inherits Window {
                                             ghost: true;
                                             clicked => { root.open-conflicts(); }
                                         }
-                                        AppButton {
+                                        if root.syncing : AppButton {
+                                            text: root.stopping ? "正在停止……" : "停止同步";
+                                            enabled: root.can-stop-sync;
+                                            clicked => { root.cancel-sync(); }
+                                        }
+                                        if !root.syncing : AppButton {
                                             text: "取消";
-                                            enabled: !root.syncing;
                                             clicked => { root.leave-preview(); }
                                         }
-                                        AppButton {
+                                        if !root.syncing : AppButton {
                                             text: root.needs-delete-confirm ? "确认删除并同步" : "开始同步";
                                             primary: true;
                                             danger: root.needs-delete-confirm;
-                                            enabled: root.can-execute && !root.syncing;
+                                            enabled: root.can-execute;
                                             clicked => { root.execute-sync(); }
                                         }
                                     }

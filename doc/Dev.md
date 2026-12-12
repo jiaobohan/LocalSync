@@ -150,9 +150,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-12 | workspace | 通过 | 通过 | 524 passed / 0 failed / 6 ignored | 通过 |
+| 2026-12-12 | workspace | 通过 | 通过 | 530 passed / 0 failed / 6 ignored | 通过 |
 
-- UI 包单独计数：112 passed / 0 ignored；Android arm64 `cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui` 通过（需 `ANDROID_JAR` 指向已装 platform）；
+- UI 包单独计数：113 passed / 0 ignored；Android arm64 `cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui` 通过（需 `ANDROID_JAR` 指向已装 platform）；
 - 其余 ignored 含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效、2 个 mDNS 突发离线（含子进程 helper，需多播回环）与 2 个吞吐基准；
 - **证据是命令 + 用例名，不是产物**：仓库不保存截图，验收不依赖图片产物。
 

@@ -43,6 +43,7 @@ use localsync_store::HashCacheEntry;
 
 use crate::{
     Engine, EngineError, HookPoint, Result,
+    cancel::CancelToken,
     durability::Durability,
     engine::{StrictPhase, truncate_detail},
     local::LocalSnapshot,
@@ -152,6 +153,8 @@ pub enum SyncTerminal {
     Pending,
     /// 同步后一致性校验仍有差异。
     Inconsistent,
+    /// 执行期用户取消：已写入项保留，未进入一致性校验。
+    Cancelled,
 }
 
 /// 一次同步的汇总。
@@ -285,6 +288,7 @@ impl Engine {
                 &root,
                 entry,
                 log_id,
+                &CancelToken::never(),
                 progress,
                 &mut durability,
             )
@@ -313,6 +317,7 @@ impl Engine {
         root: &Path,
         entry: &ManifestEntry,
         log_id: Option<SyncLogId>,
+        cancel: &CancelToken,
         progress: &mut dyn FnMut(PullProgress),
         durability: &mut Durability,
     ) -> Result<PullOutcome> {
@@ -353,6 +358,7 @@ impl Engine {
                     target,
                     known_size,
                     log_id,
+                    cancel,
                     progress,
                     durability,
                 )
@@ -401,6 +407,7 @@ impl Engine {
         target: PullTarget,
         known_size: Option<u64>,
         log_id: Option<SyncLogId>,
+        cancel: &CancelToken,
         progress: &mut dyn FnMut(PullProgress),
         durability: &mut Durability,
     ) -> Result<PullAttempt> {
@@ -526,6 +533,18 @@ impl Engine {
         // 中断 / 续传用例依赖的粒度，再粗会让“收到 1 MiB 后断开”无法触发。
         let mut frame = Vec::new();
         loop {
+            // 只停在帧边界：已写入的字节完整落在临时文件里，目标路径没有半文件。
+            // 内容已经全部收完（只剩 EOF）时不在取消：按正常路径原子替换，
+            // 下一次文件边界再停，避免为一件已完成的内容丢掉整份临时文件。
+            if cancel.is_cancelled() && sink.received() < sink.total_size() {
+                // 与断线 / 杀进程一致：保留临时前缀供下一轮续传。
+                if sink.keep().is_err() {
+                    // 保留失败不影响取消结论；下一轮会因前缀不符重新拉取。
+                }
+                let _ = send_file_abort(session, FaultCode::Aborted, "用户取消同步").await;
+                stream.reset();
+                return Err(EngineError::SyncCancelled);
+            }
             let len = match stream.recv_frame_into(&mut frame).await {
                 Ok(frame) => frame,
                 Err(error) => {
@@ -760,7 +779,8 @@ impl Engine {
 
     /// 执行预演结果：按用户选择重新生成计划 → 执行 → 校验。
     ///
-    /// 无论成功失败，严格方向租约都在返回前释放。
+    /// 无论成功失败，严格方向租约都在返回前释放。CLI 与测试使用这个入口；
+    /// 宿主改用 [`Self::execute_sync_with_cancel`]，以便执行期间响应用户取消。
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_sync(
         &mut self,
@@ -769,6 +789,40 @@ impl Engine {
         choices: &HashMap<PathKey, ConflictChoice>,
         default_choice: Option<ConflictChoice>,
         log_id: Option<SyncLogId>,
+        progress: &mut dyn FnMut(PullProgress),
+    ) -> Result<PullSummary> {
+        self.execute_sync_with_cancel(
+            session,
+            prepared,
+            choices,
+            default_choice,
+            log_id,
+            &CancelToken::never(),
+            progress,
+        )
+        .await
+    }
+
+    /// 同 [`Self::execute_sync`]，并在文件 / 帧边界响应协作式取消。
+    ///
+    /// 取消语义与断线一致（`doc/StateMachine.md`「失败与中断」）：
+    /// - 已完成文件不回滚，基线已提交，下一轮预演只看到剩余差异；
+    /// - 当前文件不落盘，已写入的临时前缀保留供续传；
+    /// - 预取窗口与在途流在返回前收尾，不把残留响应留给下一条 `FileOpen`；
+    /// - 跳过一致性校验，终局为 [`SyncTerminal::Cancelled`]，由宿主记
+    ///   `sync_log.status = 3` + 可读原因。
+    ///
+    /// 令牌命中后不立即返回，而是走普通错误路径退出，因此严格方向租约、
+    /// 落盘屏障与日志计数仍按原有顺序收尾。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_sync_with_cancel(
+        &mut self,
+        session: &Session,
+        prepared: PreparedSync,
+        choices: &HashMap<PathKey, ConflictChoice>,
+        default_choice: Option<ConflictChoice>,
+        log_id: Option<SyncLogId>,
+        cancel: &CancelToken,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
         let mapping_id = prepared.mapping_id;
@@ -780,6 +834,7 @@ impl Engine {
                 choices,
                 default_choice,
                 log_id,
+                cancel,
                 progress,
             )
             .await;
@@ -824,6 +879,7 @@ impl Engine {
         choices: &HashMap<PathKey, ConflictChoice>,
         default_choice: Option<ConflictChoice>,
         log_id: Option<SyncLogId>,
+        cancel: &CancelToken,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
         let mapping = self.authorize_mapping(session, prepared.mapping_id)?;
@@ -911,6 +967,7 @@ impl Engine {
                 transfer_files_total,
                 prepared.compare,
                 log_id,
+                cancel,
                 &mut baselines,
                 &mut summary,
                 &mut durability,
@@ -919,21 +976,45 @@ impl Engine {
             )
             .await;
         if run.is_err() {
-            // 本轮失败：把已发送的预取请求清空，会话仍可继续使用。
+            // 本轮失败 / 取消：把已发送的预取请求清空，会话仍可继续使用。
             self.drain_inflight(session, &mut inflight).await;
         }
-        run?;
+        let cancelled = match run {
+            Ok(()) => cancel.is_cancelled(),
+            Err(EngineError::SyncCancelled) => true,
+            // 退出时宿主先关端点：在途流会先报传输错误。用户意图已经表达，
+            // 按停止收尾（已写的临时前缀仍由错误路径保留）。
+            Err(EngineError::Transport(_)) if cancel.is_cancelled() => true,
+            Err(error) => return Err(error),
+        };
 
         // 持久化屏障：本轮全部文件落盘后才允许报告成功与做一致性校验。
         // 校验依赖哈希缓存（见 `durability` 模块文档），顺序不能颠倒。
+        // 取消也走这道屏障：已完成的文件必须真正落盘，缓存才与内容对齐。
         let now_ms = self.now_ms();
         durability.flush(self.store_mut(), now_ms).await?;
+        if cancelled {
+            // 取消不进入校验：已完成文件已落盘、基线已提交，下一次预演自然
+            // 看到剩余差异。日志仍记录本轮处理过的冲突 / 待定数。
+            if let Some(log_id) = log_id {
+                self.store_mut().add_sync_totals(
+                    log_id,
+                    summary.conflicts_resolved,
+                    summary.pending,
+                )?;
+            }
+            summary.terminal = SyncTerminal::Cancelled;
+            return Ok(summary);
+        }
         self.hit(HookPoint::SyncBeforeVerify)?;
         self.set_strict_phase(mapping_id, StrictPhase::Verifying);
         summary.verify_diff = self
             .verify_mapping(session, mapping_id, mode, prepared.compare)
             .await?;
-        summary.terminal = if summary.verify_diff > 0 {
+        // 校验期间到达的取消：校验只读，不再丢弃结果，但终局仍记“用户停止”。
+        summary.terminal = if cancel.is_cancelled() {
+            SyncTerminal::Cancelled
+        } else if summary.verify_diff > 0 {
             SyncTerminal::Inconsistent
         } else if summary.pending > 0 {
             SyncTerminal::Pending
@@ -974,6 +1055,7 @@ impl Engine {
         transfer_files_total: usize,
         compare: CompareMode,
         log_id: Option<SyncLogId>,
+        cancel: &CancelToken,
         baselines: &mut HashMap<PathKey, localsync_diff::Baseline>,
         summary: &mut PullSummary,
         durability: &mut Durability,
@@ -984,6 +1066,9 @@ impl Engine {
         let mut transfer_file_index = 0usize;
         let mut transfer_bytes_done = 0u64;
         for (index, item) in items.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(EngineError::SyncCancelled);
+            }
             if is_blocked_descendant(item.key.as_bytes(), blocked) {
                 continue;
             }
@@ -1039,6 +1124,7 @@ impl Engine {
                             remote,
                             request,
                             log_id,
+                            cancel,
                             &mut wrapped,
                             summary,
                             durability,
@@ -1082,6 +1168,7 @@ impl Engine {
                             remote,
                             request,
                             log_id,
+                            cancel,
                             &mut wrapped,
                             summary,
                             durability,
@@ -1162,6 +1249,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::SyncCancelled);
         }
         Ok(())
     }
@@ -1330,6 +1420,7 @@ impl Engine {
         remote: &ManifestEntry,
         request: CurrentRequest,
         log_id: Option<SyncLogId>,
+        cancel: &CancelToken,
         progress: &mut dyn FnMut(PullProgress),
         summary: &mut PullSummary,
         durability: &mut Durability,
@@ -1357,6 +1448,7 @@ impl Engine {
                         pending.target,
                         None,
                         log_id,
+                        cancel,
                         progress,
                         durability,
                     )
@@ -1381,6 +1473,7 @@ impl Engine {
                     root,
                     remote,
                     log_id,
+                    cancel,
                     progress,
                     durability,
                 )

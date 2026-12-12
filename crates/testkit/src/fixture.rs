@@ -11,7 +11,7 @@ use std::{
 };
 
 use localsync_diff::ConflictChoice;
-use localsync_engine::{Engine, PullProgress, PullSummary};
+use localsync_engine::{CancelToken, Engine, PullProgress, PullSummary};
 use localsync_identity::Identity;
 use localsync_proto::{Bye, ByeReason, Capabilities, DeviceId, MappingId, Msg, PeerName, SyncMode};
 use localsync_store::{NewDevice, Store, TrustState};
@@ -188,6 +188,33 @@ impl DualEngine {
         run_sync(&mut self.b, &mut self.a, mapping, mode).await
     }
 
+    /// 从 A 同步到 B，执行期可协作式取消（M7ai）。
+    ///
+    /// 与 [`Self::sync_a_to_b`] 的差别只在执行入口：先 `prepare_sync`，再带令牌
+    /// 调用 `execute_sync_with_cancel`。`on_progress` 在每帧回调里运行，测试可以
+    /// 在这里触发 `cancel.cancel()`，验证“停在下一次文件 / 帧边界”；预演阶段的
+    /// G3 删除清单按夹具约定一律确认。
+    pub async fn sync_a_to_b_cancellable<F>(
+        &mut self,
+        mode: SyncMode,
+        cancel: &CancelToken,
+        mut on_progress: F,
+    ) -> localsync_engine::Result<PullSummary>
+    where
+        F: FnMut(&PullProgress),
+    {
+        let mapping = self.mapping();
+        run_sync_cancellable(
+            &mut self.a,
+            &mut self.b,
+            mapping,
+            mode,
+            cancel,
+            &mut on_progress,
+        )
+        .await
+    }
+
     /// 关闭两侧会话。
     pub async fn close_sessions(&mut self) {
         let a_session = self.a.session.take();
@@ -228,20 +255,8 @@ async fn run_sync(
     mapping: MappingId,
     mode: SyncMode,
 ) -> localsync_engine::Result<PullSummary> {
-    let server_session =
-        server
-            .session
-            .clone()
-            .ok_or_else(|| localsync_engine::EngineError::TransferState {
-                detail: "夹具尚未建连".to_owned(),
-            })?;
-    let client_session =
-        client
-            .session
-            .clone()
-            .ok_or_else(|| localsync_engine::EngineError::TransferState {
-                detail: "夹具尚未建连".to_owned(),
-            })?;
+    let server_session = session_of(server)?;
+    let client_session = session_of(client)?;
 
     let serve = server.engine.serve(&server_session);
     tokio::pin!(serve);
@@ -262,36 +277,110 @@ async fn run_sync(
 
     let (result, serve_done) = tokio::select! {
         result = &mut sync => (result, false),
-        result = &mut serve => {
-            // 服务端在同步完成前退出：把原因回传给测试。
-            let result = match result {
-                Ok(()) => Err(localsync_engine::EngineError::TransferState {
-                    detail: "服务端在同步完成前收到 Bye".to_owned(),
-                }),
-                Err(error) => Err(error),
-            };
-            (result, true)
-        }
+        result = &mut serve => (Err(server_ended(result)), true),
     };
-
-    // 让服务端收到 Bye 并退出，避免遗留循环；已经完成的 future 不能再 poll。
-    if !serve_done {
-        let _ = client_session
-            .send_message(&Msg::Bye(Bye {
-                reason: ByeReason::SessionEnd,
-            }))
-            .await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
-    } else {
-        // 服务端在协议中途退出时连接状态已不可继续使用；与真实断线一致，丢弃会话。
-        if let Some(session) = server.session.take() {
-            session.close();
-        }
-        if let Some(session) = client.session.take() {
-            session.close();
-        }
-    }
+    finish_sync(
+        &mut server.session,
+        &mut client.session,
+        &client_session,
+        serve,
+        serve_done,
+    )
+    .await;
     result
+}
+
+/// 同 [`run_sync`]，但执行走可取消入口（预演与执行分两步，中间不重扫）。
+async fn run_sync_cancellable(
+    server: &mut Peer,
+    client: &mut Peer,
+    mapping: MappingId,
+    mode: SyncMode,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(&PullProgress),
+) -> localsync_engine::Result<PullSummary> {
+    let server_session = session_of(server)?;
+    let client_session = session_of(client)?;
+
+    let serve = server.engine.serve(&server_session);
+    tokio::pin!(serve);
+
+    let prepared = tokio::select! {
+        result = client.engine.prepare_sync(&client_session, mapping, mode) => result?,
+        result = &mut serve => return Err(server_ended(result)),
+    };
+    // 夹具与 `run_sync` 的 confirm=true 等价：删除清单一律确认。
+    let _ = prepared.delete_preview();
+    let choices: HashMap<localsync_proto::PathKey, ConflictChoice> = HashMap::new();
+    let mut progress = |update: PullProgress| on_progress(&update);
+    let sync = client.engine.execute_sync_with_cancel(
+        &client_session,
+        prepared,
+        &choices,
+        None,
+        None,
+        cancel,
+        &mut progress,
+    );
+    tokio::pin!(sync);
+
+    let (result, serve_done) = tokio::select! {
+        result = &mut sync => (result, false),
+        result = &mut serve => (Err(server_ended(result)), true),
+    };
+    finish_sync(
+        &mut server.session,
+        &mut client.session,
+        &client_session,
+        serve,
+        serve_done,
+    )
+    .await;
+    result
+}
+
+fn session_of(peer: &Peer) -> localsync_engine::Result<Arc<Session>> {
+    peer.session
+        .clone()
+        .ok_or_else(|| localsync_engine::EngineError::TransferState {
+            detail: "夹具尚未建连".to_owned(),
+        })
+}
+
+/// 服务端在同步完成前退出：把原因回传给测试。
+fn server_ended(result: localsync_engine::Result<()>) -> localsync_engine::EngineError {
+    match result {
+        Ok(()) => localsync_engine::EngineError::TransferState {
+            detail: "服务端在同步完成前收到 Bye".to_owned(),
+        },
+        Err(error) => error,
+    }
+}
+
+/// 让服务端收到 Bye 并退出，避免遗留循环；已经完成的 future 不能再 poll。
+async fn finish_sync(
+    server_session: &mut Option<Arc<Session>>,
+    client_session_slot: &mut Option<Arc<Session>>,
+    client_session: &Session,
+    serve: std::pin::Pin<&mut impl std::future::Future<Output = localsync_engine::Result<()>>>,
+    serve_done: bool,
+) {
+    if serve_done {
+        // 服务端在协议中途退出时连接状态已不可继续使用；与真实断线一致，丢弃会话。
+        if let Some(session) = server_session.take() {
+            session.close();
+        }
+        if let Some(session) = client_session_slot.take() {
+            session.close();
+        }
+        return;
+    }
+    let _ = client_session
+        .send_message(&Msg::Bye(Bye {
+            reason: ByeReason::SessionEnd,
+        }))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
 }
 
 fn bind(name: &str, caps: Capabilities) -> PeerEndpoint {

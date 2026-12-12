@@ -159,13 +159,14 @@ Idle
                        Settled
 ```
 
-`Settled` 三态（与 `sync_log.status` 对应）：
+`Settled` 终局（与 `sync_log.status` 对应）：
 
 | 终局 | 判定 | `sync_log.status` |
 | --- | --- | --- |
 | `Consistent` | 严格：差异为零；宽松：源端有的本机都有且一致（仅本地项不计） | 1 |
 | `InconsistentPending(n)` | 存在 `n` 个 `KeepLocal` 待定项 | 2 |
-| `Failed(reason)` | 扫描失败、方向被占、用户取消、执行中断、校验不过 | 3 |
+| `Failed(reason)` | 扫描失败、方向被占、预演确认阶段取消、执行中断、校验不过 | 3 |
+| `Cancelled` | 执行期用户停止：已写入项保留，未进入 `Verify` | 3，`abort_reason = 用户取消` |
 
 **预演 / 执行拆分**：`Prepare`（全扫 → 取清单 → 分类 → 计划）与 `Execute`（G3 确认后执行 → 校验）拆成两次调用，中间状态是 `Prepared`。预演结果（待删清单、冲突清单、动作统计）通过事件交给 UI；G3 确认与逐路径冲突选择通过命令回来，等待期间不做任何用户数据写入。预演取清单时可带 `known_*` 走 `MANIFEST_SKIP`，缓存只在本进程内有效（规则见 `doc/Protocol.md`「清单」）。CLI 的 `sync_mapping` 内部等价于 `Prepare` → 确认 → `Execute`；`pull_mapping` 跳过 G3，只供测试与已自行确认的调用方。预演占用的严格方向（G2）在取消或执行结束时释放。
 
@@ -176,7 +177,8 @@ Idle
 失败与中断：
 
 - 执行中断（进程被杀、连接断）→ 重启后 `sync_log.status = 0` 的行补记为 `3 / interrupted`；
-- 已落盘的条目回滚依靠 `sync_state` 仍是上一代基线，下一轮重新判定；半成品文件由启动清理删除；
+- 执行期用户取消与中断走同一条恢复路径：只在下一次文件 / 帧边界停下，不回滚已写入项，当前文件的临时前缀保留供续传，跳过 `Verify`，终局 `Cancelled`（`sync_log.status = 3`，`abort_reason = 用户取消`）；严格方向租约与在途文件流在返回前收尾，会话仍可继续使用；
+- 已落盘的条目回滚依靠 `sync_state` 仍是上一代基线，下一轮重新判定；未完成的临时前缀保留在 `.localsync/tmp` 供续传（与断线一致），超过 30 天由下次执行清理；
 - **扫描失败在严格模式下直接 `Failed`**，不进入 `Execute`；宽松模式可继续执行拉取（无删除风险），但会话结论不得标为 `Consistent`。
 
 ## 七、不变量

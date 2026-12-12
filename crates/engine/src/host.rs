@@ -42,8 +42,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     Engine, EngineError, PreparedSync, PullProgress, PurgeSummary, Result, SyncTerminal,
-    discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id, purge_all_trash,
-    purge_trash_entries, restore_trash,
+    cancel::CancelToken, discovery_pump::DiscoveryPump, engine::ServeControl, generate_session_id,
+    purge_all_trash, purge_trash_entries, restore_trash,
 };
 
 /// 宿主的连接目标。
@@ -495,6 +495,8 @@ pub enum SyncTerminalView {
     Pending,
     /// 校验未通过。
     Inconsistent,
+    /// 执行期用户取消：已写入项保留，未做一致性校验。
+    Cancelled,
 }
 
 /// 一次同步的汇总。
@@ -950,6 +952,8 @@ const LISTING_NOTICE_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 竞争窗口到期、本机出站仍在拨号时的一次短宽限；避免为一条不会被接受的
 /// 出站连接等满 10 秒，同时给即将到达的拨号结果留出调度时间。
 const PAIR_DIAL_GRACE: Duration = Duration::from_millis(300);
+/// 执行期用户取消写入 `sync_log.abort_reason` 的固定文案（`doc/StateMachine.md`）。
+const SYNC_CANCELLED_REASON: &str = "用户取消";
 
 struct Host {
     endpoint: Arc<PeerEndpoint>,
@@ -1643,7 +1647,12 @@ impl Host {
                 Wake::Command(Some(HostCommand::SyncExecute {
                     choices,
                     default_choice,
-                })) => self.execute(session, choices, default_choice).await,
+                })) => {
+                    // 执行期间到达的断开 / 关闭命令由 `execute` 取消并回报。
+                    if let Some(stop) = self.execute(session, choices, default_choice).await {
+                        return self.finish_stop(session, stop).await;
+                    }
+                }
                 Wake::Command(Some(HostCommand::SyncCancel)) => {
                     if let Some(prepared) = self.prepared.take() {
                         self.engine.cancel_sync(&prepared);
@@ -1918,15 +1927,17 @@ impl Host {
         }
     }
 
+    /// 执行最近一次预演。返回 `Some(stop)` 表示执行期间收到了断开 / 关闭命令，
+    /// 取消已经完成收尾，调用方按该终态结束会话。
     async fn execute(
         &mut self,
         session: &Session,
         choices: Vec<(PathKey, ConflictChoice)>,
         default_choice: Option<ConflictChoice>,
-    ) {
+    ) -> Option<SessionStop> {
         let Some(prepared) = self.prepared.take() else {
             self.error_detail("没有可执行的预演结果；请先预演");
-            return;
+            return None;
         };
         let mapping_id = prepared.mapping_id;
         let mode = prepared.mode;
@@ -1938,7 +1949,7 @@ impl Host {
                 Err(error) => {
                     self.engine.cancel_sync(&prepared);
                     self.error(&error);
-                    return;
+                    return None;
                 }
             },
             *session.peer_device_id().as_bytes(),
@@ -1950,7 +1961,7 @@ impl Host {
             Err(error) => {
                 self.engine.cancel_sync(&prepared);
                 self.error(&error);
-                return;
+                return None;
             }
         };
 
@@ -1969,41 +1980,89 @@ impl Host {
                 bytes_total: update.bytes_total,
             }));
         };
-        let result = self
-            .engine
-            .execute_sync(
+        // 执行期间仍要轮询命令：否则取消 / 断开 / 关闭会排到整轮传输之后
+        // （见 M7ai）。这类命令只置位取消令牌，future 自始至终不 drop——中途
+        // 丢弃会泄漏严格方向租约，并让对端继续发送没人读取的文件流。
+        let cancel = CancelToken::new();
+        let wake_cancel = cancel.clone();
+        let (result, stop) = {
+            let future = self.engine.execute_sync_with_cancel(
                 session,
                 prepared,
                 &choices,
                 default_choice,
                 Some(log_id),
+                &cancel,
                 &mut progress,
-            )
-            .await;
+            );
+            tokio::pin!(future);
+            let mut shutdown = false;
+            let mut disconnect = false;
+            let result = loop {
+                tokio::select! {
+                    // 命令优先：已排队的取消不能先让引擎再推一轮。
+                    biased;
+                    command = self.commands.recv() => match command {
+                        Some(HostCommand::SyncCancel) => wake_cancel.cancel(),
+                        Some(HostCommand::Disconnect) => {
+                            wake_cancel.cancel();
+                            disconnect = true;
+                        }
+                        Some(HostCommand::Shutdown) => {
+                            wake_cancel.cancel();
+                            shutdown = true;
+                        }
+                        // 通道关闭 = 宿主句柄已丢弃，按关闭处理。
+                        None => {
+                            wake_cancel.cancel();
+                            shutdown = true;
+                        }
+                        Some(other) => self.deferred.push_back(other),
+                    },
+                    result = &mut future => break result,
+                }
+            };
+            // 关闭优先于断开：两者都在执行期到达时，必须让宿主真正退出，
+            // 否则 `HostHandle::drop` 会卡在 join 上。
+            let stop = if shutdown {
+                Some(SessionStop::Shutdown)
+            } else if disconnect {
+                Some(SessionStop::Disconnect)
+            } else {
+                None
+            };
+            (result, stop)
+        };
 
         match result {
             Ok(summary) => {
                 let finished_at = self.engine.now_ms();
-                let status = match summary.terminal {
-                    SyncTerminal::Consistent => SyncStatus::Consistent,
-                    SyncTerminal::Pending => SyncStatus::Pending,
-                    SyncTerminal::Inconsistent => SyncStatus::Failed,
-                };
-                let reason = match summary.terminal {
-                    SyncTerminal::Inconsistent => {
-                        Some(format!("一致性校验仍有 {} 项差异", summary.verify_diff))
+                // 取消不是失败：落 `Failed` + 可读原因（与 `doc/StateMachine.md`
+                // 「用户取消 → Failed(Cancelled)」一致），但不走到 `Error` 事件。
+                let cancelled = summary.terminal == SyncTerminal::Cancelled;
+                let (status, reason) = match summary.terminal {
+                    SyncTerminal::Consistent => (SyncStatus::Consistent, None),
+                    SyncTerminal::Pending => (SyncStatus::Pending, None),
+                    SyncTerminal::Inconsistent => (
+                        SyncStatus::Failed,
+                        Some(format!("一致性校验仍有 {} 项差异", summary.verify_diff)),
+                    ),
+                    SyncTerminal::Cancelled => {
+                        (SyncStatus::Failed, Some(SYNC_CANCELLED_REASON.to_owned()))
                     }
-                    _ => None,
                 };
+                // 取消没有进入校验，`verify_diff` 不能写成 0 冒充已核对。
+                let verify_diff = (!cancelled).then_some(summary.verify_diff);
                 let _ = self.engine.store_mut().finish_sync(
                     log_id,
                     status,
-                    Some(summary.verify_diff),
+                    verify_diff,
                     reason.as_deref(),
                     finished_at,
                 );
                 self.emit(HostEvent::Finished(summary_view(mapping_id, &summary)));
                 self.emit_mappings();
+                // 取消 / 中途完成都可能已经产生回收站条目（覆盖 / 严格删除）。
                 self.emit_trash_count();
             }
             Err(error) => {
@@ -2020,6 +2079,7 @@ impl Host {
                 self.emit_trash_count();
             }
         }
+        stop
     }
 
     // ------------------------------------------------------------------
@@ -3126,6 +3186,7 @@ fn summary_view(mapping_id: MappingId, summary: &crate::PullSummary) -> SyncSumm
             SyncTerminal::Consistent => SyncTerminalView::Consistent,
             SyncTerminal::Pending => SyncTerminalView::Pending,
             SyncTerminal::Inconsistent => SyncTerminalView::Inconsistent,
+            SyncTerminal::Cancelled => SyncTerminalView::Cancelled,
         },
         compare: summary.compare,
         pulled_files: summary.pulled_files,

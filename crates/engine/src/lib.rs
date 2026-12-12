@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod cancel;
 mod clock;
 mod discovery_pump;
 mod durability;
@@ -32,6 +33,7 @@ mod manifest;
 mod receiver;
 mod transfer;
 
+pub use cancel::CancelToken;
 pub use clock::{Clock, SharedClock, SystemClock, system_clock};
 pub use engine::{Engine, ManifestOutcome, generate_mapping_id, generate_session_id};
 pub use error::{EngineError, ManifestSourceError, Result};

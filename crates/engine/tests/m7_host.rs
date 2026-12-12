@@ -17,6 +17,7 @@ use localsync_engine::{
     MappingView, PreviewClass, SyncTerminalView, TrashStateView,
 };
 use localsync_proto::{Bye, ByeReason, Msg, PeerName, SyncMode};
+use localsync_store::{Store, SyncStatus};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2572,6 +2573,137 @@ async fn mappings_notice_is_gated_by_capability() {
     session.close();
     drop(b);
     for dir in [&a_data, &b_data, &b_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// M7ai：执行期取消走命令通道，停在写入之前；日志记 `Failed + 用户取消`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cancelling_execution_stops_before_writes_and_logs_cancelled() {
+    let a_data = temp_dir("cancel-data-a");
+    let b_data = temp_dir("cancel-data-b");
+    let a_root = temp_dir("cancel-root-a");
+    let b_root = temp_dir("cancel-root-b");
+
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    let a_addr = a.listen_addr();
+    connect(&mut b, a_addr).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    fs::write(a_root.join("remote.txt"), b"from source").unwrap();
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
+    });
+    wait_for(&mut b, "B 的预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+
+    // 执行先入队、取消紧随其后：宿主在执行期轮询命令时先看到取消，
+    // 因此取消发生在任何文件写入之前，结果确定。
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    b.send(HostCommand::SyncCancel);
+    let event = wait_for(&mut b, "取消后的终局", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.terminal, SyncTerminalView::Cancelled);
+    assert_eq!(summary.pulled_files, 0);
+    assert_eq!(summary.verify_diff, 0, "取消不做一致性校验");
+    assert!(
+        !b_root.join("remote.txt").exists(),
+        "取消后目标目录不得出现新文件"
+    );
+    assert!(
+        !b_root.join(".localsync").exists(),
+        "取消发生在写入之前，不应创建排除区"
+    );
+
+    // 退出流程：执行中收到 `Shutdown` 也要先取消并退出，不能卡在 join 上。
+    fs::write(a_root.join("remote2.txt"), b"from source again").unwrap();
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
+    });
+    wait_for(&mut b, "B 的第二次预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    b.send(HostCommand::Shutdown);
+    wait_for(&mut b, "宿主停止", |event| {
+        matches!(event, HostEvent::Shutdown)
+    })
+    .await;
+    assert!(
+        !b_root.join("remote2.txt").exists(),
+        "关闭宿主也要先取消，不得先写入"
+    );
+
+    drop(b);
+    drop(a);
+    let store = Store::open(b_data.join("localsync.db")).unwrap();
+    let log = store
+        .latest_sync_log(mapping_id)
+        .unwrap()
+        .expect("取消也应留下同步日志");
+    assert_eq!(log.status, SyncStatus::Failed);
+    assert_eq!(log.abort_reason.as_deref(), Some("用户取消"));
+    assert_eq!(log.pulled_files, 0);
+
+    for dir in [&a_data, &b_data, &a_root, &b_root] {
         let _ = fs::remove_dir_all(dir);
     }
 }

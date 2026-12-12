@@ -33,7 +33,7 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 - `a` 是映射创建端 / 默认源端，`b` 是接受端 / 默认目标端；`sync_b_to_a` 走反向；
 - 两端都用内存 SQLite 信任库，把对端登记为 `Trusted`；不依赖磁盘数据目录；
 - 根目录是 `TempDir`，`Drop` 时清理；测试不得引用仓库外路径；
-- 会话由真实 QUIC 握手建立；`sync_*` 用 `select!` 同时驱动服务端 `serve` 与客户端 `sync_mapping`，不把引擎移出夹具；
+- 会话由真实 QUIC 握手建立；`sync_*` 用 `select!` 同时驱动服务端 `serve` 与客户端 `sync_mapping`，不把引擎移出夹具；`sync_a_to_b_cancellable` 走 `prepare_sync` + `execute_sync_with_cancel`，测试在进度回调里触发取消，用于验证执行期停止；
 - 需要脚本化服务端（恶意清单、非正常协议流）时，直接拿 `fixture.a.session` 收发消息，不要启动 `serve`。
 
 ## 三、可控时钟
