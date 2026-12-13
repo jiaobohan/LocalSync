@@ -33,6 +33,11 @@ export global Theme {
     out property <brush> danger-soft: Palette.color-scheme == ColorScheme.dark ? #3a1615 : #fdecea;
     out property <brush> danger-foreground: Palette.color-scheme == ColorScheme.dark ? #2a0a08 : #ffffff;
     out property <brush> scrim: Palette.color-scheme == ColorScheme.dark ? #000000a6 : #00000066;
+    /// 底部动作面板的轻遮罩；比对话框 scrim 更淡。
+    out property <brush> scrim-menu: #00000040;
+    /// 浮动选择条与提示卡的投影。
+    out property <brush> shadow-soft: #0000001f;
+    out property <brush> shadow-card: #00000026;
 
     // ---- 间距：4 / 8 / 12 / 16 / 24 / 32 ---------------------------
     out property <length> space-2xs: 2px;
@@ -49,7 +54,9 @@ export global Theme {
     out property <length> radius-xl: 20px;
     out property <length> radius-pill: 999px;
 
-    // ---- 字号：12 / 13 / 14 / 16 / 20 / 24 / 28 / 44 ----------------
+    // ---- 字号：10 / 11 / 12 / 13 / 14 / 16 / 20 / 24 / 28 / 44 --------
+    out property <length> font-micro: 10px;
+    out property <length> font-meta: 11px;
     out property <length> font-caption: 12px;
     out property <length> font-small: 13px;
     out property <length> font-body: 14px;

@@ -155,7 +155,11 @@ export component AppButton inherits Rectangle {
 
     if focus.has-focus && root.enabled : Rectangle {
         border-width: 2px;
-        border-color: Theme.accent;
+        // 实心主按钮 / 危险按钮的底色与强调色接近，焦点环改用按钮文字色，
+        // 保证 Tab 到「添加设备」「配对」等按钮时可见。
+        border-color: root.primary ? Theme.accent-foreground
+            : root.danger ? Theme.danger-foreground
+            : Theme.accent;
         border-radius: root.border-radius;
         background: transparent;
     }
@@ -323,7 +327,7 @@ export component NavTab inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     text: root.badge;
-                    font-size: 10px;
+                    font-size: Theme.font-micro;
                     font-weight: 700;
                     color: Theme.accent-foreground;
                     horizontal-alignment: center;

@@ -131,6 +131,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_status("正在等待宿主就绪……".into());
 
     wire_callbacks(&window, &host, &state, &models);
+    wire_close_request(&window, &state);
 
     // 桌面窗口在 run() 前先显示，以便立即设置原生标题栏；
     // Android 的窗口由 android-activity 在事件循环中创建。
@@ -2158,6 +2159,29 @@ fn wire_callbacks(
 fn quit_now(window: &MainWindow) {
     let _ = window.hide();
     let _ = slint::quit_event_loop();
+}
+
+/// 原生标题栏关闭与界面内退出走同一判定：同步 / 预演中先弹确认，
+/// 其余状态直接退出。`KeepWindowShown` 会拦下窗口管理器的关闭请求。
+fn wire_close_request(window: &MainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = window.as_weak();
+    let state = Rc::clone(state);
+    window.window().on_close_requested(move || {
+        let Some(window) = weak.upgrade() else {
+            return slint::CloseRequestResponse::HideWindow;
+        };
+        let busy = {
+            let state = state.borrow();
+            state.syncing || state.previewing
+        };
+        if busy {
+            window.set_quit_confirm_open(true);
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            quit_now(&window);
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
 }
 
 fn default_picker_start(window: &MainWindow) -> PathBuf {
@@ -6837,13 +6861,39 @@ mod tests {
         press_key(window, slint::platform::Key::Escape);
     }
 
-    /// 无原生窗口（测试后端 / 窗口尚未创建）时标题栏同步必须是空操作。
+    /// 原生窗口没有“测试后端”句柄时标题栏同步必须是空操作。
     #[test]
     fn title_bar_sync_is_a_no_op_without_native_window() {
         init_headless_backend();
         let window = MainWindow::new().unwrap();
         sync_title_bar(&window, true);
         sync_title_bar(&window, false);
+    }
+
+    /// 原生标题栏关闭不能绕过退出确认：同步或预演进行中先拦下关闭请求，
+    /// 由退出确认框决定是否真正退出。
+    #[test]
+    fn native_close_confirms_while_sync_or_preview_is_running() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        let state = Rc::new(RefCell::new(UiState::default()));
+        wire_close_request(&window, &state);
+        show_sized(&window, 900.0, 600.0);
+        let _ = window.window().take_snapshot();
+
+        state.borrow_mut().syncing = true;
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert!(window.get_quit_confirm_open(), "同步中关闭原生窗口应先确认");
+
+        window.set_quit_confirm_open(false);
+        state.borrow_mut().syncing = false;
+        state.borrow_mut().previewing = true;
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert!(window.get_quit_confirm_open(), "预演中关闭原生窗口应先确认");
     }
 
     /// 自定义对话框按 Esc 关闭；提交 / 配对进行中不响应，避免中途丢失状态。
@@ -7953,6 +8003,28 @@ mod tests {
         assert_eq!(harness.state.pending_auto_connect, Some(fallback));
     }
 
+    /// 授权撤销是可解释状态：目录仍可见，但不能再预演 / 浏览，
+    /// 界面给出“已暂停”和撤销原因，而不是空列表或裸错误码。
+    #[test]
+    fn revoked_mapping_is_paused_and_blocks_preview() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let revoked = mapping(0x03, 0xab, false, true, true, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![revoked.clone()]));
+        harness.apply(connected_event(0xab, "laptop"));
+        harness.select(revoked.mapping_id);
+
+        assert!(harness.window.get_selected_revoked());
+        assert_eq!(harness.window.get_selected_state(), "已暂停");
+        assert!(!harness.window.get_selected_ready());
+        assert!(
+            !harness.window.get_selected_can_preview(),
+            "授权撤销后不能再发起预演"
+        );
+    }
+
     #[test]
     fn mapping_rows_label_state_origin_and_selection() {
         let peer = DeviceId::from_bytes([0xab; 32]);
@@ -8816,6 +8888,54 @@ mod tests {
                 "页签 {tab} 的方向键顺序不对"
             );
         }
+    }
+
+    /// 主按钮（实心强调色）获得键盘焦点时必须有可见焦点环；
+    /// 焦点环与填充同色时 Tab 到页头「添加设备」会看不到当前位置。
+    #[test]
+    fn focused_primary_button_draws_a_visible_ring() {
+        init_headless_backend();
+        let h = Harness::new();
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+
+        let is_accent = |pixel: &image::Rgba<u8>| {
+            let [r, g, b, _] = pixel.0;
+            r < 60 && (60..160).contains(&g) && b < 140
+        };
+        let unfocused = h.render(900.0, 600.0);
+        let mut left = u32::MAX;
+        let mut right = 0;
+        let mut top = u32::MAX;
+        for y in 20..90 {
+            for x in 650..890 {
+                if is_accent(unfocused.get_pixel(x, y)) {
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                }
+            }
+        }
+        assert!(right > left, "未找到页头主按钮");
+        let center_x = left.midpoint(right);
+        assert!(
+            is_accent(unfocused.get_pixel(center_x, top)),
+            "主按钮未聚焦时顶部应为强调色填充"
+        );
+
+        // Tab 顺序：导航三项 → 会话卡片 → 退出 → 添加设备；
+        // 逐次渲染，找到焦点环覆盖按钮上边缘的那一帧。
+        let mut ring_visible = false;
+        for _ in 0..8 {
+            press_key(&h.window, slint::platform::Key::Tab);
+            let focused = h.render(900.0, 600.0);
+            let [r, g, b, _] = focused.get_pixel(center_x, top).0;
+            if r > 248 && g > 248 && b > 248 {
+                ring_visible = true;
+                break;
+            }
+        }
+        assert!(ring_visible, "主按钮获得焦点后应绘制与强调色不同的焦点环");
     }
 
     /// 侧边导航宽度跟随布局断点：桌面展开、窄窗口收成图标栏、移动端不渲染。
@@ -10581,6 +10701,57 @@ mod tests {
         assert_eq!(harness.window.get_summary_tone(), 1);
         assert!(harness.models.summary_stats.row_count() >= 1);
         assert!(!harness.window.get_can_execute());
+    }
+
+    /// 「校验失败」是可读终局：标题、状态行与统计都要说明差异数，
+    /// 不能只留在底层错误码 / 完成态里。
+    #[test]
+    fn verification_failure_summary_names_the_difference_count() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Strict);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.apply(connected_event(0xab, "laptop"));
+
+        harness.apply(HostEvent::Finished(localsync_engine::SyncSummaryView {
+            mapping_id: ready.mapping_id,
+            terminal: SyncTerminalView::Inconsistent,
+            compare: CompareMode::Hash,
+            pulled_files: 3,
+            pulled_bytes: 2048,
+            resumed_files: 0,
+            created_dirs: 0,
+            retained_local: 0,
+            deleted_files: 0,
+            deleted_dirs: 0,
+            deleted_bytes: 0,
+            archived_conflicts: 0,
+            conflicts_resolved: 0,
+            pending: 0,
+            collisions: 0,
+            verify_diff: 2,
+        }));
+
+        assert_eq!(harness.window.get_summary_title(), "同步完成 · 校验未通过");
+        assert_eq!(harness.window.get_summary_tone(), 3);
+        assert_eq!(
+            harness.window.get_status(),
+            "同步结束：校验未通过",
+            "状态行不能把校验失败写成成功"
+        );
+        assert!(
+            harness
+                .window
+                .get_summary_subtitle()
+                .contains("校验有 2 处差异"),
+            "终局副标题应给出差异数：{}",
+            harness.window.get_summary_subtitle()
+        );
+        assert!(
+            harness.window.get_summary_text().contains("校验差异"),
+            "统计区应包含校验差异"
+        );
     }
 
     /// M7ai：同步中提供「停止同步」，点击触发回调；取消终局写成「已停止」，
