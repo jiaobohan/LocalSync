@@ -16,7 +16,7 @@ use std::{
 use localsync_engine::{Engine, EngineError, ManifestOutcome};
 use localsync_identity::Identity;
 use localsync_platform as platform;
-use localsync_proto::{Bye, ByeReason, Capabilities, DeviceId, Msg, PeerName, SyncMode};
+use localsync_proto::{Bye, ByeReason, Capabilities, DeviceId, Msg, PathStyle, PeerName, SyncMode};
 use localsync_store::{NewDevice, Store, TrustState};
 use localsync_transport::PeerEndpoint;
 
@@ -86,6 +86,10 @@ fn engine_for(peer: DeviceId) -> Engine {
 }
 
 fn engine_with_peers(peers: &[DeviceId]) -> Engine {
+    engine_with_peers_and_style(peers, platform::path_style())
+}
+
+fn engine_with_peers_and_style(peers: &[DeviceId], style: PathStyle) -> Engine {
     let mut store = Store::open_in_memory().unwrap();
     for peer in peers {
         store
@@ -98,7 +102,7 @@ fn engine_with_peers(peers: &[DeviceId]) -> Engine {
             })
             .unwrap();
     }
-    Engine::with_scanning(store, capabilities(), platform::path_style())
+    Engine::with_scanning(store, capabilities(), style)
 }
 
 fn encoded(path: &Path) -> Vec<u8> {
@@ -288,6 +292,10 @@ fn local_plan_uses_scan_snapshot_and_baselines() {
 
 /// 折叠碰撞必须保留在清单里并由计划整键跳过：严格模式不能把碰撞键当成
 /// "本机独有"删除（对端镜像同理，源端清单里能看到两条）。
+///
+/// 碰撞由归一化键风格决定，与文件系统是否允许两个路径共存无关：Debian 的
+/// `Sensitive` 风格下 `A.txt` / `a.txt` 是两个不同条目，因此这里显式按
+/// Windows / Android 的 `Insensitive` 风格构造输入，跨平台覆盖同一条判定。
 #[test]
 fn case_collision_is_kept_in_manifest_and_skipped_by_plan() {
     let dir = TempDir::new("collision");
@@ -304,7 +312,7 @@ fn case_collision_is_kept_in_manifest_and_skipped_by_plan() {
     }
 
     let peer = DeviceId::from_bytes([2; 32]);
-    let mut engine = engine_for(peer);
+    let mut engine = engine_with_peers_and_style(&[peer], PathStyle::Insensitive);
     let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
     let snapshot = engine.refresh_local(mapping.mapping_id).unwrap();
     assert_eq!(snapshot.collisions, 1, "扫描必须报告碰撞");

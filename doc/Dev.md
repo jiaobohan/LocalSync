@@ -150,7 +150,10 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-12 | workspace | 通过 | 通过 | 532 passed / 0 failed / 6 ignored | 通过 |
+| 2026-12-13 | workspace | 通过 | 通过 | 530 passed / 0 failed / 6 ignored | 通过 |
+
+- 本次在 Linux x86_64（rustc 1.100.0）执行；Windows 宿主多 2 个 `cfg(windows)` 用例，计数为 532；
+- 用例修复：`m4_scanning::case_collision_is_kept_in_manifest_and_skipped_by_plan` 原先假设 Debian 也折叠大小写，改为显式用 `PathStyle::Insensitive` 构造碰撞输入，两条平台分支共用同一条判定；
 
 - UI 包单独计数：115 passed / 0 ignored；Android arm64 `cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui` 通过（需 `ANDROID_JAR` 指向已装 platform）；
 - 其余 ignored 含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效、2 个 mDNS 突发离线（含子进程 helper，需多播回环）与 2 个吞吐基准；
