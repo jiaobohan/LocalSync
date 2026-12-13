@@ -123,7 +123,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 | 里程碑 | 最近验收 | workspace 测试 | 代表性用例 |
 | --- | --- | --- | --- |
-| M7 | 2026-12-12（M7aj） | 532 passed / 0 failed / 6 ignored | `android_back_closes_custom_dialogs_like_escape`、`cancelling_execution_stops_before_writes_and_logs_cancelled`、`cancel_mid_file_keeps_resumable_prefix_and_releases_strict_lease`、`mobile_bottom_nav_tabs_split_bar_evenly` |
+| M7 | 2026-12-13（UI 预演门禁修复） | 531 passed / 0 failed / 6 ignored | `clearing_preview_restores_preview_gate_for_selected_mapping`、`android_back_closes_custom_dialogs_like_escape`、`cancelling_execution_stops_before_writes_and_logs_cancelled`、`mobile_bottom_nav_tabs_split_bar_evenly` |
 | M8 | 2026-12-12（M8b） | 520 passed / 0 failed / 6 ignored | `trash_mobile_sections_group_rows_and_counts`、`trash_mobile_header_stays_compact_and_selection_bar_is_fixed`、`purge_trash_removes_selected_copy_and_index_only` |
 
 M0–M6 的逐轮验收记录在各自提交说明中；M7 / M8 完成新切片后更新对应行，进入新的里程碑时才新增行。表中每一行对应当轮 `fmt` / `clippy` / `test` / `build` 四条门禁全绿；Android arm64 check 单独执行。
