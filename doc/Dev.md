@@ -150,12 +150,11 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-13 | workspace | 通过 | 通过 | 531 passed / 0 failed / 6 ignored | 通过 |
+| 2026-12-13 | workspace | 通过 | 通过 | 537 passed / 0 failed / 6 ignored（Windows） | 通过 |
 
-- 本次在 Linux x86_64（rustc 1.100.0）执行；Windows 宿主多 2 个 `cfg(windows)` 用例，计数为 533；
-- 用例修复：`ui::clearing_preview_restores_preview_gate_for_selected_mapping`，覆盖预演期间映射刷新关闭「检查变化」门禁、预演结果到达后仍关闭、清空预演后恢复；
-
-- UI 包单独计数：116 passed / 0 ignored；Android arm64 `cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui` 通过（需 `ANDROID_JAR` 指向已装 platform）；
+- 本次在 Windows 11（rustc 1.99.1）执行；Linux 宿主少 2 个 `cfg(windows)` 用例，按同一用例集预计 535，Debian 侧需复跑确认；
+- 新增用例：`ui::native_close_confirms_while_sync_or_preview_is_running`、`ui::focused_primary_button_draws_a_visible_ring`、`ui::verification_failure_summary_names_the_difference_count`、`ui::revoked_mapping_is_paused_and_blocks_preview`；预演门禁沿用 `ui::clearing_preview_restores_preview_gate_for_selected_mapping`；
+- UI 包单独计数：120 passed / 0 ignored；Android arm64 `cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui` 通过（需 `ANDROID_JAR` / `ANDROID_D8_JAR` 指向已装 SDK）；
 - 其余 ignored 含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效、2 个 mDNS 突发离线（含子进程 helper，需多播回环）与 2 个吞吐基准；
 - **证据是命令 + 用例名，不是产物**：仓库不保存截图，验收不依赖图片产物。
 
