@@ -86,7 +86,7 @@ cd notify-app
 
 ## 验证结果（2026-12-04）
 
-设备：vivo V2352A，Android 16 / API 36 / arm64-v8a / 页大小 4096 / SELinux Enforcing。
+设备：Android 16 真机（API 36 / arm64-v8a / 页大小 4096 / SELinux Enforcing）。
 全部通过：Slint 启动、中文渲染、中文 IME、mtime 纳秒级保留、全文件权限、跨进程 inotify、
 1000 子目录监听（建立 2452 ms）、16 KB ELF 对齐（4×0x4000）、通知与 dataSync 前台服务。
 逐项证据与边界见 `doc/Roadmap.md` T1 与 `doc/Dev.md`「T1 真机验收」。

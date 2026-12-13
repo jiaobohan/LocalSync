@@ -93,7 +93,7 @@
 
 ## 三、技术路线
 
-选型见 `AGENTS.md`「技术栈」；关键实现决策如下：
+选型与版本见 `Cargo.toml`；关键实现决策如下：
 
 - **quinn**：两端同时具备 client / server 能力；设备 ID 小者为 client；交通参数集中在 `transport::Tuning`；0-RTT early data 不启用（局域网 RTT < 1 ms，先做 PSK 会话恢复）；
 - **mdns-sd**：服务 `_localsync._udp.local.`；TXT 只放协议版本、设备 ID 指纹前缀、端口，不放路径；SRV/A 广告用短 TTL，正常退出先发 goodbye；Android 需 `MulticastLock`，接口变化后重新注册；
@@ -136,7 +136,7 @@
 
 ## 四、平台要点
 
-**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），**不分发 Google Play**（自签名 APK / F-Droid）。理由：SAF 做不到同目录原子替换与 mtime 保留，也会丢掉文件监听，直接违背 `fs` 契约与一致性校验；而发布门槛只要求 APK。同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。若将来需要 Play 渠道，SAF 作为**降级后端**单独立项，不改变核心架构。
+**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
 
 **Windows**：安装器预置防火墙规则；保留名、ADS、大小写不敏感、长路径；原子替换用 `ReplaceFileW` / `MoveFileExW(REPLACE_EXISTING)`（`fs::rename` 在目标存在时失败）；二期接 USN。
 

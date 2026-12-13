@@ -40,11 +40,11 @@ cargo apk build --lib    # → tools/t1-spike/target/debug/apk/localsync-t1.apk
 
 ## 二、仓库结构
 
-分层、依赖方向与 crate 职责的唯一来源是 `AGENTS.md`「分层与依赖方向」。本文件只记构建事实：`ui` 通过 `HostHandle` 的命令 / 事件通道与引擎交互，不直接触达领域层；`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
+分层、依赖方向与 crate 职责的唯一来源是 `AGENTS.md`「分层与模块边界」。本文件只记构建事实：`ui` 通过 `HostHandle` 的命令 / 事件通道与引擎交互，不直接触达领域层；`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
 
 ## 三、门禁命令
 
-四条全绿才算完成一次修改：
+改动代码时先跑与改动范围相关的定向检查；合并 / 里程碑前四条全绿，纯文档改动不跑 Rust 门禁：
 
 ```bash
 cargo fmt --all -- --check
@@ -72,7 +72,7 @@ cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs
 | goodbye 时效 | `cargo test -p localsync-discovery --offline stop_goodbye -- --ignored` |
 | 突发离线（约 30 s） | `cargo test -p localsync-discovery --test abrupt_offline --offline -- --ignored --nocapture` |
 
-吞吐基准见「吞吐基准（不进四条门禁）」，Android NDK 检查见「Android 构建」。
+`ignored` 用例只在上表维护，新增 / 删除时更新表，不记录数量。吞吐基准见「吞吐基准（不进四条门禁）」，Android NDK 检查见「Android 构建」。
 
 ### 吞吐基准（不进四条门禁）
 
@@ -144,19 +144,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址） | v1 只承诺 IPv4 局域网；IPv6-only 网络二期评估 |
 | Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`；全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |
 
-## 七、最近门禁结果
+## 七、门禁结果
 
-只保留最近一次全量门禁；历史结果在提交说明里，出现回归时重跑并覆盖下表。
-
-| 日期 | 范围 | fmt | clippy `-D warnings` | test | build `--all-targets` |
-| --- | --- | --- | --- | --- | --- |
-| 2026-12-13 | workspace | 通过 | 通过 | 537 passed / 0 failed / 6 ignored（Windows） | 通过 |
-
-- 本次在 Windows 11（rustc 1.99.1）执行；Linux 宿主少 2 个 `cfg(windows)` 用例，按同一用例集预计 535，Debian 侧需复跑确认；
-- 新增用例：`ui::native_close_confirms_while_sync_or_preview_is_running`、`ui::focused_primary_button_draws_a_visible_ring`、`ui::verification_failure_summary_names_the_difference_count`、`ui::revoked_mapping_is_paused_and_blocks_preview`；预演门禁沿用 `ui::clearing_preview_restores_preview_gate_for_selected_mapping`；
-- UI 包单独计数：120 passed / 0 ignored；Android arm64 `cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui` 通过（需 `ANDROID_JAR` / `ANDROID_D8_JAR` 指向已装 SDK）；
-- 其余 ignored 含 1 个 1 GiB 传输手工验收、1 个 mDNS goodbye 时效、2 个 mDNS 突发离线（含子进程 helper，需多播回环）与 2 个吞吐基准；
-- **证据是命令 + 用例名，不是产物**：仓库不保存截图，验收不依赖图片产物。
+门禁命令只在本文件第三节定义；执行结果不落文档，以本地输出为准。`ignored` 用例只在「定向回归」维护，里程碑验收结论（日期 + 结论 + 未关闭项）写 `doc/Roadmap.md`。
 
 ## 八、真机验收项
 

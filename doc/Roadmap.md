@@ -1,6 +1,6 @@
 # 项目路标
 
-本文件只记录里程碑状态、退出标准、验收证据、决策与风险。功能语义见 `doc/Design.md`，协议、差异、持久化分别见 `doc/Protocol.md`、`doc/StateMachine.md`、`doc/Database.md`；历史逐轮结果见提交说明。
+本文件只记录里程碑状态、退出标准、验收结论、决策与风险。功能语义见 `doc/Design.md`，协议、差异、持久化分别见 `doc/Protocol.md`、`doc/StateMachine.md`、`doc/Database.md`；逐轮结果不做文档记录，变更原因见提交说明。
 
 ## 一、总览
 
@@ -22,8 +22,8 @@
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 已完成（2026-12-04） |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 已完成（2026-12-04） |
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 已完成（2026-12-04） |
-| M7 | 桌面 UI | Slint 三平台构建与界面 | L | 进行中（2026-12-07） |
-| M8 | Android | 胶水层、前台服务、存储模型 | L | 进行中（2026-12-06） |
+| M7 | 桌面 UI | Slint 三平台构建与界面 | L | 进行中；最近验收 2026-12-13（M7f 通过，剩余 M7w） |
+| M8 | Android | 胶水层、前台服务、存储模型 | L | 进行中；最近验收 2026-12-12（M8b 布局回归完成） |
 | M9 | 发布准备 | 许可、打包、文档 | S | 未开始 |
 
 规模为数量级估算（S ≈ 数天，M ≈ 1–2 周，L ≈ 数周），用于排序而非承诺。
@@ -50,7 +50,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 ### M5 性能基线（2026-12-10）
 
-命令与用法见 `doc/Dev.md`「门禁命令」的吞吐基准；`--release`，同机交替跑 3–5 轮取中位。本机（Windows / NTFS，进程内回环）：
+命令与用法见 `doc/Dev.md`「门禁命令」的吞吐基准；`--release`，同机交替跑 3–5 轮取中位。本节是一次性专项基线，不随提交更新，只有重做性能专项时才覆盖数值。本机（Windows / NTFS，进程内回环）：
 
 | 场景 | 本轮开始前 | 本轮之后 | 结论 |
 | --- | --- | --- | --- |
@@ -90,7 +90,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 **阻塞项（M7 不能标为完成）**：
 
-1. **已知功能缺口**：Android 无对话框时的返回键仍交回系统退出，不走退出确认；应用图标缺失留到 M9；解除配对 / 自动重连 / 历史记录本轮不做；窄窗口导航文字只靠 Tooltip；会话中或本机正在配对其他设备时，配对请求回 `Busy`；宽松模式下双方同时发起同步未做协议级仲裁（严格模式由 G2 处理）；极端丢包下同时发起仍可能各选一条连接，重试即可；
+1. **已知功能缺口**：Android 无对话框时的返回键仍交回系统退出，不走退出确认；应用图标缺失留到 M9；窄窗口导航文字只靠 Tooltip；会话中或本机正在配对其他设备时，配对请求回 `Busy`；宽松模式下双方同时发起同步未做协议级仲裁（严格模式由 G2 处理）；极端丢包下同时发起仍可能各选一条连接，重试即可；
 2. **M7w 三端运行时复测**：`mdns-sd` 0.22.1 在 Windows / Debian / Android 真实局域网、多网卡与 Android `MulticastLock` 下的行为；M1 证据基于 0.13.11。
 
 ### M8 Android（L，进行中：2026-12-06）
@@ -116,24 +116,13 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 **退出标准**：三端安装包可装可跑，许可合规。
 
-### 当前验收证据
-
-证据 = 可复现命令 + 结果计数 + 用例名。命令统一见 `doc/Dev.md`「门禁命令」。本表是**快照**：同一里程碑只保留最新一行，新切片覆盖原行，不追加；逐轮历史见提交说明，最新全量门禁见 `doc/Dev.md`「最近门禁结果」。`ignored` 均为需真机 / 手动执行的用例。
-
-| 里程碑 | 最近验收 | workspace 测试 | 代表性用例 |
-| --- | --- | --- | --- |
-| M7 | 2026-12-13（M7f 视觉清单通过） | 537 passed / 0 failed / 6 ignored（Windows） | `native_close_confirms_while_sync_or_preview_is_running`、`focused_primary_button_draws_a_visible_ring`、`verification_failure_summary_names_the_difference_count`、`revoked_mapping_is_paused_and_blocks_preview`、`clearing_preview_restores_preview_gate_for_selected_mapping` |
-| M8 | 2026-12-12（M8b） | 520 passed / 0 failed / 6 ignored | `trash_mobile_sections_group_rows_and_counts`、`trash_mobile_header_stays_compact_and_selection_bar_is_fixed`、`purge_trash_removes_selected_copy_and_index_only` |
-
-M0–M6 的逐轮验收记录在各自提交说明中；M7 / M8 完成新切片后更新对应行，进入新的里程碑时才新增行。表中每一行对应当轮 `fmt` / `clippy` / `test` / `build` 四条门禁全绿；Android arm64 check 单独执行。
-
 ## 三、并行轨道
 
 ### T1 Android 前置验证（已完成 2026-12-04）
 
-**结论**（vivo V2352A / Android 16）：Slint 上真机、中文 IME、通知与前台服务、`utimensat` 纳秒精度、`MANAGE_EXTERNAL_STORAGE`、跨进程 inotify、16 KB ELF 对齐全部通过；三端统一 Slint，不启用 Compose 降级。
+**结论**（Android 16 真机）：Slint 上真机、中文 IME、通知与前台服务、`utimensat` 纳秒精度、`MANAGE_EXTERNAL_STORAGE`、跨进程 inotify、16 KB ELF 对齐全部通过；三端统一 Slint，不启用 Compose 降级。
 
-**边界**：本机页大小 4 KB，只验证 ELF 对齐、未在 16 KB 页设备运行；inotify 的 `max_user_watches` 被 SELinux 挡住不可读，漏报依赖全扫兜底；通知 / 前台服务用 Java 验证系统行为，Kotlin 胶水留到 M8。SAF 不在范围内（存储模型为全文件权限且不上架 Google Play）。
+**边界**：本机页大小 4 KB，只验证 ELF 对齐、未在 16 KB 页设备运行；inotify 的 `max_user_watches` 被 SELinux 挡住不可读，漏报依赖全扫兜底；通知 / 前台服务用 Java 验证系统行为，Kotlin 胶水留到 M8。
 
 工具 `tools/t1-spike`（Slint 探针）与 `notify-app`（Java 通知 / 前台服务探针）是独立 workspace，不参与主门禁；构建步骤见 `doc/Dev.md`「T1 验证据」。
 
@@ -159,9 +148,9 @@ M0–M6 的逐轮验收记录在各自提交说明中；M7 / M8 完成新切片�
 
 | 决策 | 结论（日期） | 影响 |
 | --- | --- | --- |
-| Android 存储模型 | 全文件权限 `MANAGE_EXTERNAL_STORAGE`，不上架 Google Play（2026-12-03） | 功能范围与分发渠道 |
+| Android 存储模型 | 全文件权限 `MANAGE_EXTERNAL_STORAGE`（2026-12-03） | 存储模型 |
 | UDP 实测是否可用 | Windows ↔ Debian 经 mDNS 发现后 QUIC 建连成功，UDP 可用，**不降级** TCP + TLS（2026-12-04） | 传输层选型 |
-| Slint IME / SAF 验证 | Slint 在 Android 16 真机通过；SAF 不在范围内（2026-12-04） | UI 方案 |
+| Slint IME 验证 | Slint 在 Android 16 真机通过（2026-12-04） | UI 方案 |
 | 默认同步模式 | **宽松**（`mappings.default_mode = 0`，由接收端持有）（2026-12-04） | 创建端不设置模式 |
 | Slint 许可 | **GPLv3**，`LICENSE` + `license = "GPL-3.0-only"`（2026-12-04） | 发布合规与依赖口径 |
 | Debian 私钥保护 | **Secret Service**，无钥匙环时回退 `0600` + 告警（2026-12-04） | 私钥静态保护 |
