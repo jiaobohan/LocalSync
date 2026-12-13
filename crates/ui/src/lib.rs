@@ -3229,6 +3229,10 @@ fn clear_preview(window: &MainWindow, state: &mut UiState, models: &Models) {
     window.set_preview_same("".into());
     models.preview_filters.set_vec(Vec::new());
     models.summary_stats.set_vec(Vec::new());
+    // 预演开始时会因为 previewing 置 false 关掉「检查变化」；清空预演后必须
+    // 按当前选中项重算，否则离开预演回到设备详情时按钮一直禁用，只能靠
+    // 重新点选映射触发刷新。
+    update_selected(window, state);
 }
 
 fn clear_conflict_state(window: &MainWindow, state: &mut UiState, models: &Models) {
@@ -10929,6 +10933,43 @@ mod tests {
         assert!(!harness.window.get_preview_open());
         assert!(!harness.window.get_can_execute());
         assert!(!harness.window.get_selected_can_preview());
+    }
+
+    #[test]
+    fn clearing_preview_restores_preview_gate_for_selected_mapping() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let ready = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
+        h.apply(HostEvent::Mappings(vec![ready.clone()]));
+        h.apply(connected_event(0xab, "laptop"));
+        h.select(ready.mapping_id);
+        assert!(h.window.get_selected_can_preview());
+
+        // 预演请求发出后 previewing=true；此时到达的映射刷新会关掉按钮门禁，
+        // 而预演结果到达时不再重算，这正是离开预演后按钮仍禁用的来源。
+        h.state.previewing = true;
+        h.apply(HostEvent::Mappings(vec![ready.clone()]));
+        assert!(!h.window.get_selected_can_preview());
+        h.apply(preview_event(
+            ready.mapping_id,
+            loose_counts(),
+            vec![item(
+                "docs/new.txt",
+                PreviewClass::RemoteOnly,
+                PreviewAction::Pull,
+                None,
+                Some(10),
+            )],
+            None,
+        ));
+        assert!(h.window.get_preview_open());
+        assert!(!h.window.get_selected_can_preview());
+
+        // 离开预演（取消 / 返回目录）后必须重新允许同一个映射再次预演。
+        clear_preview(&h.window, &mut h.state, &h.models);
+        assert!(!h.window.get_preview_open());
+        assert!(h.window.get_selected_can_preview());
     }
 
     #[test]
