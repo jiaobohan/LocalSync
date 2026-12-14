@@ -1148,6 +1148,9 @@ export component DialogShell inherits Rectangle {
     in property <bool> tall: false;
     // 破坏性确认默认把焦点放在「取消」，避免回车误触执行。
     in property <bool> cancel-default-focus: false;
+    // 内容自带输入框并由它自己聚焦（创建 / 改名等）：打开时不要把焦点抢回壳上，
+    // 否则首屏输入的内容会落到空处。
+    in property <bool> content-focus: false;
     // 标题行右侧的轻操作（如条目详情的「更多」）。
     in property <string> title-action-icon: "";
     in property <string> title-action-label: "";
@@ -1177,8 +1180,23 @@ export component DialogShell inherits Rectangle {
         border-color: root.danger && root.danger-outline ? Theme.danger : Theme.border;
         border-radius: Theme.radius-lg;
 
+        // 打开时把焦点交给浮层；关闭状态不接焦点，否则整窗初始化时隐藏的浮层
+        // 会抢走根 FocusScope 的焦点，返回键永远到不了根层。关闭后的焦点由
+        // 主界面按 `overlay-open` 的下降沿统一交还，见 `main.slint`。
+        property <bool> is-open: root.open;
+        changed is-open => {
+            if (is-open && !root.cancel-default-focus && !root.content-focus) {
+                focus.focus();
+            }
+        }
+
         focus := FocusScope {
-            init => { if (!root.cancel-default-focus) { self.focus(); } }
+            enabled: root.open;
+            init => {
+                if (root.open && !root.cancel-default-focus && !root.content-focus) {
+                    self.focus();
+                }
+            }
             key-pressed(event) => {
                 if ((event.text == Key.Escape || event.text == Key.Back) && !root.busy) {
                     root.cancel();

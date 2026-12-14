@@ -181,7 +181,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 主题与排版 | 主题 token 单一来源；中文无缺字 / 截断；长路径省略且可看全；数字与进度不抖动 |
 | 状态覆盖 | 无设备 / 发现中 / 已发现 / 连接中 / 已连接 / 断开 / 未配对 / 配对失败；无映射 / 未选本机目录 / 授权撤销；预演（空 / 仅新增 / 覆盖 / 删除）/ 进度 / 完成 / 待定 / 校验失败；冲突三选项 / 严格删除确认 / 回收站各态；错误给可读原因与下一步 |
 | 平台 | Windows 100% / 150%（并测 200%）DPI；Debian X11（Wayland 若支持）；深色模式；最小窗口；字体缺失回退 |
-| 交互 | Tab 顺序、Enter / Esc 一致；危险操作有视觉区分与二次确认；无占位控件、假数据、未接线按钮；原生关闭不绕过退出确认 |
+| 交互 | Tab 顺序、Enter / Esc 一致；危险操作有视觉区分与二次确认；无占位控件、假数据、未接线按钮；原生关闭不绕过退出确认；Android 返回键逐层后退（预演 → 目录 → 设备 → 页签 → 退出确认），浮层内只关浮层 |
 
 G2 同时发起的仲裁由 `crates/engine/tests/m6_modes.rs::simultaneous_strict_sync_keeps_only_the_smaller_device_direction` 覆盖；CLI 的 `pull` 只发起连接、不 accept 入站连接，两个 `pull` 进程不能直接互连，因此不作为双机手工项。
 

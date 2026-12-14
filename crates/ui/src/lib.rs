@@ -167,6 +167,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     sync_notification_permission(&window);
 
     wire_callbacks(&window, &host, &state, &models);
+    wire_back(&window, &state);
     wire_close_request(&window, &state);
 
     // 桌面窗口在 run() 前先显示，以便立即设置原生标题栏；
@@ -906,61 +907,7 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        if !(0..=3).contains(&index) {
-            return;
-        }
-        if shared.borrow().syncing || shared.borrow().previewing {
-            window.set_status_kind(2);
-            window.set_status("同步或检查进行中；完成后再切换页面。".into());
-            return;
-        }
-        // 再次点击当前页：回到该页根视图（设备页即设备列表），不重建会话状态。
-        if nav_pops_to_root(&window, &shared.borrow(), index) {
-            leave_device_detail_with_host(&window, &handle, &shared, &tab_models);
-            return;
-        }
-        window.set_tab(index);
-        // 离开回收站页签：回到目录总览并清空选择，避免下次进入停在旧分组。
-        if index != 3 {
-            let mut st = shared.borrow_mut();
-            st.trash_open = None;
-            st.trash_selection.clear();
-            clear_trash_confirm(&window, &mut st, &tab_models);
-            clear_trash_delete(&window, &mut st);
-            window.set_trash_filter_open(false);
-            window.set_trash_search_open(false);
-            window.set_trash_menu_open(false);
-            window.set_trash_selection_mode(false);
-            window.set_trash_open_count(0);
-            window.set_trash_partial_selected(false);
-            window.set_trash_detail_id("".into());
-        }
-        // 详情页只在设备页签可见：离开时通知宿主停止即时刷新，回来时恢复。
-        if index != 0 {
-            let _ = handle
-                .borrow()
-                .send(HostCommand::SetDetailPeer { peer: None });
-        } else if let Some(peer) = shared.borrow().selected_device {
-            let _ = handle
-                .borrow()
-                .send(HostCommand::SetDetailPeer { peer: Some(peer) });
-        }
-        // 预演属于设备详情（页签 0）；离开该页签即释放预演 / 严格方向租约。
-        if index != 0 {
-            let mut st = shared.borrow_mut();
-            close_preview(&window, &mut st, &handle, &tab_models);
-            window.set_conflict_dialog_open(false);
-            window.set_delete_dialog_open(false);
-        }
-        if index == 3 && window.get_mapping_actions_enabled() {
-            request_trash(
-                &window,
-                &handle,
-                &mut shared.borrow_mut(),
-                &tab_models,
-                false,
-            );
-        }
+        switch_tab(&window, &handle, &shared, &tab_models, index);
     });
 
     // 主界面：点击已连接设备进入详情。
@@ -1601,16 +1548,7 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let mut st = shared.borrow_mut();
-        st.trash_open = None;
-        st.trash_selection.clear();
-        window.set_trash_warning_open(false);
-        window.set_trash_search_open(false);
-        window.set_trash_menu_open(false);
-        window.set_trash_selection_mode(false);
-        window.set_trash_detail_id("".into());
-        clear_trash_confirm(&window, &mut st, &back_models);
-        refresh_trash_view(&window, &st, &back_models);
+        trash_back(&window, &shared, &back_models);
     });
 
     let weak = window.as_weak();
@@ -2231,11 +2169,7 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        if shared.borrow().syncing || shared.borrow().previewing {
-            window.set_quit_confirm_open(true);
-        } else {
-            quit_now(&window);
-        }
+        request_quit(&window, &shared);
     });
 
     let weak = window.as_weak();
@@ -2257,6 +2191,113 @@ fn wire_callbacks(
 fn quit_now(window: &MainWindow) {
     let _ = window.hide();
     let _ = slint::quit_event_loop();
+}
+
+/// 界面内退出与返回栈末级共用同一判定：同步 / 预演中先弹确认，其余直接退出。
+fn request_quit(window: &MainWindow, state: &Rc<RefCell<UiState>>) {
+    if state.borrow().syncing || state.borrow().previewing {
+        window.set_quit_confirm_open(true);
+    } else {
+        quit_now(window);
+    }
+}
+
+/// 返回栈的一层：`back_layer` 只判定，`back_step` 负责执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackLayer {
+    /// 移动端回收站 ⋯ 菜单。
+    TrashMenu,
+    /// 回收站多选模式。
+    TrashSelection,
+    /// 目录预演视图。
+    Preview,
+    /// 单栏布局下的目录详情。
+    Mapping,
+    /// 设备详情。
+    Device,
+    /// 回收站目录内。
+    TrashDirectory,
+    /// 非设备页签。
+    Tab,
+    /// 设备页根：退出（忙时先确认）。
+    Quit,
+}
+
+/// 当前按下返回键应当退掉的最内层。
+///
+/// 层级按可见界面由内到外推算，不记录历史栈：断线、导航切页与事件清理都能
+/// 直接反映到下一次判定里。同步 / 预演进行中跳过导航层，与窗口关闭按钮的口径
+/// 一致（末级会先弹退出确认）。
+fn back_layer(window: &MainWindow, state: &UiState) -> BackLayer {
+    // 层只看当前页签内部：其它页签保留下来的选中项不参与（否则会退到看不见的视图）。
+    if window.get_tab() == 3 {
+        if window.get_trash_menu_open() {
+            return BackLayer::TrashMenu;
+        }
+        if window.get_trash_selection_mode() {
+            return BackLayer::TrashSelection;
+        }
+        if state.trash_open.is_some() {
+            return BackLayer::TrashDirectory;
+        }
+        return BackLayer::Tab;
+    }
+    if window.get_tab() != 0 {
+        return BackLayer::Tab;
+    }
+    let busy = state.syncing || state.previewing;
+    if !busy && window.get_preview_open() {
+        return BackLayer::Preview;
+    }
+    let single_pane = window.get_mobile() || window.get_narrow();
+    if !busy && single_pane && state.selected.is_some() {
+        return BackLayer::Mapping;
+    }
+    if !busy && state.selected_device.is_some() {
+        return BackLayer::Device;
+    }
+    BackLayer::Quit
+}
+
+/// 返回键唯一实现：从最内层往外弹一层，末级才是退出。返回实际退掉的层。
+///
+/// 每一层都调用界面自己的动作回调，和点「‹ 设备」「‹ 目录」、退出按钮共用
+/// 同一份实现与守卫，返回键不额外维护一套状态迁移。
+fn back_step(window: &MainWindow, state: &Rc<RefCell<UiState>>) -> BackLayer {
+    // 先算层级再执行：动作回调会借用同一个 `UiState`，不能握着 `Ref` 调用。
+    let layer = {
+        let st = state.borrow();
+        back_layer(window, &st)
+    };
+    match layer {
+        BackLayer::TrashMenu => window.set_trash_menu_open(false),
+        BackLayer::TrashSelection => window.invoke_trash_clear_selection(),
+        BackLayer::Preview => window.invoke_leave_preview(),
+        BackLayer::Mapping => window.invoke_clear_mapping_selection(),
+        BackLayer::Device => window.invoke_clear_device_selection(),
+        BackLayer::TrashDirectory => window.invoke_trash_back(),
+        BackLayer::Tab => window.invoke_switch_tab(0),
+        BackLayer::Quit => window.invoke_request_quit(),
+    }
+    layer
+}
+
+/// 返回栈接线：Slint 只转发 `Key.Back`，判定与执行都在 Rust。
+///
+/// 返回栈面向 Android 的系统返回键；桌面键盘上的 Back 键不绑定退出，
+/// 退出仍走标题栏关闭与界面内「退出」（两者已有同一份判定）。
+fn wire_back(window: &MainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    window.on_back(move || {
+        if !cfg!(any(target_os = "android", test)) {
+            return;
+        }
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let _ = back_step(&window, &shared);
+    });
 }
 
 /// 原生标题栏关闭与界面内退出走同一判定：同步 / 预演中先弹确认，
@@ -4275,6 +4316,20 @@ fn queue_visible_trash_classification(state: &mut UiState) {
     state.trash_classify_queue.extend(missing);
 }
 
+/// 回收站目录内返回总览：页头「返回」与返回栈共用同一份实现。
+fn trash_back(window: &MainWindow, state: &Rc<RefCell<UiState>>, models: &Models) {
+    let mut st = state.borrow_mut();
+    st.trash_open = None;
+    st.trash_selection.clear();
+    window.set_trash_warning_open(false);
+    window.set_trash_search_open(false);
+    window.set_trash_menu_open(false);
+    window.set_trash_selection_mode(false);
+    window.set_trash_detail_id("".into());
+    clear_trash_confirm(window, &mut st, models);
+    refresh_trash_view(window, &st, models);
+}
+
 /// 发送排队的校验命令；界面定时器与需要即时反馈的回调都会调用。
 fn pump_trash_classification(host: &Rc<RefCell<HostHandle>>, state: &mut UiState) {
     if state.trash_classify_queue.is_empty() {
@@ -4608,6 +4663,67 @@ fn leave_device_detail_with_host(
         .send(HostCommand::SetDetailPeer { peer: None });
     if leave_device_detail(window, &mut st, models) {
         let _ = host.borrow().send(HostCommand::SyncCancel);
+    }
+}
+
+/// 切换页签：导航点击与返回栈共用同一份实现。
+///
+/// 同步 / 预演进行中不切页（返回栈会跳过这一层，由末级弹退出确认）。
+fn switch_tab(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &Rc<RefCell<UiState>>,
+    models: &Models,
+    index: i32,
+) {
+    if !(0..=3).contains(&index) {
+        return;
+    }
+    if state.borrow().syncing || state.borrow().previewing {
+        window.set_status_kind(2);
+        window.set_status("同步或检查进行中；完成后再切换页面。".into());
+        return;
+    }
+    // 再次点击当前页：回到该页根视图（设备页即设备列表），不重建会话状态。
+    if nav_pops_to_root(window, &state.borrow(), index) {
+        leave_device_detail_with_host(window, host, state, models);
+        return;
+    }
+    window.set_tab(index);
+    // 离开回收站页签：回到目录总览并清空选择，避免下次进入停在旧分组。
+    if index != 3 {
+        let mut st = state.borrow_mut();
+        st.trash_open = None;
+        st.trash_selection.clear();
+        clear_trash_confirm(window, &mut st, models);
+        clear_trash_delete(window, &mut st);
+        window.set_trash_filter_open(false);
+        window.set_trash_search_open(false);
+        window.set_trash_menu_open(false);
+        window.set_trash_selection_mode(false);
+        window.set_trash_open_count(0);
+        window.set_trash_partial_selected(false);
+        window.set_trash_detail_id("".into());
+    }
+    // 详情页只在设备页签可见：离开时通知宿主停止即时刷新，回来时恢复。
+    if index != 0 {
+        let _ = host
+            .borrow()
+            .send(HostCommand::SetDetailPeer { peer: None });
+    } else if let Some(peer) = state.borrow().selected_device {
+        let _ = host
+            .borrow()
+            .send(HostCommand::SetDetailPeer { peer: Some(peer) });
+    }
+    // 预演属于设备详情（页签 0）；离开该页签即释放预演 / 严格方向租约。
+    if index != 0 {
+        let mut st = state.borrow_mut();
+        close_preview(window, &mut st, host, models);
+        window.set_conflict_dialog_open(false);
+        window.set_delete_dialog_open(false);
+    }
+    if index == 3 && window.get_mapping_actions_enabled() {
+        request_trash(window, host, &mut state.borrow_mut(), models, false);
     }
 }
 
@@ -6962,6 +7078,319 @@ mod tests {
 
     fn press_escape(window: &MainWindow) {
         press_key(window, slint::platform::Key::Escape);
+    }
+
+    fn press_back(window: &MainWindow) {
+        press_key(window, slint::platform::Key::Back);
+    }
+
+    /// M7ak：根 FocusScope 兜底 Android 返回键；Esc 仍只由浮层自己处理。
+    #[test]
+    fn back_key_reaches_root_back_callback_but_escape_does_not() {
+        init_headless_backend();
+        let h = Harness::new();
+        show_sized(&h.window, 900.0, 600.0);
+        let backs = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&backs);
+            h.window.on_back(move || flag.set(flag.get() + 1));
+        }
+        press_back(&h.window);
+        assert_eq!(backs.get(), 1, "返回键应到达根级入口");
+        press_escape(&h.window);
+        assert_eq!(backs.get(), 1, "Esc 不应触发返回栈");
+        let _ = h.window.window().take_snapshot();
+    }
+
+    /// M7ak：浮层关闭后焦点被清空时，返回键仍要能到达根级入口。
+    #[test]
+    fn back_key_still_reaches_root_after_a_dialog_closed() {
+        init_headless_backend();
+        let h = Harness::new();
+        show_sized(&h.window, 900.0, 600.0);
+        let backs = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&backs);
+            h.window.on_back(move || flag.set(flag.get() + 1));
+        }
+        h.window.set_dialog("delete".into());
+        let _ = h.window.window().take_snapshot();
+        press_back(&h.window);
+        assert_eq!(backs.get(), 0, "对话框自己处理返回键，不进返回栈");
+        h.window.set_dialog("".into());
+        let _ = h.window.window().take_snapshot();
+        press_back(&h.window);
+        assert_eq!(backs.get(), 1, "关闭对话框后返回键仍应到达根级入口");
+    }
+
+    /// M7ak 真机回归：点设备卡片会把焦点交给卡片自己的 FocusScope，进入详情后
+    /// 列表隐藏、焦点悬空；视图变化必须把焦点交还根层，否则返回键无人接收。
+    #[test]
+    fn clicking_device_card_keeps_back_key_reachable_after_navigation() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        h.apply(HostEvent::Mappings(Vec::new()));
+        h.apply(connected_event(0xab, "laptop"));
+        h.window.set_mobile(true);
+        show_sized(&h.window, 420.0, 900.0);
+        let _ = h.window.window().take_snapshot();
+
+        // 点击卡片只模拟导航：真正进入详情由 `selected-device` 驱动，和宿主无关。
+        let opened = Rc::new(Cell::new(false));
+        {
+            let weak = h.window.as_weak();
+            let flag = Rc::clone(&opened);
+            h.window.on_select_device(move |peer| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                window.set_selected_device(peer.clone());
+                flag.set(true);
+            });
+        }
+        'probe: for y in (100..=500).step_by(6) {
+            for x in (20..=400).step_by(8) {
+                click_at(&h.window, x as f32, y as f32);
+                if opened.get() {
+                    break 'probe;
+                }
+            }
+        }
+        assert!(opened.get(), "应能点中设备卡片");
+
+        let backs = Rc::new(Cell::new(0));
+        {
+            let flag = Rc::clone(&backs);
+            h.window.on_back(move || flag.set(flag.get() + 1));
+        }
+        press_back(&h.window);
+        assert_eq!(backs.get(), 1, "视图切换后返回键仍应到达根层");
+    }
+
+    /// 返回栈各层的动作回调；测试里只记录调用，不执行真实迁移。
+    #[derive(Default)]
+    struct BackCalls {
+        trash_selection: Cell<u32>,
+        preview: Cell<u32>,
+        mapping: Cell<u32>,
+        device: Cell<u32>,
+        trash_back: Cell<u32>,
+        tab: RefCell<Vec<i32>>,
+        quit: Cell<u32>,
+    }
+
+    fn wire_back_calls(window: &MainWindow) -> Rc<BackCalls> {
+        let calls = Rc::new(BackCalls::default());
+        {
+            let c = Rc::clone(&calls);
+            window.on_trash_clear_selection(move || {
+                c.trash_selection.set(c.trash_selection.get() + 1)
+            });
+        }
+        {
+            let c = Rc::clone(&calls);
+            window.on_leave_preview(move || c.preview.set(c.preview.get() + 1));
+        }
+        {
+            let c = Rc::clone(&calls);
+            window.on_clear_mapping_selection(move || c.mapping.set(c.mapping.get() + 1));
+        }
+        {
+            let c = Rc::clone(&calls);
+            window.on_clear_device_selection(move || c.device.set(c.device.get() + 1));
+        }
+        {
+            let c = Rc::clone(&calls);
+            window.on_trash_back(move || c.trash_back.set(c.trash_back.get() + 1));
+        }
+        {
+            let c = Rc::clone(&calls);
+            window.on_switch_tab(move |index| c.tab.borrow_mut().push(index));
+        }
+        {
+            let c = Rc::clone(&calls);
+            window.on_request_quit(move || c.quit.set(c.quit.get() + 1));
+        }
+        calls
+    }
+
+    fn back_state() -> Rc<RefCell<UiState>> {
+        Rc::new(RefCell::new(UiState::default()))
+    }
+
+    /// M7ak：返回栈按可见界面从内到外，设备详情在设备列表之上一级。
+    #[test]
+    fn back_layer_walks_from_innermost_view_outward() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        let state = back_state();
+        let peer = DeviceId::from_bytes([0xab; 32]);
+        let mapping_id = MappingId::from_bytes([0x03; 16]);
+
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Quit);
+
+        state.borrow_mut().selected_device = Some(peer);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Device);
+
+        // 桌面两栏：目录详情是选中项而不是导航层，返回仍退设备详情。
+        state.borrow_mut().selected = Some(mapping_id);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Device);
+
+        // 单栏：目录详情叠在设备详情之上。
+        window.set_mobile(true);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Mapping);
+
+        // 预演叠在目录详情之上。
+        window.set_preview_open(true);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Preview);
+    }
+
+    /// M7ak：同步 / 预演进行中跳过导航层，直接落到末级（退出确认）。
+    #[test]
+    fn back_layer_skips_navigation_while_sync_or_preview_is_running() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        let state = back_state();
+        {
+            let mut st = state.borrow_mut();
+            st.selected_device = Some(DeviceId::from_bytes([0xab; 32]));
+            st.selected = Some(MappingId::from_bytes([0x03; 16]));
+            st.syncing = true;
+        }
+        window.set_mobile(true);
+        window.set_preview_open(true);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Quit);
+
+        state.borrow_mut().syncing = false;
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Preview);
+
+        state.borrow_mut().previewing = true;
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Quit);
+    }
+
+    /// M7ak：回收站页签内部先退菜单 / 多选 / 目录，再回设备页签。
+    #[test]
+    fn back_layer_pops_trash_layers_before_leaving_the_tab() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        let state = back_state();
+        window.set_tab(3);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Tab);
+
+        window.set_trash_menu_open(true);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::TrashMenu);
+        window.set_trash_menu_open(false);
+
+        window.set_trash_selection_mode(true);
+        assert_eq!(
+            back_layer(&window, &state.borrow()),
+            BackLayer::TrashSelection
+        );
+        window.set_trash_selection_mode(false);
+
+        state.borrow_mut().trash_open = Some(7);
+        assert_eq!(
+            back_layer(&window, &state.borrow()),
+            BackLayer::TrashDirectory
+        );
+    }
+
+    /// M7ak：别的页签残留的选中设备不参与判定，返回只回设备页签。
+    #[test]
+    fn back_layer_ignores_selection_kept_by_other_tabs() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        let state = back_state();
+        let mut st = state.borrow_mut();
+        st.selected_device = Some(DeviceId::from_bytes([0xab; 32]));
+        st.trash_open = Some(7);
+        st.selected = Some(MappingId::from_bytes([0x03; 16]));
+        drop(st);
+
+        window.set_tab(1);
+        assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Tab);
+        window.set_tab(3);
+        assert_eq!(
+            back_layer(&window, &state.borrow()),
+            BackLayer::TrashDirectory
+        );
+    }
+
+    /// M7ak：返回键执行的是该层自己的动作回调，与界面按钮共用同一条路径。
+    #[test]
+    fn back_step_invokes_the_action_of_the_innermost_layer() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        show_sized(&window, 900.0, 600.0);
+        let calls = wire_back_calls(&window);
+        let state = back_state();
+        let peer = DeviceId::from_bytes([0xab; 32]);
+        let mapping_id = MappingId::from_bytes([0x03; 16]);
+
+        // 移动端回收站 ⋯ 菜单：直接收起，不走回调。
+        window.set_tab(3);
+        window.set_trash_menu_open(true);
+        assert_eq!(back_step(&window, &state), BackLayer::TrashMenu);
+        assert!(!window.get_trash_menu_open());
+
+        window.set_trash_selection_mode(true);
+        assert_eq!(back_step(&window, &state), BackLayer::TrashSelection);
+        assert_eq!(calls.trash_selection.get(), 1);
+
+        window.set_trash_selection_mode(false);
+        state.borrow_mut().trash_open = Some(7);
+        assert_eq!(back_step(&window, &state), BackLayer::TrashDirectory);
+        assert_eq!(calls.trash_back.get(), 1);
+
+        state.borrow_mut().trash_open = None;
+        window.set_tab(1);
+        assert_eq!(back_step(&window, &state), BackLayer::Tab);
+        assert_eq!(calls.tab.borrow().as_slice(), &[0]);
+
+        // 预演 → 目录详情 → 设备详情。
+        window.set_tab(0);
+        window.set_mobile(true);
+        {
+            let mut st = state.borrow_mut();
+            st.selected_device = Some(peer);
+            st.selected = Some(mapping_id);
+        }
+        window.set_preview_open(true);
+        assert_eq!(back_step(&window, &state), BackLayer::Preview);
+        assert_eq!(calls.preview.get(), 1);
+
+        window.set_preview_open(false);
+        assert_eq!(back_step(&window, &state), BackLayer::Mapping);
+        assert_eq!(calls.mapping.get(), 1);
+
+        window.set_mobile(false);
+        assert_eq!(back_step(&window, &state), BackLayer::Device);
+        assert_eq!(calls.device.get(), 1);
+
+        // 末级：设备页根由退出判定接手。
+        state.borrow_mut().selected_device = None;
+        assert_eq!(back_step(&window, &state), BackLayer::Quit);
+        assert_eq!(calls.quit.get(), 1);
+    }
+
+    /// M7ak：设备页根按返回时，忙则弹退出确认；空闲直接退出（此处不触发，
+    /// 否则会结束事件循环）。
+    #[test]
+    fn request_quit_confirms_while_sync_or_preview_is_running() {
+        init_headless_backend();
+        let window = MainWindow::new().unwrap();
+        let state = back_state();
+        state.borrow_mut().syncing = true;
+        request_quit(&window, &state);
+        assert!(window.get_quit_confirm_open(), "同步中按返回应先确认");
+
+        window.set_quit_confirm_open(false);
+        state.borrow_mut().syncing = false;
+        state.borrow_mut().previewing = true;
+        request_quit(&window, &state);
+        assert!(window.get_quit_confirm_open(), "检查变化中按返回应先确认");
     }
 
     /// 原生窗口没有“测试后端”句柄时标题栏同步必须是空操作。

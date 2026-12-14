@@ -1515,6 +1515,8 @@ export component MainWindow inherits Window {
     callback request-storage-permission();
     callback request-notification-permission();
     callback request-quit();
+    // 返回栈的唯一入口：只接 Android 的 Key.Back，由 Rust 决定退哪一层。
+    callback back();
     callback confirm-quit();
     callback cancel-quit();
     callback connect-trusted(prefix: string, addr: string, title: string);
@@ -1584,6 +1586,46 @@ export component MainWindow inherits Window {
     callback picker-browse(path: string);
     callback picker-select();
     callback picker-cancel();
+
+    // 持有键盘焦点的浮层：关闭后焦点会被清空，没有焦点项时 `Key.Back` 无人
+    // 接收，Android 会直接结束 Activity，所以按下降沿把焦点交还根 FocusScope。
+    property <bool> overlay-open:
+        root.discovery-open || root.pairing || root.dialog != ""
+        || root.conflict-dialog-open || root.delete-dialog-open
+        || root.quit-confirm-open || root.picker-open
+        || (root.mobile && root.trash-detail-id != "")
+        || root.trash-delete-open || root.trash-filter-open || root.trash-confirm-open;
+    changed overlay-open => {
+        if (!overlay-open) { back-focus.focus(); }
+    }
+
+    // 视图切换会销毁持焦点的行内 FocusScope（设备卡片、目录行等都 `forward-focus`
+    // 到自己的 FocusScope）；焦点项消失后 Slint 不会回退到父级，返回键就无人接收。
+    // 导航键变化时统一把焦点交还根层：键盘焦点从行内移走是有意的，返回键必须可用。
+    property <string> view-key:
+        root.tab + "|" + root.selected-device + "|" + root.selected-mapping
+        + "|" + (root.preview-open ? "1" : "0")
+        + "|" + (root.trash-open ? "1" : "0")
+        + "|" + (root.trash-selection-mode ? "1" : "0")
+        + "|" + root.trash-detail-id;
+    changed view-key => { back-focus.focus(); }
+
+    // 根 FocusScope 是整窗的焦点兜底：浮层各自持有焦点并先处理 Esc / Back，
+    // 事件只有冒泡到这里才交给 Rust 的返回栈（见 `back_layer`）。
+    forward-focus: back-focus;
+    back-focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Back) {
+                root.back();
+                return accept;
+            }
+            return reject;
+        }
 
     HorizontalBox {
         padding: 0px;
@@ -4444,6 +4486,8 @@ export component MainWindow inherits Window {
     DialogShell {
         open: root.dialog != "";
         title: root.dialog-title;
+        content-focus: root.dialog == "create" || root.dialog == "change-root"
+            || root.dialog == "change-share" || root.dialog == "rename-device";
         subtitle: root.dialog-hint;
         error: root.dialog-error;
         busy: root.dialog-busy;
@@ -5814,5 +5858,6 @@ export component MainWindow inherits Window {
         background: Theme.background;
         opacity: root.repaint-pulse;
     }
+    } // back-focus：整窗内容都是根 FocusScope 的后代，键事件才能冒泡到返回栈。
 
 }
