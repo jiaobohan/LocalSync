@@ -251,7 +251,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 };
                 // 映射列表实时化后，对端删除共享会让当前预演结果失去依据：UI 清理
-                // 视图的同时必须释放引擎里的预演 / 严格租约。
+                // 视图的同时必须释放引擎里的预演 / 方向租约。
                 let was_previewing = matches!(&event, HostEvent::Mappings(_)) && {
                     let st = state.borrow();
                     st.preview.is_some() && !st.syncing
@@ -4620,7 +4620,7 @@ fn confirm_restore_trash(
     }
 }
 
-/// 用户主动离开预演：释放严格方向租约并清空视图。
+/// 用户主动离开预演：释放同步方向租约并清空视图。
 fn close_preview(
     window: &MainWindow,
     state: &mut UiState,
@@ -4635,7 +4635,7 @@ fn close_preview(
 
 /// 退出设备详情回到设备列表：清空选中设备与预演视图。
 ///
-/// 返回是否需要向宿主发送 `SyncCancel`（详情页仍持有预演 / 严格方向租约时）。
+/// 返回是否需要向宿主发送 `SyncCancel`（详情页仍持有预演 / 同步方向租约时）。
 /// 详情页的返回按钮与「再次点击设备导航项」共用这一份实现；调用方负责先拦下
 /// 同步 / 预演进行中的操作。
 fn leave_device_detail(window: &MainWindow, state: &mut UiState, models: &Models) -> bool {
@@ -4715,7 +4715,7 @@ fn switch_tab(
             .borrow()
             .send(HostCommand::SetDetailPeer { peer: Some(peer) });
     }
-    // 预演属于设备详情（页签 0）；离开该页签即释放预演 / 严格方向租约。
+    // 预演属于设备详情（页签 0）；离开该页签即释放预演 / 同步方向租约。
     if index != 0 {
         let mut st = state.borrow_mut();
         close_preview(window, &mut st, host, models);
@@ -6030,7 +6030,7 @@ fn apply_remote_ignore(
         (paths, selected_count)
     };
 
-    // 规则变化会让已预演的计划失效：先释放宿主的严格租约，再发命令。
+    // 规则变化会让已预演的计划失效：先释放宿主的方向租约，再发命令。
     if state.preview.is_some() {
         let _ = host.borrow().send(HostCommand::SyncCancel);
     }

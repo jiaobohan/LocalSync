@@ -2,8 +2,8 @@
 //!
 //! 取消**不是**丢弃 future：`execute_sync_with_cancel` 在文件 / 帧边界检查令牌，
 //! 命中后沿现有错误路径返回 `EngineError::SyncCancelled`，由 `execute_sync`
-//! 统一收尾（清空预取窗口、释放严格方向租约、跑完落盘屏障）。直接 drop 执行
-//! future 会泄漏 `strict_leases` 里的方向租约，并让对端继续发送没人读取的
+//! 统一收尾（清空预取窗口、释放同步方向租约、跑完落盘屏障）。直接 drop 执行
+//! future 会泄漏 `sync_leases` 里的方向租约，并让对端继续发送没人读取的
 //! 文件流；两者都不是普通错误路径能收拾的状态。
 //!
 //! 语义与断线 / 杀进程保持一致（`doc/StateMachine.md`「失败与中断」）：

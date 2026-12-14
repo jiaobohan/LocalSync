@@ -1420,7 +1420,7 @@ impl Host {
                 paths,
                 ignored,
             } => {
-                // 忽略规则会改变计划；已预演的结果立即作废，严格租约也一起释放。
+                // 忽略规则会改变计划；已预演的结果立即作废，方向租约也一起释放。
                 if let Some(prepared) = self.prepared.take()
                     && prepared.mapping_id == mapping_id
                 {
@@ -1941,7 +1941,7 @@ impl Host {
                 None
             }
             Urgent::Disconnect => {
-                // `prepare_sync` 被中途丢弃时不会自己释放严格租约。
+                // `prepare_sync` 被中途丢弃时不会自己释放方向租约。
                 self.engine.abort_prepare(mapping_id, mode);
                 Some(SessionStop::Disconnect)
             }
@@ -2069,7 +2069,7 @@ impl Host {
         };
         // 执行期间仍要轮询命令：否则取消 / 断开 / 关闭会排到整轮传输之后
         // （见 M7ai）。这类命令只置位取消令牌，future 自始至终不 drop——中途
-        // 丢弃会泄漏严格方向租约，并让对端继续发送没人读取的文件流。
+        // 丢弃会泄漏同步方向租约，并让对端继续发送没人读取的文件流。
         let cancel = CancelToken::new();
         let wake_cancel = cancel.clone();
         let (result, stop) = {

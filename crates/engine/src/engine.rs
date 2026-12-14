@@ -11,13 +11,13 @@
 //! - 用 `diff` 生成计划（[`Engine::plan`]）与基线读取；
 //! - 文件监听的启停与脏路径收集（[`Engine::start_watching`] / [`Engine::take_dirty`]）；
 //! - 本地根的归一化去重与嵌套重叠预检；
-//! - M6 的严格方向租约（`strict_leases`）与 G2 入站仲裁。
+//! - M6 的同步方向租约（`sync_leases`）与 G2 入站仲裁；严格与宽松模式共用。
 
 use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use localsync_diff::{
@@ -84,9 +84,9 @@ struct ScanConfig {
     force_rehash: bool,
 }
 
-/// 严格同步会话所处阶段（G2 方向互斥的仲裁依据）。
+/// 同步会话所处阶段（G2 方向互斥的仲裁依据）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum StrictPhase {
+pub(crate) enum SyncPhase {
     /// 已抢占方向，正在取对端清单。
     Fetching,
     /// 已拿到清单、正在生成计划 / 等待 G3 确认。
@@ -97,13 +97,39 @@ pub(crate) enum StrictPhase {
     Verifying,
 }
 
-/// 一条映射上的严格方向租约。
-#[derive(Debug, Clone, Copy)]
-struct StrictLease {
+/// 一条映射上的同步方向租约（严格 / 宽松共用）。
+#[derive(Debug, Clone)]
+struct SyncLease {
     directory_id: i64,
     local: DeviceId,
     peer: DeviceId,
-    phase: StrictPhase,
+    phase: SyncPhase,
+    /// 租约存活令牌的弱引用；预演 future / `PreparedSync` 全部丢弃后失效。
+    token: Weak<()>,
+}
+
+impl SyncLease {
+    fn is_active(&self) -> bool {
+        self.token.upgrade().is_some()
+    }
+}
+
+/// 方向租约的存活令牌。
+///
+/// 预演 future 被中途丢弃（宿主断开 / 测试 `select!`）时无法调用
+/// [`Engine::abort_prepare`]；最后一个令牌克隆销毁后弱引用失效，
+/// 租约自动视为已释放，不会把映射永久卡在 `Busy`。
+#[derive(Debug, Clone)]
+pub(crate) struct SyncLeaseGuard(Arc<()>);
+
+impl SyncLeaseGuard {
+    fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    fn token(&self) -> Weak<()> {
+        Arc::downgrade(&self.0)
+    }
 }
 
 /// 编排引擎。持有持久化句柄与清单来源；会话状态由方法参数显式传入。
@@ -120,8 +146,9 @@ pub struct Engine {
     scanning: Option<ScanConfig>,
     /// 已启动的文件监听（本机目录 → watcher）。
     watchers: HashMap<i64, Watcher>,
-    /// 严格同步的方向租约（映射 → 租约）。宽松模式不仲裁。
-    strict_leases: HashMap<MappingId, StrictLease>,
+    /// 同步方向租约（映射 → 租约）。严格与宽松模式共用，保证同一会话
+    /// 同一时刻只处理一个同步方向。
+    sync_leases: HashMap<MappingId, SyncLease>,
     /// 本轮同步里预取窗口达到过的最大深度（诊断用）。
     ///
     /// 1 表示逐文件往返（未协商 `PIPELINED_TRANSFER` 或没有可预取的后续项）。
@@ -162,7 +189,7 @@ impl Engine {
             peer_manifests: HashMap::new(),
             scanning: None,
             watchers: HashMap::new(),
-            strict_leases: HashMap::new(),
+            sync_leases: HashMap::new(),
             pipeline_watermark: 0,
             temp_cleanup: HashMap::new(),
             clock: Arc::new(SystemClock),
@@ -190,7 +217,7 @@ impl Engine {
                 force_rehash: false,
             }),
             watchers: HashMap::new(),
-            strict_leases: HashMap::new(),
+            sync_leases: HashMap::new(),
             pipeline_watermark: 0,
             temp_cleanup: HashMap::new(),
             clock: Arc::new(SystemClock),
@@ -255,59 +282,74 @@ impl Engine {
         Ok(())
     }
 
-    /// 抢占某映射的严格方向。已有活动严格会话时返回 [`EngineError::StrictBusy`]。
-    pub(crate) fn begin_strict(&mut self, session: &Session, mapping_id: MappingId) -> Result<()> {
+    /// 抢占某映射的同步方向。已有活动同步会话时返回 [`EngineError::StrictBusy`]。
+    ///
+    /// 返回的令牌必须与本次预演结果一起存活；令牌全部丢弃即视为释放。
+    pub(crate) fn begin_sync(
+        &mut self,
+        session: &Session,
+        mapping_id: MappingId,
+    ) -> Result<SyncLeaseGuard> {
+        self.sync_leases.retain(|_, lease| lease.is_active());
         let directory_id = self
             .local_directory_of(mapping_id)?
             .ok_or(EngineError::MappingNotAccepted(mapping_id))?;
         if self
-            .strict_leases
+            .sync_leases
             .values()
             .any(|lease| lease.directory_id == directory_id)
         {
             return Err(EngineError::StrictBusy { mapping_id });
         }
-        self.strict_leases.insert(
+        let guard = SyncLeaseGuard::new();
+        self.sync_leases.insert(
             mapping_id,
-            StrictLease {
+            SyncLease {
                 directory_id,
                 local: session.local_device_id(),
                 peer: session.peer_device_id(),
-                phase: StrictPhase::Fetching,
+                phase: SyncPhase::Fetching,
+                token: guard.token(),
             },
         );
-        Ok(())
+        Ok(guard)
     }
 
-    /// 推进严格会话阶段；非严格会话调用是空操作。
-    pub(crate) fn set_strict_phase(&mut self, mapping_id: MappingId, phase: StrictPhase) {
-        if let Some(lease) = self.strict_leases.get_mut(&mapping_id) {
+    /// 推进同步会话阶段；未持有有效租约时是空操作。
+    pub(crate) fn set_sync_phase(&mut self, mapping_id: MappingId, phase: SyncPhase) {
+        if let Some(lease) = self.sync_leases.get_mut(&mapping_id)
+            && lease.is_active()
+        {
             lease.phase = phase;
         }
     }
 
-    /// 释放严格方向。
-    pub(crate) fn end_strict(&mut self, mapping_id: MappingId) {
-        self.strict_leases.remove(&mapping_id);
+    /// 释放同步方向。
+    pub(crate) fn end_sync(&mut self, mapping_id: MappingId) {
+        self.sync_leases.remove(&mapping_id);
     }
 
     /// G2：本机是否应拒绝对端的反向请求。
     ///
     /// 仲裁规则与连接仲裁一致：双方同时发起时设备 ID 小者保留。
-    /// - 本机已进入执行 / 校验阶段：任何反向请求一律拒绝（先发起者优先）；
-    /// - 本机仍在取清单 / 计划：本机较小时拒绝对端（本机胜），较大时先服务对端
+    /// - 同一本机目录已有对其他设备的同步方向：拒绝；
+    /// - 本机已进入计划 / 执行 / 校验阶段：任何反向请求一律拒绝（先发起者优先）；
+    /// - 本机仍在取清单：本机较小时拒绝对端（本机胜），较大时先服务对端
     ///   （对端小者胜，本机稍后会收到对端的 `Busy` 并退让）。
-    pub(crate) fn strict_rejects_inbound(&self, mapping_id: MappingId, peer: DeviceId) -> bool {
+    pub(crate) fn sync_rejects_inbound(&self, mapping_id: MappingId, peer: DeviceId) -> bool {
         let Ok(Some(directory_id)) = self.local_directory_of(mapping_id) else {
             return false;
         };
-        self.strict_leases
+        self.sync_leases
             .values()
-            .filter(|lease| lease.directory_id == directory_id)
-            .any(|lease| match lease.phase {
-                StrictPhase::Executing | StrictPhase::Verifying => true,
-                StrictPhase::Fetching | StrictPhase::Planning => {
-                    lease.local < lease.peer && peer == lease.peer
+            .filter(|lease| lease.is_active() && lease.directory_id == directory_id)
+            .any(|lease| {
+                if lease.peer != peer {
+                    return true;
+                }
+                match lease.phase {
+                    SyncPhase::Fetching => lease.local < lease.peer,
+                    SyncPhase::Planning | SyncPhase::Executing | SyncPhase::Verifying => true,
                 }
             })
     }
@@ -1728,11 +1770,11 @@ impl Engine {
             )
             .await;
         }
-        if self.strict_rejects_inbound(mapping_id, session.peer_device_id()) {
+        if self.sync_rejects_inbound(mapping_id, session.peer_device_id()) {
             return send_fault(
                 session,
                 FaultCode::Busy,
-                &format!("映射 {mapping_id} 的严格同步方向已被占用"),
+                &format!("映射 {mapping_id} 的同步方向已被占用"),
             )
             .await;
         }

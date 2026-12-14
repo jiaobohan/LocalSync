@@ -45,7 +45,7 @@ use crate::{
     Engine, EngineError, HookPoint, Result,
     cancel::CancelToken,
     durability::Durability,
-    engine::{StrictPhase, truncate_detail},
+    engine::{SyncLeaseGuard, SyncPhase, truncate_detail},
     local::LocalSnapshot,
 };
 
@@ -214,6 +214,8 @@ pub struct PreparedSync {
     local: Arc<LocalSnapshot>,
     /// 预演时固定的源端清单（与引擎的清单缓存共享，未变化时无需重传）。
     remote: Arc<Vec<ManifestEntry>>,
+    /// 同步方向租约存活令牌；预演结果丢弃时自动释放。
+    lease: Option<SyncLeaseGuard>,
 }
 
 impl PreparedSync {
@@ -690,7 +692,7 @@ impl Engine {
     /// 同 [`Self::prepare_sync`]，并指定本次判等口径。
     ///
     /// `CompareMode::NameOnly` 只影响"双方同路径"如何判等，不改变扫描、清单交换、
-    /// 严格租约与删除规则；执行与同步后校验沿用同一口径。
+    /// 方向租约与删除规则；执行与同步后校验沿用同一口径。
     pub async fn prepare_sync_with(
         &mut self,
         session: &Session,
@@ -698,17 +700,20 @@ impl Engine {
         mode: SyncMode,
         compare: CompareMode,
     ) -> Result<PreparedSync> {
-        let strict = mode == SyncMode::Strict;
-        if strict {
-            self.begin_strict(session, mapping_id)?;
-        }
-        let prepared = self
+        let lease = self.begin_sync(session, mapping_id)?;
+        match self
             .prepare_sync_inner(session, mapping_id, mode, compare)
-            .await;
-        if prepared.is_err() && strict {
-            self.end_strict(mapping_id);
+            .await
+        {
+            Ok(mut prepared) => {
+                prepared.lease = Some(lease);
+                Ok(prepared)
+            }
+            Err(error) => {
+                self.end_sync(mapping_id);
+                Err(error)
+            }
         }
-        prepared
     }
 
     async fn prepare_sync_inner(
@@ -724,7 +729,7 @@ impl Engine {
         let (_, remote) = self
             .fetch_manifest_with_entries(session, mapping_id)
             .await?;
-        self.set_strict_phase(mapping_id, StrictPhase::Planning);
+        self.set_sync_phase(mapping_id, SyncPhase::Planning);
         // 预演阶段还没有用户选择：冲突保留为 Conflict，执行前再按选择重算。
         let plan = self.plan_from_entries(
             mapping_id,
@@ -755,31 +760,28 @@ impl Engine {
             first_strict_sync,
             local: Arc::new(snapshot),
             remote,
+            lease: None,
         })
     }
 
-    /// 取消预演结果并释放严格方向租约（未执行时使用）。
+    /// 取消预演结果并释放同步方向租约（未执行时使用）。
     pub fn cancel_sync(&mut self, prepared: &PreparedSync) {
-        if prepared.mode == SyncMode::Strict {
-            self.end_strict(prepared.mapping_id);
-        }
+        self.end_sync(prepared.mapping_id);
     }
 
-    /// 中止尚未完成的预演并释放严格方向租约。
+    /// 中止尚未完成的预演并释放同步方向租约。
     ///
     /// 宿主在等待预演时收到断开命令，会直接丢弃 `prepare_sync` 的 future；
     /// 此时没有 `PreparedSync` 可交给 [`Self::cancel_sync`]，需要这个入口清掉
-    /// 已经占用的严格租约（宽松模式为空操作）。预演不写用户数据，中途丢弃
-    /// future 不会留下半完成状态。
-    pub fn abort_prepare(&mut self, mapping_id: MappingId, mode: SyncMode) {
-        if mode == SyncMode::Strict {
-            self.end_strict(mapping_id);
-        }
+    /// 已经占用的方向租约（严格 / 宽松共用）。预演不写用户数据，中途丢弃
+    /// future 不会留下半完成状态。`_mode` 保留用于调用方兼容。
+    pub fn abort_prepare(&mut self, mapping_id: MappingId, _mode: SyncMode) {
+        self.end_sync(mapping_id);
     }
 
     /// 执行预演结果：按用户选择重新生成计划 → 执行 → 校验。
     ///
-    /// 无论成功失败，严格方向租约都在返回前释放。CLI 与测试使用这个入口；
+    /// 无论成功失败，同步方向租约都在返回前释放。CLI 与测试使用这个入口；
     /// 宿主改用 [`Self::execute_sync_with_cancel`]，以便执行期间响应用户取消。
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_sync(
@@ -812,7 +814,7 @@ impl Engine {
     /// - 跳过一致性校验，终局为 [`SyncTerminal::Cancelled`]，由宿主记
     ///   `sync_log.status = 3` + 可读原因。
     ///
-    /// 令牌命中后不立即返回，而是走普通错误路径退出，因此严格方向租约、
+    /// 令牌命中后不立即返回，而是走普通错误路径退出，因此同步方向租约、
     /// 落盘屏障与日志计数仍按原有顺序收尾。
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_sync_with_cancel(
@@ -826,7 +828,6 @@ impl Engine {
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<PullSummary> {
         let mapping_id = prepared.mapping_id;
-        let strict = prepared.mode == SyncMode::Strict;
         let result = self
             .execute_sync_inner(
                 session,
@@ -838,9 +839,7 @@ impl Engine {
                 progress,
             )
             .await;
-        if strict {
-            self.end_strict(mapping_id);
-        }
+        self.end_sync(mapping_id);
         result
     }
 
@@ -904,7 +903,7 @@ impl Engine {
             prepared.compare,
         )?;
 
-        self.set_strict_phase(mapping_id, StrictPhase::Executing);
+        self.set_sync_phase(mapping_id, SyncPhase::Executing);
         let mut baselines = self.baselines(mapping_id)?;
         let mut summary = PullSummary {
             compare: prepared.compare,
@@ -1016,7 +1015,7 @@ impl Engine {
             return Ok(summary);
         }
         self.hit(HookPoint::SyncBeforeVerify)?;
-        self.set_strict_phase(mapping_id, StrictPhase::Verifying);
+        self.set_sync_phase(mapping_id, SyncPhase::Verifying);
         summary.verify_diff = self
             .verify_mapping(session, mapping_id, mode, prepared.compare)
             .await?;
@@ -1816,11 +1815,11 @@ impl Engine {
             )
             .await;
         }
-        if self.strict_rejects_inbound(mapping_id, session.peer_device_id()) {
+        if self.sync_rejects_inbound(mapping_id, session.peer_device_id()) {
             return send_file_abort(
                 session,
                 FaultCode::Busy,
-                &format!("映射 {mapping_id} 的严格同步方向已被占用"),
+                &format!("映射 {mapping_id} 的同步方向已被占用"),
             )
             .await;
         }

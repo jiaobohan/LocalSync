@@ -646,10 +646,10 @@ async fn run_pull(args: &mut Arguments) -> Result<(), CliError> {
                     log_id,
                     SyncStatus::Failed,
                     None,
-                    Some("严格同步方向被占用（Busy）"),
+                    Some("同步方向被占用（Busy）"),
                     now_ms(),
                 );
-                println!("对端正在执行严格同步：本端退让，转入服务模式等待对端完成……");
+                println!("对端正在执行同步：本端退让，转入服务模式等待对端完成……");
                 match engine.serve(&session).await {
                     Ok(()) => {}
                     Err(error) if is_connection_closed(&error) => {}

@@ -319,7 +319,7 @@ Windows 兼容性检查（`check_windows_compat()`，由拉取侧在目标为 Wi
 | 1 | `Unauthorized` | 未配对、超出授权范围 |
 | 2 | `UnknownMapping` | 映射不存在或已删除 |
 | 3 | `PathRejected` | 路径校验失败、折叠碰撞、Windows 不兼容 |
-| 4 | `Busy` | 严格模式方向被占、并发超限 |
+| 4 | `Busy` | 同步方向被占（严格 / 宽松的 G2 仲裁）、并发超限 |
 | 5 | `Aborted` | 主动中止（取消同步、断点放弃） |
 | 6 | `Internal` | 本端内部错误；`detail` 给可读原因，可含路径，但不得含私钥 / 凭据 |
 

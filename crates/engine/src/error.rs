@@ -96,7 +96,8 @@ pub enum EngineError {
     #[error("本地目录与已有映射 {existing} 重叠")]
     MappingRootConflict { existing: MappingId },
 
-    #[error("映射 {mapping_id} 已有活动的严格同步方向")]
+    /// 兼容命名：严格与宽松同步共用的方向互斥错误。
+    #[error("映射 {mapping_id} 已有活动的同步方向")]
     StrictBusy { mapping_id: MappingId },
 
     #[error("用户取消了严格模式的删除")]

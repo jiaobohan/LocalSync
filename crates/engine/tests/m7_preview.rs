@@ -336,8 +336,33 @@ async fn cancelled_preview_releases_strict_lease_and_writes_nothing() {
     engine.cancel_sync(&prepared);
 }
 
+/// 宽松预演同样占用方向租约，取消后释放；避免双方同时拉取。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn loose_preview_holds_and_releases_sync_direction() {
+    let (source, _target, mut engine, mapping, session) = setup().await;
+    source.write("remote.txt", b"from source");
+
+    let prepared = engine
+        .prepare_sync(&session, mapping, SyncMode::Loose)
+        .await
+        .unwrap();
+    match engine
+        .prepare_sync(&session, mapping, SyncMode::Loose)
+        .await
+    {
+        Err(EngineError::StrictBusy { .. }) => {}
+        other => panic!("宽松预演期间第二次预演应被拒绝，实际 {other:?}"),
+    }
+    engine.cancel_sync(&prepared);
+    let prepared = engine
+        .prepare_sync(&session, mapping, SyncMode::Loose)
+        .await
+        .unwrap();
+    engine.cancel_sync(&prepared);
+}
+
 /// 宿主在等待预演时丢弃 future，拿不到 `PreparedSync`，必须用 `abort_prepare`
-/// 释放严格租约；否则同一目录的下一次严格预演会一直 `StrictBusy`。
+/// 释放方向租约；否则同一目录的下一次严格预演会一直 `StrictBusy`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn abort_prepare_releases_strict_lease_without_prepared_result() {
     let (source, _target, mut engine, mapping, session) = setup().await;

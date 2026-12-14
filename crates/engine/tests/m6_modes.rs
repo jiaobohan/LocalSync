@@ -1059,6 +1059,95 @@ async fn simultaneous_strict_sync_keeps_only_the_smaller_device_direction() {
     }
 }
 
+/// 一方发起同步；若被对端 `Busy` 拒绝则转入服务模式，直到胜方结束会话。
+/// 返回 `(是否保留方向, 终局摘要)`。
+async fn race_direction(
+    engine: &mut Engine,
+    session: &Arc<Session>,
+    mapping: MappingId,
+    mode: SyncMode,
+) -> Result<(bool, PullSummary), EngineError> {
+    let mut previews = Vec::new();
+    let result = run_sync(
+        engine,
+        session,
+        mapping,
+        mode,
+        &HashMap::new(),
+        None,
+        true,
+        &mut previews,
+    )
+    .await;
+    match result {
+        Ok(summary) => {
+            let _ = session
+                .send_message(&Msg::Bye(Bye {
+                    reason: ByeReason::SessionEnd,
+                }))
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            session.close();
+            Ok((true, summary))
+        }
+        Err(error) if is_busy(&error) => {
+            let served = engine.serve(session).await;
+            session.close();
+            if let Err(error) = served
+                && !is_connection_closed(&error)
+            {
+                return Err(error);
+            }
+            Ok((false, PullSummary::default()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_loose_sync_arbitrates_one_direction() {
+    let a_endpoint = endpoint("arb-loose-a");
+    let b_endpoint = endpoint("arb-loose-b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    assert_ne!(a_id, b_id, "设备 ID 必须不同");
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    let a_root = TempDir::new("loose-arb-a");
+    let b_root = TempDir::new("loose-arb-b");
+    a_root.write("a.txt", b"only a");
+    b_root.write("b.txt", b"only b");
+
+    let mut engine_a = engine(b_id);
+    let mut engine_b = engine(a_id);
+    let mapping = setup_mapping(&mut engine_a, &mut engine_b, a_id, b_id, &a_root, &b_root);
+
+    let (a_result, b_result) = tokio::join!(
+        race_direction(&mut engine_a, &a_session, mapping, SyncMode::Loose),
+        race_direction(&mut engine_b, &b_session, mapping, SyncMode::Loose),
+    );
+    let (a_won, a_summary) = a_result.unwrap();
+    let (b_won, b_summary) = b_result.unwrap();
+    assert_ne!(a_won, b_won, "两端必须恰好有一方保留方向");
+
+    if a_id < b_id {
+        assert!(a_won, "设备 ID 较小的一方必须保留方向");
+        assert_eq!(a_summary.terminal, SyncTerminal::Consistent);
+        assert_eq!(a_summary.verify_diff, 0);
+        assert_eq!(a_root.read("a.txt"), b"only a", "宽松模式保留本机独有文件");
+        assert_eq!(a_root.read("b.txt"), b"only b");
+        assert_eq!(b_root.read("b.txt"), b"only b");
+        assert!(!b_root.exists("a.txt"), "败方不得被同步");
+    } else {
+        assert!(b_won, "设备 ID 较小的一方必须保留方向");
+        assert_eq!(b_summary.terminal, SyncTerminal::Consistent);
+        assert_eq!(b_summary.verify_diff, 0);
+        assert_eq!(b_root.read("a.txt"), b"only a");
+        assert_eq!(b_root.read("b.txt"), b"only b", "宽松模式保留本机独有文件");
+        assert_eq!(a_root.read("a.txt"), b"only a");
+        assert!(!a_root.exists("b.txt"), "败方不得被同步");
+    }
+}
+
 fn is_busy(error: &EngineError) -> bool {
     matches!(
         error,
