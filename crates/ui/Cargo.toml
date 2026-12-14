@@ -57,50 +57,8 @@ i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-software"
 # 仅用于读取无头渲染缓冲并做布局像素断言，不写图片文件。
 image = { version = "0.25.10", default-features = false }
 
-# M8a：先让界面壳在真机跑起来；Kotlin 胶水（权限 / 前台服务 / MulticastLock）
-# 在 M8c 接入，这里只声明运行时会用到的权限。
-[package.metadata.android]
-package = "dev.localsync"
-apk_name = "localsync"
-build_targets = ["aarch64-linux-android"]
-label = "LocalSync"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.INTERNET"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.ACCESS_NETWORK_STATE"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.ACCESS_WIFI_STATE"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.CHANGE_WIFI_MULTICAST_STATE"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.MANAGE_EXTERNAL_STORAGE"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.POST_NOTIFICATIONS"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.FOREGROUND_SERVICE"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.FOREGROUND_SERVICE_DATA_SYNC"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.VIBRATE"
-
-[package.metadata.android.sdk]
-min_sdk_version = 30
-target_sdk_version = 35
-
-[package.metadata.android.application]
-label = "LocalSync"
-debuggable = true
-theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-extract_native_libs = true
+# Android 清单与打包归 M8c：清单在 crates/ui/android/AndroidManifest.xml，
+# APK 由 tools/android/build-apk.sh 组装（cargo-apk 不支持服务组件与 classes.dex）。
 
 # Slint 生成代码带 `#[allow(unsafe_code)]`，不能与 workspace 的 forbid 共存。
 # 与 platform 一样逐条复刻 workspace 规则，只把 unsafe 放宽到 deny。

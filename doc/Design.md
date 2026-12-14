@@ -136,7 +136,7 @@
 
 ## 四、平台要点
 
-**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
+**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；会话日志导出到系统「下载/LocalSync」；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
 
 **Windows**：安装器预置防火墙规则；保留名、ADS、大小写不敏感、长路径；原子替换用 `ReplaceFileW` / `MoveFileExW(REPLACE_EXISTING)`（`fs::rename` 在目标存在时失败）；二期接 USN。
 
@@ -146,7 +146,7 @@
 
 - **核心与 UI 分离**：引擎不含 UI，UI 只通过命令 / 事件通道交互；UI 结构见 `doc/UI.md`。
 - **引擎先行**：两个命令行实例完成全部联调，UI 最后接入。
-- **胶水极薄**：Kotlin 只做前台服务、权限、网络绑定、密钥保护；只传控制信息，文件数据不跨语言边界；FFI 边界 `catch_unwind`。
+- **胶水极薄**：Java 只做前台服务、权限、网络绑定、媒体库与密钥保护（构建链无 Kotlin 编译器）；接口不超过 10 个，只传控制信息，文件数据不跨语言边界；FFI 边界 `catch_unwind`。
 - **协议无角色化**：消息对两端一致，QUIC 角色仅用于连接仲裁。
 
 ### 引擎与界面：命令 / 事件通道

@@ -117,11 +117,65 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "android")]
+mod imp {
+    use crate::jni::{load_class, with_context};
+    use crate::{PlatformError, Result};
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JByteArray, JObject, JValue},
+    };
+
+    /// 用 Android Keystore 的 AES-GCM 密钥包裹私钥种子。
+    ///
+    /// Keystore 里只有不可导出的密钥；密文格式（`iv` 长度、`iv`、密文）由
+    /// `crates/platform/android/java/dev/localsync/Glue.java` 定义。
+    pub(crate) fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
+        wrap(Method::Protect, plaintext)
+    }
+
+    /// 解开 [`protect`] 的输出。
+    pub(crate) fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
+        wrap(Method::Unprotect, ciphertext)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Method {
+        Protect,
+        Unprotect,
+    }
+
+    fn wrap(method: Method, data: &[u8]) -> Result<Vec<u8>> {
+        let outcome = with_context(|env, app| {
+            let class = load_class(env, app, jni_str!("dev.localsync.Glue"))?;
+            let input = env.byte_array_from_slice(data)?;
+            let input: JObject = input.into();
+            let (name, sig) = match method {
+                Method::Protect => (jni_str!("protectKey"), jni_sig!("([B)[B")),
+                Method::Unprotect => (jni_str!("unprotectKey"), jni_sig!("([B)[B")),
+            };
+            let output = env
+                .call_static_method(&class, name, sig, &[JValue::Object(&input)])?
+                .l()?;
+            let output = JByteArray::cast_local(env, output)?;
+            env.convert_byte_array(output)
+        });
+        outcome.map_err(|error| match method {
+            Method::Protect => PlatformError::Protect {
+                detail: error.to_string(),
+            },
+            Method::Unprotect => PlatformError::Unprotect {
+                detail: error.to_string(),
+            },
+        })
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 mod imp {
     use crate::Result;
 
-    /// Unix 上没有进程级密钥保护：依赖 `0700` 目录 + `0600` 文件。
+    /// 桌面 Unix 没有进程级密钥保护：依赖 `0700` 目录 + `0600` 文件。
     pub(crate) fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
         Ok(plaintext.to_vec())
     }

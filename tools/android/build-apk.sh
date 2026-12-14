@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Android APK 组装（M8）：cargo-ndk 出 .so，build-tools 组包，不走 Gradle。
+#
+# 用法：tools/android/build-apk.sh [--release]
+#   - 需要 ANDROID_HOME 与 ANDROID_NDK_HOME；
+#   - 调试签名默认用 ~/.android/debug.keystore，可用 ANDROID_DEBUG_KEYSTORE 覆盖；
+#   - 产物 target/apk/localsync.apk（不入库）。
+#
+# 只用 javac + d8 出 classes.dex、aapt2 出清单、zipalign 做 16 KB 页面段对齐，
+# 因此 Java 胶水的源码必须在 crates/platform/android/java 下（Kotlin 需要额外编译器）。
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+
+SDK="${ANDROID_HOME:?请设置 ANDROID_HOME 指向 Android SDK}"
+NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK:-}}"
+if [ -z "$NDK" ]; then
+    echo "请设置 ANDROID_NDK_HOME（skia-bindings 也依赖 ANDROID_NDK）" >&2
+    exit 1
+fi
+
+BUILD_TOOLS="$SDK/build-tools/35.0.0"
+JAR="$SDK/platforms/android-35/android.jar"
+D8="$BUILD_TOOLS/d8.bat"; [ -f "$D8" ] || D8="$BUILD_TOOLS/d8"
+AAPT2="$BUILD_TOOLS/aapt2.exe"; [ -f "$AAPT2" ] || AAPT2="$BUILD_TOOLS/aapt2"
+ZIPALIGN="$BUILD_TOOLS/zipalign.exe"; [ -f "$ZIPALIGN" ] || ZIPALIGN="$BUILD_TOOLS/zipalign"
+APKSIGNER="$BUILD_TOOLS/apksigner.bat"; [ -f "$APKSIGNER" ] || APKSIGNER="$BUILD_TOOLS/apksigner"
+JAVAC="javac"
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
+    JAVAC="$JAVA_HOME/bin/javac"
+fi
+KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
+
+PROFILE_ARGS=()
+OUT="target/apk"
+PROFILE_DIR="debug"
+for arg in "$@"; do
+    case "$arg" in
+        --release|-r) PROFILE_ARGS+=(--release); PROFILE_DIR="release" ;;
+        *) echo "未知参数：$arg" >&2; exit 2 ;;
+    esac
+done
+
+if [ ! -f "$KEYSTORE" ]; then
+    echo "缺少调试签名库：$KEYSTORE（或用 ANDROID_DEBUG_KEYSTORE 指定）" >&2
+    exit 1
+fi
+
+rm -rf "$OUT"
+mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/jniLibs"
+
+export ANDROID_NDK_HOME="$NDK"
+export ANDROID_NDK="$NDK"
+export ANDROID_PLATFORM="android-35"
+# android-build 在部分环境找不到 SDK 平台，显式给出 else 会 panic。
+export ANDROID_JAR="$JAR"
+export ANDROID_D8_JAR="$BUILD_TOOLS/lib/d8.jar"
+# NDK r27 默认 4 KB；漏掉这里真机 16 KB 页面会拒绝加载。
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+
+echo "==> cargo ndk build"
+cargo ndk -t arm64-v8a --platform 30 build -p localsync-ui --lib "${PROFILE_ARGS[@]}"
+# cargo-ndk 的 -o 会走 JSON 协议名，这里直接按 target 目录取产物更稳。
+mkdir -p "$OUT/jniLibs/arm64-v8a"
+cp "target/aarch64-linux-android/$PROFILE_DIR/liblocalsync_ui_app.so" "$OUT/jniLibs/arm64-v8a/"
+
+echo "==> javac + d8"
+# shellcheck disable=SC2046
+"$JAVAC" -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath "$JAR" \
+    -d "$OUT/classes" $(find crates/platform/android/java -name '*.java')
+# shellcheck disable=SC2046
+"$D8" --lib "$JAR" --min-api 30 --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+
+echo "==> aapt2 link"
+"$AAPT2" link -o "$OUT/base.apk" -I "$JAR" \
+    --manifest crates/ui/android/AndroidManifest.xml \
+    --min-sdk-version 30 --target-sdk-version 35
+
+echo "==> 组装 classes.dex 与 jniLibs"
+python - "$OUT/base.apk" "$OUT/dex/classes.dex" "$OUT/jniLibs" "$OUT/unsigned.apk" <<'PY'
+import os
+import sys
+import zipfile
+
+base, dex, libs, out = sys.argv[1:5]
+with zipfile.ZipFile(base) as src, zipfile.ZipFile(out, "w") as dst:
+    for item in src.infolist():
+        dst.writestr(item, src.read(item.filename), compress_type=item.compress_type)
+    # classes.dex 必须在 APK 根目录；.so 保持未压缩，交给 zipalign 做页面段对齐。
+    dst.write(dex, "classes.dex", compress_type=zipfile.ZIP_STORED)
+    for abi in sorted(os.listdir(libs)):
+        for name in sorted(os.listdir(os.path.join(libs, abi))):
+            path = os.path.join(libs, abi, name)
+            dst.write(path, "lib/%s/%s" % (abi, name), compress_type=zipfile.ZIP_STORED)
+PY
+
+echo "==> zipalign + apksigner"
+"$ZIPALIGN" -f -P 16 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
+    --ks-key-alias androiddebugkey --out "$OUT/localsync.apk" "$OUT/aligned.apk"
+
+echo "APK: $OUT/localsync.apk"

@@ -149,10 +149,23 @@ impl IdentityStore {
     fn load_from_file(&mut self) -> Result<Identity> {
         let path = self.key_path();
         let identity = match fs::read(&path) {
-            Ok(blob) => {
-                let plaintext = secure::unprotect(&blob)?;
-                identity_from_der(&plaintext)?
-            }
+            Ok(blob) => match secure::unprotect(&blob) {
+                Ok(plaintext) => identity_from_der(&plaintext)?,
+                Err(error) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        // M8 之前的 Android 版本写的是 0600 明文：能解析成身份就
+                        // 就地升级为 Keystore 密文，不丢设备 ID、也不留下明文副本。
+                        if let Ok(identity) = identity_from_der(&blob) {
+                            let wrapped = secure::protect(identity.key_der())?;
+                            write_atomic(&path, &wrapped)?;
+                            self.protection = file_protection();
+                            return Ok(identity);
+                        }
+                    }
+                    return Err(error);
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let identity = Identity::generate()?;
                 let blob = secure::protect(identity.key_der())?;
@@ -197,7 +210,11 @@ const fn file_protection() -> KeyProtection {
     {
         KeyProtection::Dpapi
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        KeyProtection::Keystore
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         KeyProtection::FilePermissions
     }

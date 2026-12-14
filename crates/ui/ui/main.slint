@@ -721,8 +721,16 @@ component SelfDetails inherits VerticalBox {
     in property <string> device-id-full;
     in property <string> listen;
     in property <string> protection;
+    // Android 全文件权限与通知权限：桌面恒为 false，不渲染这两行。
+    in property <bool> show-storage;
+    in property <string> storage-permission;
+    in property <bool> show-notifications;
+    in property <string> notification-permission;
 
     callback edit-name();
+    callback grant-storage();
+    callback grant-notifications();
+    callback export-logs();
 
     spacing: Theme.space-2xs;
 
@@ -743,6 +751,13 @@ component SelfDetails inherits VerticalBox {
             min-control-width: 64px;
             accessible-label: "修改本机设备名";
             clicked => { root.edit-name(); }
+        }
+        AppButton {
+            text: "导出日志";
+            small: true;
+            min-control-width: 80px;
+            accessible-label: "导出最近的会话日志";
+            clicked => { root.export-logs(); }
         }
     }
 
@@ -787,6 +802,48 @@ component SelfDetails inherits VerticalBox {
             horizontal-stretch: 1;
             vertical-alignment: center;
             overflow: elide;
+        }
+    }
+
+    // 共享存储是只读源：没有全文件权限时只能看内部目录，所以在授权前主动提示。
+    if root.show-storage : HorizontalBox {
+        spacing: Theme.space-2;
+        FieldLabel { text: "存储权限"; width: 76px; vertical-alignment: center; }
+        Text {
+            text: root.storage-permission;
+            font-size: Theme.font-small;
+            color: root.storage-permission == "已授权" ? Theme.success : Theme.warning;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.storage-permission != "已授权" : AppButton {
+            text: "授权";
+            small: true;
+            min-control-width: 64px;
+            accessible-label: "打开系统存储权限设置";
+            clicked => { root.grant-storage(); }
+        }
+    }
+
+    // 同步期的进度通知需要通知权限；被系统关掉时给一个入口，而不是静默没有通知。
+    if root.show-notifications : HorizontalBox {
+        spacing: Theme.space-2;
+        FieldLabel { text: "通知权限"; width: 76px; vertical-alignment: center; }
+        Text {
+            text: root.notification-permission;
+            font-size: Theme.font-small;
+            color: root.notification-permission == "已授权" ? Theme.success : Theme.warning;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.notification-permission != "已授权" : AppButton {
+            text: "授权";
+            small: true;
+            min-control-width: 64px;
+            accessible-label: "申请通知权限";
+            clicked => { root.grant-notifications(); }
         }
     }
 }
@@ -1447,7 +1504,16 @@ export component MainWindow inherits Window {
     // 退出确认。
     in property <bool> quit-confirm-open: false;
 
+    // Android 全文件权限与通知权限：非 Android 恒为「不适用」，不显示入口。
+    in property <bool> show-storage-permission: false;
+    in property <string> storage-permission: "已授权";
+    in property <bool> show-notification-permission: false;
+    in property <string> notification-permission: "已授权";
+
     callback edit-device-name();
+    callback export-logs();
+    callback request-storage-permission();
+    callback request-notification-permission();
     callback request-quit();
     callback confirm-quit();
     callback cancel-quit();
@@ -2881,7 +2947,14 @@ export component MainWindow inherits Window {
                                 device-id-full: root.device-id-full;
                                 listen: root.listen;
                                 protection: root.protection;
+                                show-storage: root.show-storage-permission;
+                                storage-permission: root.storage-permission;
+                                show-notifications: root.show-notification-permission;
+                                notification-permission: root.notification-permission;
                                 edit-name => { root.edit-device-name(); }
+                                grant-storage => { root.request-storage-permission(); }
+                                export-logs => { root.export-logs(); }
+                                grant-notifications => { root.request-notification-permission(); }
                             }
                         }
                     }

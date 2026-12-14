@@ -8,17 +8,29 @@
 //! - Linux 桌面：Secret Service（登录钥匙环，静态加密）；没有可用的钥匙环时
 //!   回退 `0700` 目录 + `0600` 文件，并由调用方告警（保护级别见
 //!   [`KeyProtection`]）；
-//! - Android：`0700` + `0600` 文件（系统 Keystore 接入归 M8）；
+//! - Android：Android Keystore（不可导出 AES-GCM 密钥包裹私钥种子）；
 //! - 其它平台：显式拒绝，不静默降级。
+//!
+//! Android 系统组件的胶水（全文件权限等）见 [`storage_access_granted`] 与
+//! [`request_storage_access`]：非 Android 返回“不适用”，业务层不得把 `None` 当未授权；
+//! 同步期前台服务与通知见 [`foreground`]，发现期的 Wi-Fi 绑定与多播锁见
+//! [`network`]，同步后的媒体库刷新见 [`media`]，桌面均为空操作。
 //!
 //! 私钥明文只在内存中短暂存在，**不**写日志、不进数据库。
 
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod export;
+pub mod foreground;
+mod glue;
 mod haptic;
+#[cfg(target_os = "android")]
+mod jni;
 #[cfg(all(unix, not(target_os = "android")))]
 mod keyring;
+pub mod media;
+pub mod network;
 mod path;
 mod roots;
 mod secure;
@@ -27,6 +39,10 @@ mod transfer;
 mod watch;
 mod window;
 
+pub use glue::{
+    notification_access_granted, request_notification_access, request_storage_access,
+    storage_access_granted,
+};
 pub use haptic::tap as haptic_tap;
 pub use path::{decode_path, decode_relative_path, encode_path, encode_relative_path};
 pub use roots::{
@@ -49,6 +65,8 @@ pub enum KeyProtection {
     Dpapi,
     /// Linux Secret Service（登录钥匙环，静态加密）。
     SecretService,
+    /// Android Keystore（不可导出 AES 密钥包裹私钥种子）。
+    Keystore,
     /// 仅文件权限：`0700` 目录 + `0600` 文件。
     FilePermissions,
 }
@@ -57,7 +75,7 @@ impl KeyProtection {
     /// 是否由操作系统的密钥存储保护（DPAPI / Secret Service）。
     #[must_use]
     pub const fn is_system_key_store(self) -> bool {
-        matches!(self, Self::Dpapi | Self::SecretService)
+        matches!(self, Self::Dpapi | Self::SecretService | Self::Keystore)
     }
 }
 
@@ -99,6 +117,9 @@ pub enum PlatformError {
 
     #[error("时间戳超出可表示范围：{value}")]
     InvalidTimestamp { value: i64 },
+
+    #[error("系统胶水调用失败：{detail}")]
+    Glue { detail: String },
 
     #[error("协议路径：{0}")]
     Proto(#[from] localsync_proto::ProtoError),

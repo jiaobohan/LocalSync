@@ -230,6 +230,25 @@ impl Store {
     }
 
     /// 某映射最近一条同步记录。
+    /// 最近的同步记录（新的在前），供会话日志导出。
+    pub fn recent_sync_logs(&self, limit: u32) -> Result<Vec<SyncLogRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT log_id, mapping_id, session_id, peer_device_id, mode,
+                    started_at, finished_at, status, pulled_files, pulled_bytes,
+                    deleted_items, conflicted_items, pending_items, verify_diff,
+                    abort_reason, content_verified
+               FROM sync_log
+              ORDER BY started_at DESC, log_id DESC
+              LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], map_record)?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
     pub fn latest_sync_log(&self, mapping_id: MappingId) -> Result<Option<SyncLogRecord>> {
         let record = self
             .connection
@@ -402,6 +421,54 @@ mod tests {
         assert_eq!(record.finished_at, Some(200));
         assert_eq!(record.verify_diff, Some(0));
         assert_eq!(record.pulled_files, 1);
+    }
+
+    #[test]
+    fn recent_logs_are_newest_first_and_limited() {
+        let mapping = MappingId::from_bytes([1; 16]);
+        let peer = [2; 32];
+        let mut store = store_with_mapping(peer, mapping);
+        let first = store
+            .begin_sync(
+                mapping,
+                SessionId::from_bytes([5; 16]),
+                peer,
+                SyncMode::Loose,
+                true,
+                100,
+            )
+            .unwrap();
+        let second = store
+            .begin_sync(
+                mapping,
+                SessionId::from_bytes([6; 16]),
+                peer,
+                SyncMode::Strict,
+                true,
+                200,
+            )
+            .unwrap();
+        store
+            .finish_sync(second, SyncStatus::Consistent, Some(0), None, 300)
+            .unwrap();
+
+        let recent = store.recent_sync_logs(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].log_id, second, "新的会话记录排在前面");
+        assert_eq!(recent[1].log_id, first);
+
+        let limited = store.recent_sync_logs(1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].log_id, second);
+        store
+            .finish_sync(first, SyncStatus::Failed, None, Some("cancelled"), 400)
+            .unwrap();
+        assert_eq!(
+            store.recent_sync_logs(10).unwrap()[1]
+                .abort_reason
+                .as_deref(),
+            Some("cancelled")
+        );
     }
 
     #[test]

@@ -85,17 +85,25 @@ cargo test --release -p localsync-engine --test perf_transfer --offline perf_man
 
 ### Android 构建
 
+APK 由 `tools/android/build-apk.sh` 组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 出清单，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
+
 ```bash
+export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+export ANDROID_NDK="$ANDROID_NDK_HOME"          # skia-bindings 只认这两个变量，缺了直接 panic
+export ANDROID_PLATFORM="android-35"
 export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
 export ANDROID_D8_JAR="$ANDROID_HOME/build-tools/35.0.0/lib/d8.jar"
-export SKIA_BINARIES_URL='http://127.0.0.1:8765/{tag}/skia-binaries-{key}.tar.gz'   # 准备方式见 T1
 export RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
 
-cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline
-cargo apk build --lib -p localsync-ui --target aarch64-linux-android
+cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline   # 定向检查，不进四条门禁
+tools/android/build-apk.sh            # → target/apk/localsync.apk（加 --release 出 release 包）
 ```
 
-APK 产物位于 cargo-apk 输出目录（不入库）。Android NDK check 不在四条门禁内，改动 `ui` / `platform` / `fs` 时单独执行。
+- 不走 Gradle：`cargo-apk` 不编译 Java、清单里也没有 `<service>`，而本机 Gradle 8.2 / AGP 组合对 SDK 35 不友好；脚本沿用 T1 已验过的 build-tools 流程；
+- Java 胶水源码在 `crates/platform/android/java`，Rust 入口是 `crates/platform/src/{jni,glue,foreground,network}.rs`（方法名与 JNI 签名一一对应）；
+- 启动组件是 `dev.localsync.MainActivity`（继承 `NativeActivity`，只为把 Activity 交给胶水层做运行时授权），`am start -n dev.localsync/dev.localsync.MainActivity`；
+- debug APK 约 535 MB（Skia 调试符号未 strip），`adb install` 约 20 s；产物与 `target/` 一样不入库；
+- 改动 `ui` / `platform` / `fs` 时跑 NDK check；真机安装授权见「环境限制」。
 
 ## 四、依赖与理由
 
@@ -143,6 +151,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 只有 Windows 与 Android target，缺 Linux C 工具链 | `ring` / SQLite 交叉构建需要 `x86_64-linux-gnu-gcc`，本机无法完成 Debian 全量 check | Secret Service 适配已用独立临时 crate 编译验证；Debian 原生构建与钥匙环实测必须另机执行 |
 | 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址） | v1 只承诺 IPv4 局域网；IPv6-only 网络二期评估 |
 | Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`；全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |
+| Android 真机 USB 安装 | 开发者选项未开「USB 安装」或设备锁屏时，`adb install` 报 `INSTALL_FAILED_ABORTED: User rejected permissions` | 安装前唤醒并解锁，在开发者选项授权「USB 安装」 |
 
 ## 七、门禁结果
 

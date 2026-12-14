@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 清单的唯一来源（M8c）：APK 由 tools/android/build-apk.sh 组装，
+  Rust 侧 .so 名与 android.app.lib_name 必须一致。权限改动只改这里。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.localsync"
+    android:versionCode="16777472"
+    android:versionName="0.1.0">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:label="LocalSync"
+        android:debuggable="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+        android:extractNativeLibs="true">
+
+        <!-- 继承 NativeActivity，只为了把 Activity 交给胶水层做运行时授权。
+             android-activity 的入口仍走 NativeActivity 的原生方法。 -->
+        <activity
+            android:name="dev.localsync.MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|keyboardHidden|screenSize">
+            <meta-data android:name="android.app.lib_name" android:value="localsync_ui_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- 同步期间的前台服务（M8c）：结束即停，不做常驻进程。 -->
+        <service
+            android:name="dev.localsync.SyncService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

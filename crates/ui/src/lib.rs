@@ -57,6 +57,40 @@ const SHORT_HEIGHT: f32 = 560.0;
 const REMOTE_ROW_LIMIT: usize = 5000;
 
 /// 按窗口逻辑尺寸刷新布局断点；运行期轮询与测试夹具共用同一份判定。
+/// Android 全文件权限：桌面返回 `None`，整行入口隐藏；Android 每 1 s 重查一次，
+/// 覆盖「系统设置页返回」这类不产生事件的状态变化。
+fn sync_notification_permission(window: &MainWindow) {
+    let Some(enabled) = localsync_platform::notification_access_granted() else {
+        window.set_show_notification_permission(false);
+        return;
+    };
+    window.set_show_notification_permission(true);
+    let label: SharedString = if enabled {
+        "已授权".into()
+    } else {
+        "未授权".into()
+    };
+    if window.get_notification_permission() != label {
+        window.set_notification_permission(label);
+    }
+}
+
+fn sync_storage_permission(window: &MainWindow) {
+    let Some(granted) = localsync_platform::storage_access_granted() else {
+        window.set_show_storage_permission(false);
+        return;
+    };
+    window.set_show_storage_permission(true);
+    let label: SharedString = if granted {
+        "已授权".into()
+    } else {
+        "未授权".into()
+    };
+    if window.get_storage_permission() != label {
+        window.set_storage_permission(label);
+    }
+}
+
 fn apply_layout_flags(window: &MainWindow, width: f32, height: f32) {
     window.set_compact(window.get_mobile() || width < COMPACT_WIDTH || height < COMPACT_HEIGHT);
     window.set_narrow(!window.get_mobile() && width < NARROW_WIDTH);
@@ -129,6 +163,8 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_picker_entries(ModelRc::from(Rc::clone(&models.picker_entries)));
     window.set_preview_filters(ModelRc::from(Rc::clone(&models.preview_filters)));
     window.set_status("正在等待宿主就绪……".into());
+    sync_storage_permission(&window);
+    sync_notification_permission(&window);
 
     wire_callbacks(&window, &host, &state, &models);
     wire_close_request(&window, &state);
@@ -143,6 +179,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_minimized = window_minimized(&window);
     let mut last_focused = window_focused(&window);
     let mut repaint_pulse_frames = 0_u8;
+    let mut permission_ticks = 0_u32;
     sync_title_bar(&window, last_dark);
 
     // 100ms 轮询：宿主事件只在本机吞吐，轮询延迟对界面无感；不用额外异步线程。
@@ -156,6 +193,12 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            // 系统权限页返回后没有任何事件，按 1 s 节拍重查，避免整行状态停在旧值。
+            permission_ticks = permission_ticks.wrapping_add(1);
+            if permission_ticks.is_multiple_of(10) {
+                sync_storage_permission(&window);
+                sync_notification_permission(&window);
+            }
             let scale = window.window().scale_factor();
             #[allow(clippy::cast_precision_loss)]
             let (logical_width, logical_height) = (
@@ -695,6 +738,61 @@ fn wire_callbacks(
     state: &Rc<RefCell<UiState>>,
     models: &Models,
 ) {
+    window.on_export_logs({
+        let weak = window.as_weak();
+        let host = Rc::clone(host);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if host.borrow_mut().send(HostCommand::ExportLogs) {
+                window.set_status_error(false);
+                window.set_status("正在导出会话日志…".into());
+            } else {
+                window.set_status_error(true);
+                window.set_status("宿主已停止，无法导出日志".into());
+            }
+        }
+    });
+
+    window.on_request_notification_permission({
+        let weak = window.as_weak();
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match localsync_platform::request_notification_access() {
+                Ok(()) => {
+                    window.set_status_error(false);
+                    window.set_status("已申请通知权限，允许后会在同步时显示进度".into());
+                }
+                Err(error) => {
+                    window.set_status_error(true);
+                    window.set_status(format!("无法申请通知权限：{error}").into());
+                }
+            }
+        }
+    });
+
+    window.on_request_storage_permission({
+        let weak = window.as_weak();
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match localsync_platform::request_storage_access() {
+                Ok(()) => {
+                    window.set_status_error(false);
+                    window.set_status("已打开存储权限设置，返回后自动刷新".into());
+                }
+                Err(error) => {
+                    window.set_status_error(true);
+                    window.set_status(format!("无法打开存储权限设置：{error}").into());
+                }
+            }
+        }
+    });
+
     let weak = window.as_weak();
     let handle = Rc::clone(host);
     let shared = Rc::clone(state);
@@ -2872,6 +2970,10 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             );
             window.set_status_kind(0);
             window.set_status(format!("同步中：{}", progress.path.display()).into());
+        }
+        HostEvent::LogsExported { path } => {
+            window.set_status_error(false);
+            window.set_status(format!("会话日志已导出：{}", path.display()).into());
         }
         HostEvent::Finished(summary) => {
             state.syncing = false;
@@ -6478,6 +6580,7 @@ fn protection_label(protection: KeyProtectionView) -> &'static str {
     match protection {
         KeyProtectionView::Dpapi => "DPAPI",
         KeyProtectionView::SecretService => "Secret Service",
+        KeyProtectionView::Keystore => "Android Keystore",
         KeyProtectionView::FilePermissions => "文件权限（0600）",
     }
 }
@@ -11607,11 +11710,28 @@ mod tests {
     }
 
     #[test]
+    fn logs_exported_event_reports_path_in_status() {
+        let mut harness = Harness::new();
+        harness.apply(HostEvent::LogsExported {
+            path: PathBuf::from("/tmp/localsync-logs-1.txt"),
+        });
+        assert_eq!(
+            harness.window.get_status(),
+            "会话日志已导出：/tmp/localsync-logs-1.txt"
+        );
+        assert!(!harness.window.get_status_error());
+    }
+
+    #[test]
     fn labels_cover_every_variant() {
         assert_eq!(protection_label(KeyProtectionView::Dpapi), "DPAPI");
         assert_eq!(
             protection_label(KeyProtectionView::SecretService),
             "Secret Service"
+        );
+        assert_eq!(
+            protection_label(KeyProtectionView::Keystore),
+            "Android Keystore"
         );
         assert_eq!(
             protection_label(KeyProtectionView::FilePermissions),

@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -955,6 +955,10 @@ impl Engine {
         let mut durability = Durability::default();
         // 预取窗口与「当前项」一一对应：head 就是本轮要消费的那一件。
         let mut inflight: VecDeque<PendingFile> = VecDeque::new();
+        // Android 的媒体库刷新：本轮真正写入过的绝对路径交给扫描，
+        // 删除过的路径单独按行清理（扫描父目录不会递归删子行）。
+        let mut written: Vec<PathBuf> = Vec::new();
+        let mut removed: Vec<PathBuf> = Vec::new();
         let run = self
             .run_plan(
                 session,
@@ -972,9 +976,14 @@ impl Engine {
                 &mut summary,
                 &mut durability,
                 &mut inflight,
+                &mut written,
+                &mut removed,
                 progress,
             )
             .await;
+        // 取消或中途失败也照做：已经落盘 / 移入回收站的文件同样要反映到媒体库。
+        localsync_platform::media::scan(&written);
+        localsync_platform::media::removed(&removed);
         if run.is_err() {
             // 本轮失败 / 取消：把已发送的预取请求清空，会话仍可继续使用。
             self.drain_inflight(session, &mut inflight).await;
@@ -1060,6 +1069,8 @@ impl Engine {
         summary: &mut PullSummary,
         durability: &mut Durability,
         inflight: &mut VecDeque<PendingFile>,
+        written: &mut Vec<PathBuf>,
+        removed: &mut Vec<PathBuf>,
         progress: &mut dyn FnMut(PullProgress),
     ) -> Result<()> {
         let mut prefetch_cursor = 0usize;
@@ -1133,6 +1144,7 @@ impl Engine {
                         .await?;
                     }
                     if !remote.is_dir() {
+                        note_media_written(written, root, &remote.path);
                         transfer_file_index = transfer_file_index.saturating_add(1);
                         transfer_bytes_done = transfer_bytes_done.saturating_add(remote.size);
                     }
@@ -1150,6 +1162,7 @@ impl Engine {
                         } else {
                             self.trash_local(mapping_id, root, local, log_id, summary)?;
                         }
+                        note_media_removed(removed, root, &local.path);
                     }
                     {
                         let mut wrapped = |update: PullProgress| {
@@ -1177,6 +1190,7 @@ impl Engine {
                         .await?;
                     }
                     if !remote.is_dir() {
+                        note_media_written(written, root, &remote.path);
                         transfer_file_index = transfer_file_index.saturating_add(1);
                         transfer_bytes_done = transfer_bytes_done.saturating_add(remote.size);
                     }
@@ -1192,6 +1206,7 @@ impl Engine {
                             detail: "删除条目缺少本机数据".to_owned(),
                         })?;
                     self.trash_local(mapping_id, root, local, log_id, summary)?;
+                    note_media_removed(removed, root, &local.path);
                 }
                 Action::KeepLocal => {
                     // 宽松模式保留本机独有项。若它曾因冲突处于待定，源端已经
@@ -2074,6 +2089,30 @@ fn is_descendant(key: &[u8], ancestor: &[u8]) -> bool {
     key.len() > ancestor.len()
         && key.starts_with(ancestor)
         && key.get(ancestor.len()) == Some(&b'/')
+}
+
+/// 记录一个刚写入的绝对路径，供 Android 媒体库刷新使用。
+///
+/// 超过 [`localsync_platform::media::MAX_SCAN_PATHS`] 后不再追加：剩下的文件由
+/// 系统扫描兜底，避免十万条级同步在收尾时堆一大坨 JNI 字符串。
+fn note_media_written(touched: &mut Vec<PathBuf>, root: &Path, encoded: &PathBytes) {
+    if touched.len() >= localsync_platform::media::MAX_SCAN_PATHS {
+        return;
+    }
+    if let Ok(relative) = platform::decode_relative_path(encoded) {
+        touched.push(root.join(relative));
+    }
+}
+
+/// 被删除 / 移走的条目：记的是文件本身的绝对路径，删除后由
+/// `MediaStore` 按路径清掉残留的行（扫描目录不会递归处理子项）。
+fn note_media_removed(removed: &mut Vec<PathBuf>, root: &Path, encoded: &PathBytes) {
+    if removed.len() >= localsync_platform::media::MAX_SCAN_PATHS {
+        return;
+    }
+    if let Ok(relative) = platform::decode_relative_path(encoded) {
+        removed.push(root.join(relative));
+    }
 }
 
 fn is_blocked_descendant(key: &[u8], blocked: &[Vec<u8>]) -> bool {

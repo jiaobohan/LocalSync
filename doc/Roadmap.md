@@ -22,8 +22,8 @@
 | M4 | 差异引擎 | 扫描、哈希缓存、基线、监听 | L | 已完成（2026-12-04） |
 | M5 | 传输引擎 | 续传、原子写、校验、进度 | M | 已完成（2026-12-04） |
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 已完成（2026-12-04） |
-| M7 | 桌面 UI | Slint 三平台构建与界面 | L | 进行中；最近验收 2026-12-13（M7f 通过，剩余 M7w） |
-| M8 | Android | 胶水层、前台服务、存储模型 | L | 进行中；最近验收 2026-12-12（M8b 布局回归完成） |
+| M7 | 桌面 UI | Slint 三平台构建与界面 | L | 进行中；最近验收 2026-12-14（M7w 的 Android 腿通过，剩桌面 / Debian 腿） |
+| M8 | Android | 胶水层、前台服务、存储模型 | L | 进行中；最近验收 2026-12-14（M8c 通过） |
 | M9 | 发布准备 | 许可、打包、文档 | S | 未开始 |
 
 规模为数量级估算（S ≈ 数天，M ≈ 1–2 周，L ≈ 数周），用于排序而非承诺。
@@ -97,14 +97,28 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 
 **目标**：真机与桌面互通。
 
-**交付**：Kotlin 胶水（≤10 个接口，只传控制信息）；前台服务与通知；全文件权限申请；`MANAGE_EXTERNAL_STORAGE`；`MulticastLock`、Wi-Fi 绑定；媒体库刷新；会话日志导出。
+**交付**：胶水层（Java，≤10 个接口，只传控制信息）；前台服务与通知；全文件权限申请；`MANAGE_EXTERNAL_STORAGE`；`MulticastLock`、Wi-Fi 绑定；媒体库刷新；会话日志导出；Android Keystore 私钥保护。
 
 | 切片 | 内容 | 状态 |
 | --- | --- | --- |
-| M8a | 构建链与界面骨架：ui 拆 lib / bin、`android_main`、内部数据目录、APK 元数据与权限、16 KB 对齐 | 构建完成；真机启动待验证 |
-| M8b | 窄屏单栏布局：设备 / 本机 / 回收站一屏一栏，详情与对话框全宽；移动端回收站分段、手势与固定选择条 | 布局与移动端回归完成；真机待验证 |
-| M8c | Kotlin 胶水：权限、前台服务与通知、`MulticastLock` / Wi-Fi 绑定、媒体库刷新、日志导出 | 未开始 |
-| M8d | 真机 ↔ 桌面双向同步与国产 ROM 排障验收 | 未开始 |
+| M8a | 构建链与界面骨架：ui 拆 lib / bin、`android_main`、内部数据目录、APK 元数据与权限、16 KB 对齐 | 真机启动通过（Android 16 真机，2026-12-13） |
+| M8b | 窄屏单栏布局：设备 / 本机 / 回收站一屏一栏，详情与对话框全宽；移动端回收站分段、手势与固定选择条 | 真机通过（同机，2026-12-13） |
+| M8c | 胶水层（Java）：权限、前台服务与通知、`MulticastLock` / Wi-Fi 绑定、媒体库刷新、日志导出、Keystore 私钥保护 | **完成**（2026-12-14 真机全项通过；删除后的旧媒体行受 Android 权限模型限制，见下） |
+| M8d | 真机 ↔ 桌面双向同步与国产 ROM 排障验收 | 进行中：双向同步均通过（桌面→手机、手机→桌面各一轮，结论一致） |
+
+**真机证据（2026-12-13，Android 16 真机）**：debug APK 安装启动正常（4 个 `LOAD` 段 16 KB 对齐；内部目录生成 `identity.key` / `localsync.db`，重启后设备 ID 不变）；设备 / 本机 / 回收站三页单栏、中文与底部导航渲染正常；无对话框时 BACK 仍退回系统（M7 已知缺口，未变）。共享目录读取与局域网发现随后已验证，见下。
+
+**真机同步证据（2026-12-14，Android 16 真机 ↔ Windows 11，同一 Wi-Fi）**：mDNS 发现、短码配对、会话建立与映射对账全部通过；手机拉取桌面共享目录，两轮均为「同步完成 · 一致」——3 个文件 / 30.0 MiB（含目录），单文件 120 MiB 一次通过；反向（手机共享 → 桌面拉取）同样通过：2 个文件 + 1 个目录 / 29 字节，mtime 保留，结论一致。同步期 `SyncService` 为 `isForeground=true`、`types=0x1`（dataSync），通知条显示「LocalSync / 已传输 75%」（按字节算百分比，1 s 节流），结束后服务与通知同时消失，全程无 Rust 报错。
+
+**M8c 交付与验收（2026-12-14）**：APK 由 `tools/android/build-apk.sh` 组装（`crates/ui/android/AndroidManifest.xml` 为清单唯一来源），胶水源码在 `crates/platform/android/java`，Rust 入口是 `crates/platform/src/{jni,glue,foreground,network,media,export}.rs`。
+
+- 通知权限：本机页「通知权限 未授权」→ 点「授权」弹出系统对话框（`MainActivity` 继承 `NativeActivity`，只把 Activity 交给胶水层做运行时授权）→ 允许后变「已授权」；
+- 全文件权限：未授权 → 「授权」跳系统「管理所有文件」→ 允许后 1 s 内变「已授权」；
+- 会话日志导出：点「导出日志」生成 `/sdcard/Download/LocalSync/localsync-logs-<ms>.txt`，含设备 ID 与最近 10 条同步记录（映射、对端、模式、状态、计数、校验差）；
+- Keystore：`identity.key` 由 83 字节 0600 明文自动迁移为 112 字节 Keystore 密文，**设备 ID 不变**；「私钥保护」显示 Android Keystore；
+- 媒体库刷新（写入路径）：新文件落盘后 2 s 内 `content://media/external/downloads` 出现对应行；删除后文件本体立即消失，但 **MediaStore 里由系统扫描登记的旧行不能由应用删除**（Android 11+ 权限模型；实测按 `_data` 删除匹配 0 行），留给系统扫描兜底；代码保留 best-effort 删行，未来应用自己插入的行可清；
+- 前台服务与通知：`isForeground=true`、`types=0x1`（dataSync），正文按字节显示「已传输 10%」，同步结束服务与通知同时消失；
+- 发现期 `MulticastLock` + Wi-Fi 绑定：mDNS 发现与配对可用；全程 Rust 侧零报错。
 
 **退出标准**：真机与桌面完成一次双向同步；国产 ROM 上可自助排障。
 
@@ -156,6 +170,7 @@ M0–M6 期间的关键决策见「决策节点」；M1 的双机实测结论见
 | Debian 私钥保护 | **Secret Service**，无钥匙环时回退 `0600` + 告警（2026-12-04） | 私钥静态保护 |
 | 双 CLI 手工验收时机 | 延后到 M7，与 GUI 真实目录验收合并（2026-12-04） | v0.1 / v0.2 门槛 |
 | M7 完整验收时机 | M7f 已通过；剩余 M7w（2026-12-13） | M7 保持进行中，M8 继续 |
+| Android 打包链 | 不走 Gradle：`cargo-ndk` 出 `.so`，build-tools 直接组 APK（`javac`/`d8` + `aapt2` + `zipalign` + `apksigner`），胶水用 Java（2026-12-13） | M8c 实现语言与构建命令 |
 | 0-RTT early data | v1 不启用；局域网 RTT < 1 ms，先做会话恢复（PSK）（2026-12-04） | 握手轮次 |
 
 ## 六、风险与缓冲

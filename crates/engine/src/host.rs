@@ -243,6 +243,8 @@ pub enum HostCommand {
         /// 本机目录 ID；`None` 表示全部目录。
         directory_id: Option<i64>,
     },
+    /// 导出最近的会话日志（诊断用），结果通过 `LogsExported` 返回。
+    ExportLogs,
     /// 关闭宿主。
     Shutdown,
 }
@@ -637,6 +639,8 @@ pub enum KeyProtectionView {
     Dpapi,
     /// Linux Secret Service。
     SecretService,
+    /// Android Keystore。
+    Keystore,
     /// 仅文件权限。
     FilePermissions,
 }
@@ -758,6 +762,11 @@ pub enum HostEvent {
         failed: usize,
         /// 首个失败原因。
         detail: Option<String>,
+    },
+    /// 会话日志已导出到指定文件。
+    LogsExported {
+        /// 文件路径（用户可直接取走）。
+        path: PathBuf,
     },
     /// 错误。
     Error {
@@ -1258,8 +1267,65 @@ impl Host {
         });
     }
 
+    /// 导出最近的会话日志：只读数据库，不触发同步也不改状态。
+    fn export_logs(&mut self) {
+        const EXPORT_LOG_LIMIT: u32 = 100;
+        let records = match self.engine.store().recent_sync_logs(EXPORT_LOG_LIMIT) {
+            Ok(records) => records,
+            Err(error) => {
+                self.error(&error);
+                return;
+            }
+        };
+        let mut text = String::new();
+        text.push_str("LocalSync 会话日志\n");
+        text.push_str(&format!("设备 ID：{}\n", self.device_id.to_hex()));
+        text.push_str(&format!("导出条数：{}\n\n", records.len()));
+        for record in &records {
+            text.push_str(&format!(
+                "log={} 映射={} 对端={} 模式={:?} 状态={:?}\n",
+                record.log_id.get(),
+                record.mapping_id.to_hex(),
+                record
+                    .peer_device_id
+                    .iter()
+                    .take(8)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                record.mode,
+                record.status
+            ));
+            text.push_str(&format!(
+                "  开始={} 结束={} 拉取={}文件/{}字节 删除={} 冲突={} 待定={} 校验差={:?} 内容校验={}\n",
+                record.started_at,
+                record
+                    .finished_at
+                    .map_or_else(|| "未完成".to_owned(), |value| value.to_string()),
+                record.pulled_files,
+                record.pulled_bytes,
+                record.deleted_items,
+                record.conflicted_items,
+                record.pending_items,
+                record.verify_diff,
+                record.content_verified
+            ));
+            if let Some(reason) = &record.abort_reason {
+                text.push_str(&format!("  原因：{reason}\n"));
+            }
+        }
+        let dir = platform::export::export_dir(&self.data_dir);
+        let path = dir.join(format!("localsync-logs-{}.txt", self.engine.now_ms()));
+        match std::fs::write(&path, text) {
+            Ok(()) => self.emit(HostEvent::LogsExported { path }),
+            Err(error) => {
+                self.error_detail(&format!("导出日志失败：{}（{}）", error, path.display()))
+            }
+        }
+    }
+
     fn handle_local(&mut self, command: HostCommand) {
         match command {
+            HostCommand::ExportLogs => self.export_logs(),
             HostCommand::SetDeviceName { name } => {
                 // 先落库再广播：写失败时端点保持旧名，界面拿到真实错误。
                 let saved = self.engine.store_mut().set_device_name(name.as_str());
@@ -1965,8 +2031,12 @@ impl Host {
             }
         };
 
+        // 同步期前台服务（Android）：只在会话期间存在，通知正文由进度节流更新。
+        localsync_platform::foreground::start("LocalSync", "正在同步…");
+
         let choices: HashMap<PathKey, ConflictChoice> = choices.into_iter().collect();
         let events = self.events.clone();
+        let mut last_notified = std::time::Instant::now();
         let mut progress = |update: PullProgress| {
             let _ = events.send(HostEvent::Progress(ProgressView {
                 mapping_id,
@@ -1979,6 +2049,23 @@ impl Host {
                 bytes_done: update.bytes_done,
                 bytes_total: update.bytes_total,
             }));
+            // JNI 调用有成本，通知 1 s 一次即可。按字节算百分比：单文件同步时
+            // 「文件序号」长期停在 0 / 1，百分比才是用户能看到的进展。
+            // 通知只含控制信息，不出现文件名或路径。
+            if last_notified.elapsed() >= std::time::Duration::from_secs(1) {
+                let text = if update.bytes_total == 0 {
+                    "正在同步…".to_owned()
+                } else {
+                    let percent = update
+                        .bytes_done
+                        .saturating_mul(100)
+                        .checked_div(update.bytes_total)
+                        .unwrap_or(0);
+                    format!("已传输 {percent}%")
+                };
+                localsync_platform::foreground::update("LocalSync", &text);
+                last_notified = std::time::Instant::now();
+            }
         };
         // 执行期间仍要轮询命令：否则取消 / 断开 / 关闭会排到整轮传输之后
         // （见 M7ai）。这类命令只置位取消令牌，future 自始至终不 drop——中途
@@ -2079,6 +2166,8 @@ impl Host {
                 self.emit_trash_count();
             }
         }
+        // 前台服务没有「同步失败也要留着」的场景：任何终局都随会话一起停。
+        localsync_platform::foreground::stop();
         stop
     }
 
@@ -3025,6 +3114,7 @@ fn protection_view(protection: platform::KeyProtection) -> KeyProtectionView {
     match protection {
         platform::KeyProtection::Dpapi => KeyProtectionView::Dpapi,
         platform::KeyProtection::SecretService => KeyProtectionView::SecretService,
+        platform::KeyProtection::Keystore => KeyProtectionView::Keystore,
         platform::KeyProtection::FilePermissions => KeyProtectionView::FilePermissions,
     }
 }

@@ -83,6 +83,8 @@ impl DiscoveryPump {
         source: S,
         events: mpsc::UnboundedSender<HostEvent>,
     ) -> Self {
+        // Android 发现期需要多播锁与 Wi-Fi 绑定；桌面是空操作。
+        localsync_platform::network::begin_discovery();
         let peers = Arc::new(Mutex::new(HashMap::new()));
         let (stop, stop_rx) = oneshot::channel();
         let task = tokio::spawn(run(source, events, Arc::clone(&peers), stop_rx));
@@ -111,6 +113,8 @@ impl DiscoveryPump {
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await;
         }
+        // 与 `start` 成对：发现结束就交还多播锁并取消 Wi-Fi 绑定，重复调用无副作用。
+        localsync_platform::network::end_discovery();
     }
 }
 
