@@ -1283,6 +1283,7 @@ impl Engine {
     /// `generation` / `digest` 以 [`ManifestSource`] 为准（M3 夹具，M4 扫描结果）；
     /// 清单尚未就绪时退回数据库字段。
     pub fn build_listing(&mut self, peer: localsync_proto::DeviceId) -> Result<MappingsListing> {
+        self.materialize_peer_shares(peer)?;
         self.refresh_created(peer);
         let records = self.store.mappings_for_peer(peer)?;
         let mut mappings = Vec::new();
@@ -1312,6 +1313,44 @@ impl Engine {
             });
         }
         Ok(MappingsListing { mappings })
+    }
+
+    /// 为已信任对端补齐已发布共享目录缺失的出向关系。
+    ///
+    /// 配对成功与启动时会调用 [`Self::ensure_share_mappings`]，但信任状态也可能由 CLI
+    /// 配对或旧版本数据直接写入；列表构建只读关系表，一旦漏建就会让对端在首轮对账里
+    /// 看不到本端共享目录。这里在生成列表前按当前对端补一次，已存在的关系保持不变。
+    fn materialize_peer_shares(&mut self, peer: localsync_proto::DeviceId) -> Result<()> {
+        let trusted = self
+            .store
+            .device(peer)?
+            .is_some_and(|record| record.trust_state == localsync_store::TrustState::Trusted);
+        if !trusted {
+            return Ok(());
+        }
+        let visible: HashSet<i64> = self
+            .store
+            .mappings_for_peer(peer)?
+            .into_iter()
+            .filter(|record| record.is_created())
+            .filter_map(|record| record.share_id)
+            .collect();
+        for share in self.store.shares()? {
+            if share.paused || visible.contains(&share.share_id) {
+                continue;
+            }
+            let mapping_id = generate_mapping_id()?;
+            match self
+                .store
+                .add_share_mapping(share.share_id, peer, mapping_id, self.now_ms())
+            {
+                Ok(_) => {}
+                // 同一目录已有该对端的出向关系（例如迁移遗留）：列表仍以已有关系为准。
+                Err(localsync_store::StoreError::MappingRootConflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     /// 应用对端的一轮完整列表。

@@ -450,6 +450,44 @@ fn revoking_grant_degrades_listing_without_deleting_mapping() {
     assert!(engine.mapping(mapping.mapping_id).unwrap().is_some());
 }
 
+/// 已发布共享在关系表里尚未物化出向关系时，构建列表必须为已信任对端补齐，
+/// 否则对端首轮对账收不到本端共享目录。
+#[test]
+fn published_share_without_mapping_is_included_in_listing() {
+    let mut engine = Engine::new(
+        Store::open_in_memory().unwrap(),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    engine
+        .create_share(root("orphan-share"), "docs".to_owned())
+        .unwrap();
+    let peer = DeviceId::from_bytes([9; 32]);
+    engine
+        .store_mut()
+        .upsert_device(&NewDevice {
+            device_id: peer,
+            public_key: vec![0x5a; 44],
+            display_name: "peer".to_owned(),
+            trust_state: TrustState::Trusted,
+            now_ms: 0,
+        })
+        .unwrap();
+
+    let first = engine.build_listing(peer).unwrap();
+    assert_eq!(first.mappings.len(), 1, "已信任对端的共享目录必须进列表");
+    assert_eq!(first.mappings[0].name.as_str(), "docs");
+    let mapping_id = first.mappings[0].mapping_id;
+    let record = engine.mapping(mapping_id).unwrap().unwrap();
+    assert!(record.is_created());
+    assert_eq!(record.peer_device_id, peer);
+
+    // 再次构建不重复建关系。
+    let second = engine.build_listing(peer).unwrap();
+    assert_eq!(second.mappings.len(), 1);
+    assert_eq!(second.mappings[0].mapping_id, mapping_id);
+}
+
 /// 等待清单期间收到 `MappingsChanged`：事件不占请求槽，清单交换必须照常完成。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mappings_changed_during_manifest_fetch_is_absorbed() {
@@ -531,5 +569,81 @@ async fn mappings_changed_during_manifest_fetch_is_absorbed() {
     );
 
     server.await.unwrap();
+    close_sessions(&a_session, &b_session).await;
+}
+
+/// 首次对账时创建端共享项若尚未物化出向关系，对方仍必须收到该共享目录。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_sends_share_created_before_trust_without_mapping() {
+    let a_endpoint = endpoint("a");
+    let b_endpoint = endpoint("b");
+    let (a_id, b_id) = (a_endpoint.device_id(), b_endpoint.device_id());
+    let (a_session, b_session) = connect(&a_endpoint, &b_endpoint).await;
+
+    // A 在没有任何已配对设备时创建共享项，关系尚未物化；随后 B 才成为可信设备。
+    let mut engine_a = Engine::new(
+        Store::open_in_memory().unwrap(),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    engine_a
+        .create_share(root("reconcile-orphan-a"), "phone-share".to_owned())
+        .unwrap();
+    engine_a
+        .store_mut()
+        .upsert_device(&NewDevice {
+            device_id: b_id,
+            public_key: vec![0x5b; 44],
+            display_name: "pc".to_owned(),
+            trust_state: TrustState::Trusted,
+            now_ms: 0,
+        })
+        .unwrap();
+
+    let mut engine_b = Engine::new(
+        store_with_peer(a_id),
+        Arc::new(NoManifestSource),
+        capabilities(),
+    );
+    engine_b
+        .create_share(root("reconcile-orphan-b"), "pc-share".to_owned())
+        .unwrap();
+    // 让 A 侧也存在常规共享，验证双向都正常。
+    engine_a
+        .create_share(root("reconcile-orphan-a2"), "phone-share-2".to_owned())
+        .unwrap();
+
+    let (a_result, b_result) = tokio::join!(
+        engine_a.reconcile(&a_session),
+        engine_b.reconcile(&b_session)
+    );
+    a_result.unwrap();
+    b_result.unwrap();
+
+    let a_mirror_for_b = engine_b
+        .store()
+        .mappings_for_peer(a_id)
+        .unwrap()
+        .into_iter()
+        .filter(|record| !record.is_created())
+        .map(|record| record.name)
+        .collect::<Vec<_>>();
+    assert!(
+        a_mirror_for_b.iter().any(|name| name == "phone-share"),
+        "PC 应收到手机共享目录：{a_mirror_for_b:?}"
+    );
+    let b_mirror_for_a = engine_a
+        .store()
+        .mappings_for_peer(b_id)
+        .unwrap()
+        .into_iter()
+        .filter(|record| !record.is_created())
+        .map(|record| record.name)
+        .collect::<Vec<_>>();
+    assert!(
+        b_mirror_for_a.iter().any(|name| name == "pc-share"),
+        "手机应收到电脑共享目录：{b_mirror_for_a:?}"
+    );
+
     close_sessions(&a_session, &b_session).await;
 }
