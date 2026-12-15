@@ -29,7 +29,7 @@ use localsync_proto::{
     Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
     MAX_SHARE_NAME_BYTES, ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd,
     ManifestEntry, ManifestNotModified, ManifestOpen, MappingId, MappingInfo, MappingState,
-    MappingsGet, MappingsListing, Msg, PathKey, PathStyle, ShareName, SyncMode,
+    MappingsGet, MappingsListing, Msg, PathKey, PathStyle, PeerName, ShareName, SyncMode,
 };
 use localsync_store::{HashCacheEntry, MappingRecord, ShareRecord, Store};
 use localsync_transport::Session;
@@ -167,6 +167,8 @@ pub struct Engine {
     listing_dirty: bool,
     /// 收到对端 `MappingsChanged`：对端列表可能已过期，空闲点重新拉取。
     peer_listing_stale: bool,
+    /// 收到对端 `PeerNameChanged`：等待宿主在安全点更新信任库与界面。
+    peer_name_update: Option<(DeviceId, PeerName)>,
 }
 
 impl fmt::Debug for Engine {
@@ -196,6 +198,7 @@ impl Engine {
             hooks: Arc::new(NoHooks),
             listing_dirty: false,
             peer_listing_stale: false,
+            peer_name_update: None,
         }
     }
 
@@ -224,6 +227,7 @@ impl Engine {
             hooks: Arc::new(NoHooks),
             listing_dirty: false,
             peer_listing_stale: false,
+            peer_name_update: None,
         }
     }
 
@@ -1398,6 +1402,18 @@ impl Engine {
         self.peer_listing_stale = false;
     }
 
+    /// 收到对端改名事件；事件可随时到达，不占请求槽。
+    ///
+    /// 引擎只暂存最新值，宿主在命令处理完或等待循环返回后统一写库并发事件。
+    pub(crate) fn note_peer_name_changed(&mut self, peer: DeviceId, name: PeerName) {
+        self.peer_name_update = Some((peer, name));
+    }
+
+    /// 取走待应用的对端改名；同一批只保留最后一次。
+    pub(crate) fn take_peer_name_update(&mut self) -> Option<(DeviceId, PeerName)> {
+        self.peer_name_update.take()
+    }
+
     /// 建立会话后的对账：双方对称发送 `MappingsGet`，各自回列表。
     ///
     /// 两个条件都满足才返回：本端收到列表、本端已回复对端的列表请求。
@@ -1464,6 +1480,9 @@ impl Engine {
                     if got_listing {
                         self.peer_listing_stale = true;
                     }
+                }
+                Msg::PeerNameChanged(change) => {
+                    self.note_peer_name_changed(peer, change.device_name);
                 }
                 // 刷新与对端正在进行的预演 / 拉取可以交错：等待列表期间照常
                 // 服务对方的请求，不能把对端在途的请求当成协议错误。
@@ -1539,6 +1558,11 @@ impl Engine {
             // 事件：对端刚修改了共享 / 映射，不占请求槽；空闲点由宿主重新拉列表。
             Msg::MappingsChanged(_) => {
                 self.peer_listing_stale = true;
+                Ok(ServeControl::Continue)
+            }
+            // 事件：对端改名，不占请求槽；宿主应用后刷新信任列表。
+            Msg::PeerNameChanged(change) => {
+                self.note_peer_name_changed(session.peer_device_id(), change.device_name);
                 Ok(ServeControl::Continue)
             }
             Msg::Bye(_) => Ok(ServeControl::Closed),
@@ -1702,6 +1726,9 @@ impl Engine {
                     // 事件可随时到达：记下过期，等本次清单 / 传输结束再刷新。
                     self.peer_listing_stale = true;
                 }
+                Msg::PeerNameChanged(change) => {
+                    self.note_peer_name_changed(session.peer_device_id(), change.device_name);
+                }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
                 }
@@ -1769,6 +1796,9 @@ impl Engine {
                 }
                 Msg::MappingsChanged(_) => {
                     self.peer_listing_stale = true;
+                }
+                Msg::PeerNameChanged(change) => {
+                    self.note_peer_name_changed(session.peer_device_id(), change.device_name);
                 }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;

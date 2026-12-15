@@ -34,7 +34,8 @@ use localsync_pairing::{
 use localsync_platform::{self as platform, IdentityStore};
 use localsync_proto::{
     Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, ManifestEntry,
-    MappingId, MappingsChanged, Msg, PairConfirm, PathBytes, PathKey, PeerName, SyncMode,
+    MappingId, MappingsChanged, Msg, PairConfirm, PathBytes, PathKey, PeerName, PeerNameChanged,
+    SyncMode,
 };
 use localsync_store::{NewDevice, Store, SyncStatus, TrashEntry, TrustState};
 use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportError};
@@ -929,6 +930,7 @@ impl Drop for HostHandle {
 enum Wake {
     Command(HostCommand),
     Inbound(Box<std::result::Result<Session, TransportError>>),
+    PendingMessage(Option<std::result::Result<Msg, TransportError>>),
     PairClosed(Option<u64>),
     PairTimeout,
 }
@@ -940,6 +942,8 @@ struct PendingPair {
     session: Session,
     info: SessionInfo,
     code: ShortCode,
+    /// 对端可能先于本机用户接受而发送 `PairConfirm`：先存下派生值。
+    peer_confirm: Option<Digest>,
     deadline: Instant,
 }
 
@@ -1009,6 +1013,8 @@ struct Host {
     /// 进入详情时的一次性补拉（对端不支持通知时兜底）。
     refresh_requested: bool,
     pair_request_ttl: Duration,
+    /// 本机改名前待通知当前会话 / 待处理请求对端的新名字。
+    pending_name_notice: Option<PeerName>,
     pending_pair: Option<PendingPair>,
     /// 本机主动配对期间到达的其他设备入站连接；配对结束后再登记为待处理请求。
     deferred_pair: Option<(Session, SessionInfo)>,
@@ -1095,6 +1101,7 @@ impl Host {
             listing_notice_at: None,
             refresh_requested: false,
             pair_request_ttl,
+            pending_name_notice: None,
             pending_pair: None,
             deferred_pair: None,
             next_pending_id: 1,
@@ -1141,12 +1148,19 @@ impl Host {
                 Wake::Command(command)
             } else {
                 let deadline = self.pending_deadline();
+                let pending_session = self.pending_pair.as_ref().map(|pending| &pending.session);
                 tokio::select! {
                     command = self.commands.recv() => match command {
                         Some(command) => Wake::Command(command),
                         None => break,
                     },
                     accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+                    message = async {
+                        match pending_session {
+                            Some(session) => Some(session.recv_message().await),
+                            None => std::future::pending().await,
+                        }
+                    } => Wake::PendingMessage(message),
                     closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
                     () = wait_until(deadline) => Wake::PairTimeout,
                 }
@@ -1166,6 +1180,7 @@ impl Host {
                         break;
                     }
                 },
+                Wake::PendingMessage(result) => self.handle_pending_pair_message(result).await,
                 Wake::PairClosed(Some(id)) => self.pending_pair_closed(id),
                 Wake::PairClosed(None) => {}
                 Wake::PairTimeout => self.expire_pending_pair().await,
@@ -1230,7 +1245,10 @@ impl Host {
                 self.error_detail("当前没有与对端的会话；请先连接");
             }
             HostCommand::SetDetailPeer { peer } => self.set_detail_peer(peer, None),
-            other => self.handle_local(other),
+            other => {
+                self.handle_local(other);
+                self.flush_pending_name_notice().await;
+            }
         }
     }
 
@@ -1275,7 +1293,10 @@ impl Host {
     ///
     /// 如果界面先登记了对方的入站连接、随后才收到本机的 `Pair` 命令，直接
     /// 取消这条连接会让对方正在进行的配对失败；同一目标应合并为一次配对。
-    fn take_pending_for_target(&mut self, target: &HostTarget) -> Option<(Session, SessionInfo)> {
+    fn take_pending_for_target(
+        &mut self,
+        target: &HostTarget,
+    ) -> Option<(Session, SessionInfo, Option<Digest>)> {
         let pending = self.pending_pair.as_ref()?;
         if !target_matches(target, &pending.session, &pending.info) {
             return None;
@@ -1285,7 +1306,7 @@ impl Host {
             peer: pending.info.peer_device_id,
             detail: "已开始配对".to_owned(),
         });
-        Some((pending.session, pending.info))
+        Some((pending.session, pending.info, pending.peer_confirm))
     }
 
     /// 取消当前待处理请求（本机开始其他动作时调用）。
@@ -1368,6 +1389,7 @@ impl Host {
                 match saved {
                     Ok(()) => {
                         self.endpoint.set_display_name(name.clone());
+                        self.pending_name_notice = Some(name.clone());
                         self.emit(HostEvent::DeviceName(name));
                     }
                     Err(error) => self.error(&error),
@@ -1636,6 +1658,8 @@ impl Host {
         )));
         // `note_connection` 已刷新最近连接时间 / 地址，同步给信任列表。
         self.emit_trusted();
+        // 握手前若改过名（Hello 可能仍是旧值），补发一次改名事件。
+        self.flush_name_notice(&session, info.capabilities).await;
 
         let detail = match self.reconcile(&session).await {
             ReconcileOutcome::Ready => {
@@ -1656,6 +1680,7 @@ impl Host {
         self.listing_notice_at = None;
         self.refresh_requested = false;
         self.engine.clear_listing_flags();
+        self.drain_engine_peer_name_update();
         if let Some(prepared) = self.prepared.take() {
             self.engine.cancel_sync(&prepared);
         }
@@ -1686,6 +1711,7 @@ impl Host {
         enum Wake {
             Command(Option<HostCommand>),
             Message(std::result::Result<Msg, TransportError>),
+            PendingMessage(Option<std::result::Result<Msg, TransportError>>),
             Inbound(Box<std::result::Result<Session, TransportError>>),
             PairClosed(Option<u64>),
             PairTimeout,
@@ -1695,6 +1721,7 @@ impl Host {
         }
 
         loop {
+            self.drain_engine_peer_name_update();
             let listing_deadline = self.listing_notice_at;
             let pair_deadline = self.pending_deadline();
             let wake = if let Some(command) = self.deferred.pop_front() {
@@ -1704,10 +1731,17 @@ impl Host {
             } else if self.listing_refresh_due(session) {
                 Wake::ListingRefresh
             } else {
+                let pending_session = self.pending_pair.as_ref().map(|pending| &pending.session);
                 tokio::select! {
                     command = self.commands.recv() => Wake::Command(command),
                     // 传输层由独立任务读控制流；这里取消 future 不会丢半条帧。
                     message = session.recv_message() => Wake::Message(message),
+                    message = async {
+                        match pending_session {
+                            Some(pending) => Some(pending.recv_message().await),
+                            None => std::future::pending().await,
+                        }
+                    } => Wake::PendingMessage(message),
                     accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
                     closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
                     () = wait_until(pair_deadline) => Wake::PairTimeout,
@@ -1782,8 +1816,16 @@ impl Host {
                 Wake::Command(Some(command)) => {
                     self.handle_local(command);
                     self.note_listing_dirty();
+                    let caps = self.session_caps;
+                    self.flush_name_notice(session, caps).await;
+                    self.flush_pending_name_notice().await;
                 }
                 Wake::Message(result) => {
+                    if let Ok(Msg::PeerNameChanged(change)) = &result {
+                        let name = change.device_name.clone();
+                        self.apply_peer_name_update(session.peer_device_id(), name);
+                        continue;
+                    }
                     let control = match result {
                         Ok(message) => {
                             let outcome = {
@@ -1834,6 +1876,7 @@ impl Host {
                         return Some("端点已关闭".to_owned());
                     }
                 },
+                Wake::PendingMessage(result) => self.handle_pending_pair_message(result).await,
                 Wake::PairClosed(Some(id)) => self.pending_pair_closed(id),
                 Wake::PairClosed(None) => {}
                 Wake::PairTimeout => self.expire_pending_pair().await,
@@ -2282,7 +2325,11 @@ impl Host {
     /// （设备 ID 小者为 QUIC client），选它即可收敛。只有一条连接时（对方没有
     /// 同时发起）等一个短暂的竞争窗口后直接使用，避免单方主动时永远等不到
     /// “规范方向”。
-    async fn run_pair(&mut self, target: &HostTarget, seeded: Option<(Session, SessionInfo)>) {
+    async fn run_pair(
+        &mut self,
+        target: &HostTarget,
+        seeded: Option<(Session, SessionInfo, Option<Digest>)>,
+    ) {
         self.run_pair_inner(target, seeded).await;
         if self.stop {
             if let Some((session, _)) = self.deferred_pair.take() {
@@ -2300,7 +2347,7 @@ impl Host {
     async fn run_pair_inner(
         &mut self,
         target: &HostTarget,
-        seeded: Option<(Session, SessionInfo)>,
+        seeded: Option<(Session, SessionInfo, Option<Digest>)>,
     ) {
         // 界面命令到达前已被登记为待处理请求的同一目标：直接作为候选入站连接。
         let mut inbound = seeded;
@@ -2308,10 +2355,10 @@ impl Host {
         // 这条入站连接已经是规范方向时，无需再拨号。
         if inbound
             .as_ref()
-            .is_some_and(|(session, _)| !session.is_redundant())
+            .is_some_and(|(session, _, _)| !session.is_redundant())
         {
-            if let Some((session, info)) = inbound.take() {
-                let _ = self.pair_over_session(&session, &info).await;
+            if let Some((session, info, peer_confirm)) = inbound.take() {
+                let _ = self.pair_over_session(&session, &info, peer_confirm).await;
                 session.close();
             }
             return;
@@ -2319,8 +2366,8 @@ impl Host {
 
         let Some(addr) = self.resolve_target(target) else {
             // 发现条目可能刚被移除；已有待处理连接时直接用它完成配对。
-            if let Some((session, info)) = inbound.take() {
-                let _ = self.pair_over_session(&session, &info).await;
+            if let Some((session, info, peer_confirm)) = inbound.take() {
+                let _ = self.pair_over_session(&session, &info, peer_confirm).await;
                 session.close();
             } else {
                 // `resolve_target` 已发 `Error`；配对浮层还需要 `PairFailed` 才能关闭。
@@ -2344,10 +2391,10 @@ impl Host {
         });
 
         let mut dial = Some(dial_rx);
-        let mut outbound: Option<(Session, SessionInfo)> = None;
+        let mut outbound: Option<(Session, SessionInfo, Option<Digest>)> = None;
         let mut dial_grace_used = false;
 
-        let chosen: (Session, SessionInfo) = loop {
+        let chosen: (Session, SessionInfo, Option<Digest>) = loop {
             enum Wake {
                 Accepted(Box<std::result::Result<Session, TransportError>>),
                 Dialed(Box<std::result::Result<(Session, SessionInfo), String>>),
@@ -2402,9 +2449,9 @@ impl Host {
                         if !session.is_redundant() {
                             close_pair(inbound.take());
                             close_pair(outbound.take());
-                            break (session, info);
+                            break (session, info, None);
                         }
-                        if let Some((old, _)) = inbound.replace((session, info)) {
+                        if let Some((old, _, _)) = inbound.replace((session, info, None)) {
                             old.close();
                         }
                         race_deadline.get_or_insert_with(|| Instant::now() + PAIR_RACE_WINDOW);
@@ -2422,9 +2469,9 @@ impl Host {
                             if !session.is_redundant() {
                                 close_pair(inbound.take());
                                 close_pair(outbound.take());
-                                break (session, info);
+                                break (session, info, None);
                             }
-                            if let Some((old, _)) = outbound.replace((session, info)) {
+                            if let Some((old, _, _)) = outbound.replace((session, info, None)) {
                                 old.close();
                             }
                             race_deadline.get_or_insert_with(|| Instant::now() + PAIR_RACE_WINDOW);
@@ -2485,19 +2532,25 @@ impl Host {
         }
         close_pair(inbound.take());
         close_pair(outbound.take());
-        let (session, info) = chosen;
-        let _ = self.pair_over_session(&session, &info).await;
+        let (session, info, peer_confirm) = chosen;
+        let _ = self.pair_over_session(&session, &info, peer_confirm).await;
         session.close();
     }
 
     /// 出站配对：本机拨号后展示短码，等待本机确认与对端确认。
-    async fn pair_over_session(&mut self, session: &Session, info: &SessionInfo) -> bool {
+    async fn pair_over_session(
+        &mut self,
+        session: &Session,
+        info: &SessionInfo,
+        mut peer_confirm: Option<Digest>,
+    ) -> bool {
         let peer = info.peer_device_id;
-        let name = info.peer_name.to_string();
+        let mut peer_name = info.peer_name.clone();
         if self.is_trusted(peer) {
+            self.apply_peer_name_update(peer, peer_name.clone());
             self.emit(HostEvent::Paired {
                 peer,
-                name,
+                name: peer_name.to_string(),
                 initiator: session.local_side() == Side::Client,
             });
             finish_session(session).await;
@@ -2518,9 +2571,10 @@ impl Host {
         };
         self.emit(HostEvent::PairCode {
             peer,
-            name: name.clone(),
+            name: peer_name.to_string(),
             code: code.as_text(),
         });
+        self.flush_name_notice(session, info.capabilities).await;
 
         // 等待本机确认时也读对端消息：对端拒绝 / 请求超时会立即结束，
         // 不必等到本机点确认后才在下一步发现连接已经关闭。
@@ -2528,9 +2582,7 @@ impl Host {
         // 对端可能先确认（它的 `PairConfirm` 先到）：先存下派生值，等本机
         // 确认后再发送本端确认并比对，不能把这条消息当成协议错误丢弃。
         let local_hash = code.to_digest();
-        let mut peer_confirm: Option<Digest> = None;
         let deadline = tokio::time::Instant::now() + PAIR_DECISION_TIMEOUT;
-        let mut incoming = Box::pin(session.recv_message());
         let accept = loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -2544,9 +2596,12 @@ impl Host {
                     Some(HostCommand::Connect { .. } | HostCommand::Pair { .. }) => {
                         self.error_detail("正在配对；请先完成或取消");
                     }
-                    Some(command) => self.handle_local(command),
+                    Some(command) => {
+                        self.handle_local(command);
+                        self.flush_name_notice(session, info.capabilities).await;
+                    }
                 },
-                message = &mut incoming, if peer_confirm.is_none() => match message {
+                message = session.recv_message(), if peer_confirm.is_none() => match message {
                     Ok(Msg::PairConfirm(confirm)) => {
                         if confirm.code_hash != local_hash {
                             let state = self.gate.record_failure(peer, Instant::now());
@@ -2557,8 +2612,18 @@ impl Host {
                         }
                         peer_confirm = Some(confirm.code_hash);
                     }
+                    Ok(Msg::PeerNameChanged(change)) => {
+                        if peer_name != change.device_name {
+                            peer_name = change.device_name.clone();
+                            self.apply_peer_name_update(peer, change.device_name);
+                            self.emit(HostEvent::PairCode {
+                                peer,
+                                name: peer_name.to_string(),
+                                code: code.as_text(),
+                            });
+                        }
+                    }
                     Ok(Msg::Fault(fault)) => {
-                        drop(incoming);
                         if matches!(fault.code, FaultCode::Unauthorized | FaultCode::Aborted) {
                             self.gate.record_failure(peer, Instant::now());
                         }
@@ -2567,27 +2632,23 @@ impl Host {
                         return false;
                     }
                     Ok(other) => {
-                        drop(incoming);
                         session.close();
                         self.pair_error(format!("配对期望短码确认，收到 {}", other.kind()));
                         return false;
                     }
                     Err(error) => {
-                        drop(incoming);
                         session.close();
                         self.pair_error(error.to_string());
                         return false;
                     }
                 },
                 () = tokio::time::sleep_until(deadline) => {
-                    drop(incoming);
                     close_with(session, FaultCode::Aborted, "等待本机确认超时").await;
                     self.pair_error("等待本机确认超时");
                     return false;
                 }
             }
         };
-        drop(incoming);
         if !accept {
             close_with(session, FaultCode::Aborted, "用户在配对确认时取消").await;
             self.pair_error("配对已取消");
@@ -2595,7 +2656,7 @@ impl Host {
         }
 
         match self
-            .exchange_pair_confirm(session, info, code, peer_confirm)
+            .exchange_pair_confirm(session, info, code, peer_confirm, &mut peer_name)
             .await
         {
             Ok(()) => true,
@@ -2613,9 +2674,9 @@ impl Host {
         info: &SessionInfo,
         code: ShortCode,
         peer_confirm: Option<Digest>,
+        peer_name: &mut PeerName,
     ) -> std::result::Result<(), String> {
         let peer = info.peer_device_id;
-        let name = info.peer_name.to_string();
         let local_hash = code.to_digest();
         if let Err(error) = session
             .send_message(&Msg::PairConfirm(PairConfirm {
@@ -2630,15 +2691,24 @@ impl Host {
         let peer_message = match peer_confirm {
             Some(code_hash) => Msg::PairConfirm(PairConfirm { code_hash }),
             None => {
-                match tokio::time::timeout(PAIR_CONFIRM_TIMEOUT, session.recv_message()).await {
-                    Ok(Ok(message)) => message,
-                    Ok(Err(error)) => {
-                        session.close();
-                        return Err(format!("等待对端配对确认失败：{error}"));
-                    }
-                    Err(_) => {
-                        session.close();
-                        return Err("等待对端配对确认超时".to_owned());
+                let deadline = tokio::time::Instant::now() + PAIR_CONFIRM_TIMEOUT;
+                loop {
+                    match tokio::time::timeout_at(deadline, session.recv_message()).await {
+                        Ok(Ok(Msg::PeerNameChanged(change))) => {
+                            if *peer_name != change.device_name {
+                                *peer_name = change.device_name.clone();
+                                self.apply_peer_name_update(peer, change.device_name);
+                            }
+                        }
+                        Ok(Ok(message)) => break message,
+                        Ok(Err(error)) => {
+                            session.close();
+                            return Err(format!("等待对端配对确认失败：{error}"));
+                        }
+                        Err(_) => {
+                            session.close();
+                            return Err("等待对端配对确认超时".to_owned());
+                        }
                     }
                 }
             }
@@ -2648,11 +2718,11 @@ impl Host {
             Msg::PairConfirm(confirm) if confirm.code_hash == local_hash => {
                 let addr = session.remote_address().to_string();
                 let now = self.engine.now_ms();
-                if let Err(error) =
-                    self.engine
-                        .store_mut()
-                        .pair_device(&new_device(info, now), &addr, now)
-                {
+                if let Err(error) = self.engine.store_mut().pair_device(
+                    &new_device_named(info, peer_name, now),
+                    &addr,
+                    now,
+                ) {
                     return Err(format!("写入信任库失败：{error}"));
                 }
                 self.gate.record_success(peer);
@@ -2661,7 +2731,7 @@ impl Host {
                 }
                 self.emit(HostEvent::Paired {
                     peer,
-                    name,
+                    name: peer_name.to_string(),
                     initiator: session.local_side() == Side::Client,
                 });
                 self.emit_trusted();
@@ -2764,6 +2834,7 @@ impl Host {
             session,
             info,
             code,
+            peer_confirm: None,
             deadline,
         });
         self.emit(HostEvent::PairRequest {
@@ -2790,8 +2861,17 @@ impl Host {
             return;
         }
 
+        self.flush_name_notice(&pending.session, pending.info.capabilities)
+            .await;
+        let mut peer_name = pending.info.peer_name.clone();
         let result = self
-            .exchange_pair_confirm(&pending.session, &pending.info, pending.code, None)
+            .exchange_pair_confirm(
+                &pending.session,
+                &pending.info,
+                pending.code,
+                pending.peer_confirm,
+                &mut peer_name,
+            )
             .await;
         pending.session.close();
         if let Err(detail) = result {
@@ -3024,6 +3104,123 @@ impl Host {
             detail: detail.into(),
         });
     }
+
+    /// 对端改名：更新信任库展示名并刷新设备列表；未入库时等握手 / 配对落库。
+    fn apply_peer_name_update(&mut self, peer: DeviceId, name: PeerName) -> bool {
+        match self
+            .engine
+            .store_mut()
+            .update_device_display_name(peer, name.as_str())
+        {
+            Ok(true) => {
+                self.emit_trusted();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                self.error(&error);
+                false
+            }
+        }
+    }
+
+    /// 应用等待循环里收到的对端改名（由引擎暂存）。
+    fn drain_engine_peer_name_update(&mut self) {
+        while let Some((peer, name)) = self.engine.take_peer_name_update() {
+            self.apply_peer_name_update(peer, name);
+        }
+    }
+
+    /// 把本机改名通知当前会话对端；双方未协商能力时等待下次握手。
+    async fn flush_name_notice(&mut self, session: &Session, caps: Capabilities) {
+        let Some(name) = self.pending_name_notice.clone() else {
+            return;
+        };
+        if !caps.contains(Capabilities::PEER_NAME_NOTIFY) {
+            return;
+        }
+        if session
+            .send_message(&Msg::PeerNameChanged(PeerNameChanged { device_name: name }))
+            .await
+            .is_ok()
+        {
+            self.pending_name_notice = None;
+        }
+    }
+
+    /// 把本机改名通知待处理配对请求的对端。
+    async fn flush_pending_name_notice(&mut self) {
+        let Some(name) = self.pending_name_notice.clone() else {
+            return;
+        };
+        let Some(pending) = self.pending_pair.as_ref() else {
+            return;
+        };
+        if !pending
+            .info
+            .capabilities
+            .contains(Capabilities::PEER_NAME_NOTIFY)
+        {
+            return;
+        }
+        if pending
+            .session
+            .send_message(&Msg::PeerNameChanged(PeerNameChanged { device_name: name }))
+            .await
+            .is_ok()
+        {
+            self.pending_name_notice = None;
+        }
+    }
+
+    /// 待处理配对请求上的消息：改名更新展示，提前到达的 PairConfirm 暂存。
+    async fn handle_pending_pair_message(
+        &mut self,
+        result: Option<std::result::Result<Msg, TransportError>>,
+    ) {
+        let Some(result) = result else {
+            return;
+        };
+        let Some(mut pending) = self.pending_pair.take() else {
+            return;
+        };
+        let peer = pending.info.peer_device_id;
+        match result {
+            Ok(Msg::PeerNameChanged(change)) => {
+                if pending.info.peer_name != change.device_name {
+                    pending.info.peer_name = change.device_name.clone();
+                    self.apply_peer_name_update(peer, change.device_name);
+                    self.emit(HostEvent::PairRequest {
+                        peer,
+                        name: pending.info.peer_name.to_string(),
+                        code: pending.code.as_text(),
+                    });
+                }
+                self.pending_pair = Some(pending);
+            }
+            Ok(Msg::PairConfirm(confirm)) => {
+                pending.peer_confirm.get_or_insert(confirm.code_hash);
+                self.pending_pair = Some(pending);
+            }
+            Ok(Msg::Bye(_)) | Err(_) => {
+                pending.session.close();
+                self.emit(HostEvent::PairRequestClosed {
+                    peer,
+                    detail: "对端已取消或断开".to_owned(),
+                });
+            }
+            Ok(Msg::Fault(fault)) => {
+                pending.session.close();
+                self.emit(HostEvent::PairRequestClosed {
+                    peer,
+                    detail: peer_fault_detail(&fault),
+                });
+            }
+            Ok(_) => {
+                self.pending_pair = Some(pending);
+            }
+        }
+    }
 }
 
 /// 主动配对的一端：拨号 + 对称握手 + 目标校验。
@@ -3055,8 +3252,8 @@ fn target_matches(target: &HostTarget, session: &Session, info: &SessionInfo) ->
     }
 }
 
-fn close_pair(pair: Option<(Session, SessionInfo)>) {
-    if let Some((session, _)) = pair {
+fn close_pair(pair: Option<(Session, SessionInfo, Option<Digest>)>) {
+    if let Some((session, _, _)) = pair {
         session.close();
     }
 }
@@ -3078,6 +3275,7 @@ fn host_capabilities() -> Capabilities {
         .union(Capabilities::DIRTY_HINTS)
         .union(Capabilities::PIPELINED_TRANSFER)
         .union(Capabilities::MAPPINGS_NOTIFY)
+        .union(Capabilities::PEER_NAME_NOTIFY)
 }
 
 fn encode_root(root: &Path) -> Result<Vec<u8>> {
@@ -3388,10 +3586,14 @@ fn connection_view(
 }
 
 fn new_device(info: &SessionInfo, now_ms: i64) -> NewDevice {
+    new_device_named(info, &info.peer_name, now_ms)
+}
+
+fn new_device_named(info: &SessionInfo, display_name: &PeerName, now_ms: i64) -> NewDevice {
     NewDevice {
         device_id: info.peer_device_id,
         public_key: info.peer_public_key.clone(),
-        display_name: info.peer_name.to_string(),
+        display_name: display_name.to_string(),
         trust_state: TrustState::Pending,
         now_ms,
     }

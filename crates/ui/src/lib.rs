@@ -2489,15 +2489,17 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
 /// 状态行回落到当前真实状态：有会话时显示连接，否则回到发现状态。
 fn default_status(state: &UiState) -> String {
     match (&state.connected_name, &state.connected_addr) {
-        (Some(name), Some(addr)) => {
-            if state.outbound {
-                format!("已连接：{name}（{addr}）")
-            } else {
-                format!("对端已连接：{name}（{addr}）")
-            }
-        }
+        (Some(name), Some(addr)) => connection_status(name, addr, state.outbound),
         _ if state.peers.is_empty() => "正在搜索同一网络下的设备…".to_owned(),
         _ => format!("已发现 {} 台设备", state.peers.len()),
+    }
+}
+
+fn connection_status(name: &str, addr: &str, outbound: bool) -> String {
+    if outbound {
+        format!("已连接：{name}（{addr}）")
+    } else {
+        format!("对端已连接：{name}（{addr}）")
     }
 }
 
@@ -2625,7 +2627,24 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             }
         }
         HostEvent::Trusted(list) => {
+            let previous_status = state
+                .connected_name
+                .clone()
+                .zip(state.connected_addr.clone())
+                .map(|(name, addr)| connection_status(&name, &addr, state.outbound));
+            let connected = state.connected_peer;
             state.trusted = list;
+            // 对端改名后会重新下发信任列表；同步更新连接中的展示名与状态行。
+            if let Some(peer) = connected
+                && let Some(device) = state.trusted.iter().find(|device| device.device_id == peer)
+                && state.connected_name.as_deref() != Some(device.name.as_str())
+            {
+                state.connected_name = Some(device.name.clone());
+                window.set_connected_name(device.name.clone().into());
+                if previous_status.is_some_and(|status| window.get_status() == status) {
+                    window.set_status(default_status(state).into());
+                }
+            }
             if let Some(peer) = state.auto_connect_peer
                 && let Some(device) = state.trusted.iter().find(|device| device.device_id == peer)
             {
@@ -2730,16 +2749,26 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status(format!("配对短码：{code}").into());
         }
         HostEvent::PairRequest { peer, name, code } => {
+            let formatted = format_code(&code);
+            // 同一请求的对端改名会重发事件：原地更新名称，不重复提示。
+            let is_update = state
+                .pair_requests
+                .iter()
+                .any(|request| request.peer == peer && request.code == formatted);
             state.pair_requests.retain(|request| request.peer != peer);
             state.pair_requests.push(PairRequestView {
                 peer,
                 name: name.clone(),
-                code: format_code(&code),
+                code: formatted,
             });
             state.pair_request_busy = false;
             window.set_pair_request_busy(false);
             refresh_views(window, state, models);
-            if !window.get_connected() && !window.get_connecting() && !window.get_pairing() {
+            if !is_update
+                && !window.get_connected()
+                && !window.get_connecting()
+                && !window.get_pairing()
+            {
                 show_toast(
                     window,
                     state,
@@ -12002,6 +12031,31 @@ mod tests {
         assert_eq!(delete_percent(2, 12), "16%");
         assert_eq!(delete_percent(1, 1000), "<1%");
         assert_eq!(delete_percent(20, 12), "100%");
+    }
+
+    #[test]
+    fn trusted_name_update_refreshes_connected_name_and_status() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer_id = DeviceId::from_bytes([0xab; 32]);
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "旧名字")]));
+        harness.apply(connected_event(0xab, "旧名字"));
+        assert_eq!(harness.window.get_connected_name(), "旧名字");
+        let before = harness.window.get_status();
+
+        // 对端在会话中改名后，信任列表带来新名字并同步到会话展示。
+        harness.apply(HostEvent::Trusted(vec![TrustedDeviceView {
+            device_id: peer_id,
+            name: "工作机".to_owned(),
+            paired_at: Some(1_000_000),
+            last_seen_at: None,
+            last_addr: None,
+        }]));
+        assert_eq!(harness.window.get_connected_name(), "工作机");
+        assert_eq!(harness.models.trusted.row_data(0).unwrap().title, "工作机");
+        assert!(harness.window.get_status().contains("工作机"));
+        assert_ne!(harness.window.get_status(), before);
     }
 
     #[test]

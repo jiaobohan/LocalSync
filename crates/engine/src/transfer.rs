@@ -420,6 +420,9 @@ impl Engine {
                 Msg::MappingsChanged(_) => {
                     self.note_peer_listing_stale();
                 }
+                Msg::PeerNameChanged(change) => {
+                    self.note_peer_name_changed(session.peer_device_id(), change.device_name);
+                }
                 // 对端可能在本机拉取期间发起一次列表刷新：照常回列表，
                 // 不能把它的请求当成 `FileAccept`。
                 Msg::MappingsGet(_) => {
@@ -1529,6 +1532,9 @@ impl Engine {
                 // 事件不打乱文件请求 / 响应的先进先出对应：读完继续等同一个响应。
                 Ok(Ok(Msg::MappingsChanged(_))) => {
                     self.note_peer_listing_stale();
+                }
+                Ok(Ok(Msg::PeerNameChanged(change))) => {
+                    self.note_peer_name_changed(session.peer_device_id(), change.device_name);
                 }
                 // 对端刷新列表时仍要应答，否则它会一直等在本轮刷新里。
                 Ok(Ok(Msg::MappingsGet(_))) => {

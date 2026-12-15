@@ -392,6 +392,16 @@ pub struct PairConfirm {
     pub code_hash: Digest,
 }
 
+/// 对端在本会话中修改了展示名。
+///
+/// 事件可随时到达，不占请求槽；接收方只更新信任库中的展示名与界面，
+/// 不触发对账或清单刷新。发送方必须已协商 `PEER_NAME_NOTIFY`。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerNameChanged {
+    /// 新的展示名。
+    pub device_name: PeerName,
+}
+
 /// 控制面消息。变体顺序即线上 tag，只追加。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Msg {
@@ -431,6 +441,8 @@ pub enum Msg {
     PairConfirm(PairConfirm),
     /// tag 17：本端映射列表已变化（事件）。
     MappingsChanged(MappingsChanged),
+    /// tag 18：对端展示名已变化（事件）。
+    PeerNameChanged(PeerNameChanged),
 }
 
 impl Msg {
@@ -456,6 +468,7 @@ impl Msg {
             Self::ChangesHint(_) => "ChangesHint",
             Self::PairConfirm(_) => "PairConfirm",
             Self::MappingsChanged(_) => "MappingsChanged",
+            Self::PeerNameChanged(_) => "PeerNameChanged",
         }
     }
 
@@ -589,6 +602,19 @@ mod tests {
         });
         assert_eq!(hello.kind(), "Hello");
         assert!(hello.validate().is_ok());
+    }
+
+    #[test]
+    fn peer_name_changed_roundtrips() {
+        let msg = Msg::PeerNameChanged(PeerNameChanged {
+            device_name: PeerName::new("工作机").unwrap(),
+        });
+        assert_eq!(msg.kind(), "PeerNameChanged");
+        assert!(msg.validate().is_ok());
+        assert_eq!(
+            crate::decode_body(&crate::encode_body(&msg).unwrap()).unwrap(),
+            msg
+        );
     }
 
     #[test]

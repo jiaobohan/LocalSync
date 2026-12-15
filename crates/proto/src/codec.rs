@@ -298,13 +298,16 @@ mod tests {
                 paths: vec![path("a/b.txt"), path("c")],
             }),
             Msg::MappingsChanged(MappingsChanged),
+            Msg::PeerNameChanged(PeerNameChanged {
+                device_name: PeerName::new("新名字").unwrap(),
+            }),
         ]
     }
 
     #[test]
     fn every_variant_roundtrips_through_a_frame() {
         let all = samples();
-        assert_eq!(all.len(), 17, "消息表应有 17 个变体");
+        assert_eq!(all.len(), 18, "消息表应有 18 个变体");
 
         for msg in &all {
             let frame = encode_frame(msg).unwrap();

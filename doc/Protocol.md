@@ -65,6 +65,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 5 | `CHUNKED_HASH` | 否 | 二期分块哈希（当前版本恒 0） |
 | 6 | `PIPELINED_TRANSFER` | 否 | 拉取方可连续发多条 `FileOpen` 再逐条消费，源端不再逐文件等 `FileDone` |
 | 7 | `MAPPINGS_NOTIFY` | 否 | 支持 `MappingsChanged` 事件：共享 / 映射变更后通知对端重新对账 |
+| 8 | `PEER_NAME_NOTIFY` | 否 | 支持 `PeerNameChanged` 事件：本机改名后通知当前会话对端更新展示名 |
 
 规则：
 
@@ -94,7 +95,7 @@ A: 读 HelloAck     B: 读 HelloAck
    - 不同 → 回 `Fault { code: Unauthorized }` 后 `Bye`，并计入失败次数；
 4. 任一端取消 → `Fault { code: Aborted }` 后 `Bye`，不修改信任库。
 
-未配对设备的入站连接视为配对请求：被动端可保留连接等待用户决定（默认 60 秒），拒绝或超时回 `Fault { code: Aborted }`；同一时刻只保留一个待处理请求，其余请求回 `Fault { code: Busy }`。已配对会话进行中收到的配对请求仍登记为待处理，本机主动配对期间到达的其他设备请求在配对结束后再处理。不新增消息，`PairConfirm` 规则不变。
+未配对设备的入站连接视为配对请求：被动端可保留连接等待用户决定（默认 60 秒），拒绝或超时回 `Fault { code: Aborted }`；同一时刻只保留一个待处理请求，其余请求回 `Fault { code: Busy }`。已配对会话进行中收到的配对请求仍登记为待处理，本机主动配对期间到达的其他设备请求在配对结束后再处理。配对流程本身不新增消息，`PairConfirm` 规则不变；改名通知复用 `PeerNameChanged`（见「改名通知」）。
 
 信任闸门：未配对（`Pending` / `Revoked`）设备除配对流程外只能收到 `Fault { code: Unauthorized }` 后 `Bye`，不得访问映射与清单。短码、exporter 与私钥**不落库、不入日志**；信任库只保存设备 ID、公钥、展示名与配对时间。
 
@@ -122,6 +123,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 15 | `ChangesHint` | 事件 | `mapping_id`、`generation: u64`、`paths: Vec<PathBytes>`（≤1024 条） |
 | 16 | `PairConfirm` | 事件 | `code_hash: Digest`（短码的 BLAKE3，不是短码本身） |
 | 17 | `MappingsChanged` | 事件 | 无 |
+| 18 | `PeerNameChanged` | 事件 | `device_name: PeerName` |
 
 `MappingInfo`：
 
@@ -150,7 +152,7 @@ A: 读 HelloAck     B: 读 HelloAck
 请求与响应：
 
 - 同一方向上同时最多一个未完成请求；`MappingsListing`、`Manifest*`、`FileAccept` 等响应必须与当前请求匹配；
-- `Fault` / `Bye` / `ChangesHint` / `PairConfirm` / `MappingsChanged` 是事件，可随时到达，不占用请求槽；接收方的每个等待响应的循环都必须消费它们而不当成响应；
+- `Fault` / `Bye` / `ChangesHint` / `PairConfirm` / `MappingsChanged` / `PeerNameChanged` 是事件，可随时到达，不占用请求槽；接收方的每个等待响应的循环都必须消费它们而不当成响应；
 - 收到不属于当前请求的响应视为协议错误，立即断连；
 - 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表；
 - 本地共享目录（`directory.published` / `name` / `paused`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射。
@@ -166,6 +168,15 @@ A: 读 HelloAck     B: 读 HelloAck
 - 接收方只在设备详情可见时立即拉取，不可见时延迟到进入详情再拉，避免为不可见的列表变化触发源端扫描；
 - 刷新同样遵循“连续两次完整列表缺失才删除”：一轮刷新使镜像进入缺失计数时，立即再拉一轮，让删除 / 暂停在同一会话内收敛；
 - 会话内刷新只读元数据，不写本机目标目录、不改变基线，也不进入同步计划。
+
+### 改名通知
+
+`PeerNameChanged` 只表达“本端展示名变了”，不携带其他状态，也不改变请求 / 响应槽：
+
+- 本端改名后，只在双方都声明 `PEER_NAME_NOTIFY` 时向当前已建立的连接（已配对会话或配对中的连接）发送新名字；未协商时改名仍在下次握手的 `Hello.device_name` 到达；
+- 发送失败不改变已落库的本机设置；会话按连接错误正常收口；
+- 接收方在任何允许事件到达的等待循环里消费该消息：已入库设备更新信任库 `display_name` 并刷新设备列表；配对请求尚未接受时更新待处理请求的展示名，配对确认落库时使用最新名字；不触发对账、清单刷新或文件访问；
+- 改名不影响 mDNS 实例名（只含设备 ID 前缀），也不改变连接身份。
 
 **协议里没有“写入对方目录”的消息**：只有读取（清单、文件字节）与告知（脏提示、错误）。这条由消息表本身保证，不靠纪律。
 

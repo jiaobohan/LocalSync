@@ -1384,7 +1384,7 @@ async fn device_name_change_reaches_the_peer_and_survives_restart() {
     };
     assert_eq!(name, renamed);
 
-    // 对端在下一次握手里拿到新名字（已建立的会话不受影响）。
+    // 对端在下一次握手（或连接已建立时的改名事件）里拿到新名字。
     b.send(HostCommand::Connect {
         target: HostTarget::Direct(a.listen_addr()),
     });
@@ -2737,4 +2737,290 @@ async fn cancelling_execution_stops_before_writes_and_logs_cancelled() {
     for dir in [&a_data, &b_data, &a_root, &b_root] {
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn device_name_change_before_first_pair_reaches_the_peer() {
+    let a_data = temp_dir("rename-first-a");
+    let b_data = temp_dir("rename-first-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    let renamed = PeerName::new("工作机").unwrap();
+    b.send(HostCommand::SetDeviceName {
+        name: renamed.clone(),
+    });
+    wait_for(&mut b, "B 改名", |event| {
+        matches!(event, HostEvent::DeviceName(_))
+    })
+    .await;
+
+    a.send(HostCommand::Pair {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    let request = wait_for(&mut b, "B 收到配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
+    })
+    .await;
+    let HostEvent::PairRequest { name, .. } = request else {
+        unreachable!();
+    };
+    assert_eq!(name, "alpha", "配对请求显示的是发起方名称");
+    let code = wait_for(&mut a, "A 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { name, .. } = code else {
+        unreachable!();
+    };
+    assert_eq!(name, "工作机", "首次配对必须显示修改后的名称");
+    a.send(HostCommand::PairRespond { accept: true });
+    b.send(HostCommand::PairRespond { accept: true });
+    wait_for(&mut a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let trusted = wait_for(
+        &mut a,
+        "A 的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+    let HostEvent::Trusted(list) = trusted else {
+        unreachable!();
+    };
+    assert_eq!(list[0].name, "工作机");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn device_name_change_while_connected_updates_peer_trusted_name() {
+    let a_data = temp_dir("rename-live-a");
+    let b_data = temp_dir("rename-live-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    pair(&mut a, &mut b).await;
+    wait_for(
+        &mut a,
+        "A 的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+    wait_for(
+        &mut b,
+        "B 的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(
+        &mut a,
+        "A 的入站会话",
+        |event| matches!(event, HostEvent::Connected(connection) if !connection.outbound),
+    )
+    .await;
+
+    a.send(HostCommand::SetDeviceName {
+        name: PeerName::new("工作机").unwrap(),
+    });
+    wait_for(&mut a, "A 改名", |event| {
+        matches!(event, HostEvent::DeviceName(_))
+    })
+    .await;
+
+    let trusted = wait_for(&mut b, "B 收到改名后的信任列表", |event| {
+        matches!(event, HostEvent::Trusted(list)
+            if list.iter().any(|device| device.name == "工作机"))
+    })
+    .await;
+    let HostEvent::Trusted(list) = trusted else {
+        unreachable!();
+    };
+    assert_eq!(list[0].name, "工作机");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn device_name_change_while_inbound_pair_pending_updates_requester() {
+    let a_data = temp_dir("rename-pending-a");
+    let b_data = temp_dir("rename-pending-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    a.send(HostCommand::Pair {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    let request = wait_for(&mut b, "B 收到配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
+    })
+    .await;
+    let HostEvent::PairRequest { code: code_b, .. } = request else {
+        unreachable!();
+    };
+    let code_a = wait_for(&mut a, "A 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { code: code_a, .. } = code_a else {
+        unreachable!();
+    };
+    assert_eq!(code_a, code_b);
+
+    // 被动方用户在请求等待期间改名，发起方浮层与最终信任库都要更新。
+    b.send(HostCommand::SetDeviceName {
+        name: PeerName::new("工作机").unwrap(),
+    });
+    wait_for(&mut b, "B 改名", |event| {
+        matches!(event, HostEvent::DeviceName(_))
+    })
+    .await;
+    let updated = wait_for(
+        &mut a,
+        "A 的配对标题更新",
+        |event| matches!(event, HostEvent::PairCode { name, .. } if name == "工作机"),
+    )
+    .await;
+    let HostEvent::PairCode { code, .. } = updated else {
+        unreachable!();
+    };
+    assert_eq!(code, code_a);
+
+    a.send(HostCommand::PairRespond { accept: true });
+    b.send(HostCommand::PairRespond { accept: true });
+    let paired = wait_for(&mut a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let HostEvent::Paired { name, .. } = paired else {
+        unreachable!();
+    };
+    assert_eq!(name, "工作机");
+    wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let trusted = wait_for(
+        &mut a,
+        "A 的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+    let HostEvent::Trusted(list) = trusted else {
+        unreachable!();
+    };
+    assert_eq!(list[0].name, "工作机");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn device_name_change_while_outbound_pair_pending_updates_request_name() {
+    let a_data = temp_dir("rename-outbound-a");
+    let b_data = temp_dir("rename-outbound-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+
+    a.send(HostCommand::Pair {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    let request = wait_for(&mut b, "B 收到配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
+    })
+    .await;
+    let HostEvent::PairRequest { code: code_b, .. } = request else {
+        unreachable!();
+    };
+    let code_a = wait_for(&mut a, "A 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { code: code_a, .. } = code_a else {
+        unreachable!();
+    };
+    assert_eq!(code_a, code_b);
+
+    // 发起方在等待被动方接受期间改名，被动方请求行与落库名称要更新。
+    a.send(HostCommand::SetDeviceName {
+        name: PeerName::new("工作机").unwrap(),
+    });
+    wait_for(&mut a, "A 改名", |event| {
+        matches!(event, HostEvent::DeviceName(_))
+    })
+    .await;
+    let updated = wait_for(
+        &mut b,
+        "B 的请求名称更新",
+        |event| matches!(event, HostEvent::PairRequest { name, .. } if name == "工作机"),
+    )
+    .await;
+    let HostEvent::PairRequest { code, .. } = updated else {
+        unreachable!();
+    };
+    assert_eq!(code, code_b);
+
+    a.send(HostCommand::PairRespond { accept: true });
+    b.send(HostCommand::PairRespond { accept: true });
+    let paired = wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let HostEvent::Paired { name, .. } = paired else {
+        unreachable!();
+    };
+    assert_eq!(name, "工作机");
+    wait_for(&mut a, "A 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let trusted = wait_for(
+        &mut b,
+        "B 的信任列表",
+        |event| matches!(event, HostEvent::Trusted(list) if !list.is_empty()),
+    )
+    .await;
+    let HostEvent::Trusted(list) = trusted else {
+        unreachable!();
+    };
+    assert_eq!(list[0].name, "工作机");
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
 }

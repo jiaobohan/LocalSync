@@ -171,6 +171,23 @@ impl Store {
         Ok(())
     }
 
+    /// 更新已有设备的展示名（对端在会话中改名时用）。
+    ///
+    /// 返回是否真的改到了行：设备尚未入库时返回 `false`，由后续握手 / 配对入库。
+    pub fn update_device_display_name(
+        &mut self,
+        device_id: DeviceId,
+        display_name: &str,
+    ) -> Result<bool> {
+        validate_display_name(display_name)?;
+        let changed = self.connection.execute(
+            "UPDATE devices SET display_name = ?2
+              WHERE device_id = ?1 AND display_name <> ?2",
+            rusqlite::params![device_id.as_bytes().to_vec(), display_name],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// 记录最近一次成功连接。
     pub fn mark_seen(&mut self, device_id: DeviceId, addr: &str, now_ms: i64) -> Result<()> {
         let changed = self.connection.execute(
@@ -223,6 +240,10 @@ fn validate(public_key: &[u8], display_name: &str) -> Result<()> {
             detail: format!("长度 {} 不在 32..=128", public_key.len()),
         });
     }
+    validate_display_name(display_name)
+}
+
+fn validate_display_name(display_name: &str) -> Result<()> {
     if display_name.chars().count() > 64 {
         return Err(StoreError::InvalidDeviceField {
             field: "display_name",
@@ -428,6 +449,37 @@ mod tests {
         assert_eq!(record.display_name, "改名");
         assert_eq!(record.paired_at, Some(200));
         assert_eq!(record.last_addr.as_deref(), Some("10.0.0.9:9000"));
+    }
+
+    #[test]
+    fn update_device_display_name_only_touches_existing_rows() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .pair_device(&new_device(10, "旧名"), "10.0.0.10:9000", 100)
+            .unwrap();
+
+        assert!(
+            store
+                .update_device_display_name(device(10), "工作机")
+                .unwrap()
+        );
+        let record = store.device(device(10)).unwrap().unwrap();
+        assert_eq!(record.display_name, "工作机");
+        assert_eq!(record.trust_state, TrustState::Trusted);
+        assert_eq!(record.paired_at, Some(100));
+
+        // 同名不再报告变化；未入库设备不凭空插入。
+        assert!(
+            !store
+                .update_device_display_name(device(10), "工作机")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_device_display_name(device(11), "未知")
+                .unwrap()
+        );
+        assert!(store.device(device(11)).unwrap().is_none());
     }
 
     #[test]

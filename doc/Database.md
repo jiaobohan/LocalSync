@@ -36,7 +36,7 @@ CREATE TABLE devices (
 ) STRICT;
 ```
 
-`device_id` 是 Ed25519 公钥指纹前 32 字节；`public_key` 是 SubjectPublicKeyInfo 公钥字节，用于 SPKI 固定与短码派生；`trust_state` 为 `0 = 待配对`、`1 = 已信任`、`2 = 已撤销`；`paired_at` 未配对为 `NULL`；`last_seen_at` / `last_addr` 只用于展示与手动 IP 兜底。**私钥绝不入本表**，短码不落库。
+`device_id` 是 Ed25519 公钥指纹前 32 字节；`public_key` 是 SubjectPublicKeyInfo 公钥字节，用于 SPKI 固定与短码派生；`trust_state` 为 `0 = 待配对`、`1 = 已信任`、`2 = 已撤销`；`paired_at` 未配对为 `NULL`；`last_seen_at` / `last_addr` 只用于展示与手动 IP 兜底。**私钥绝不入本表**，短码不落库。`display_name` 在握手、配对落库与会话中的 `PeerNameChanged` 事件到达时刷新。
 
 ### 2. `directories` — 目录（本地 / 远端）
 
@@ -211,7 +211,7 @@ CREATE TABLE settings (
 ) STRICT, WITHOUT ROWID;
 ```
 
-键值对只存本机偏好，不对账、不跨设备同步。当前唯一键是 `device_name`：改名即覆盖该行，下次启动优先于系统主机名默认值，后续握手用新名字；跨设备可见名称仍以 `Hello.device_name` 为准。写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）。
+键值对只存本机偏好，不对账、不跨设备同步。当前唯一键是 `device_name`：改名即覆盖该行，下次启动优先于系统主机名默认值，后续握手用新名字，已有连接通过 `PeerNameChanged` 通知对端（见 `doc/Protocol.md`「改名通知」）；跨设备可见名称以握手与改名事件为准。写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）。
 
 ### 10. `ignore_rules` — 关系级忽略规则
 
