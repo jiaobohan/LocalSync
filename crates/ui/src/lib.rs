@@ -9484,6 +9484,11 @@ mod tests {
         show_sized(&h.window, 640.0, 420.0);
         assert!(h.window.get_narrow());
         assert_eq!(h.window.get_sidebar_width(), 64.0, "窄窗口收成图标栏");
+        let _ = h.window.window().take_snapshot();
+        assert!(
+            h.window.get_nav_label_height() > 0.0,
+            "窄窗口导航必须显示可见短标签，不能只靠 Tooltip"
+        );
 
         h.window.set_mobile(true);
         show_sized(&h.window, 360.0, 760.0);

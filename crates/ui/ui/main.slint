@@ -849,7 +849,7 @@ component SelfDetails inherits VerticalBox {
 }
 
 // 桌面侧边导航：品牌、三个页面入口、会话卡片与本机信息。
-// 窄窗口收成图标栏（文字改由 Tooltip 提供）；移动端不渲染，改用底部导航。
+// 窄窗口收成图标栏，导航项保留可见短标签；移动端不渲染，改用底部导航。
 component Sidebar inherits Rectangle {
     in property <int> tab;
     in property <bool> collapsed;
@@ -867,6 +867,8 @@ component Sidebar inherits Rectangle {
     in property <string> status;
     // 会话卡片高度（布局回归）：状态摘要必须保持单行。
     out property <length> card-height: 0px;
+    // 图标栏导航文字标签高度（布局回归）：非 0 表示短标签可见。
+    out property <length> nav-label-height: device-nav.label-height;
     in property <string> device-id;
     in property <string> device-id-full;
 
@@ -935,7 +937,7 @@ component Sidebar inherits Rectangle {
         Rectangle { height: Theme.space-3; }
 
         // ---- 页面入口 ------------------------------------------------
-        SideNavItem {
+        device-nav := SideNavItem {
             text: "设备";
             icon-name: "device";
             selected: root.tab == 0;
@@ -1257,6 +1259,8 @@ export component MainWindow inherits Window {
     property <bool> single-pane: root.mobile || root.narrow;
     /// 侧边导航宽度：移动端为 0（走底部导航），窄窗口收成图标栏。
     out property <length> sidebar-width: root.mobile ? 0px : root.narrow ? Theme.sidebar-rail-width : Theme.sidebar-width;
+    // 图标栏导航文字标签高度（布局回归）：窄窗口必须显示可见短标签。
+    out property <length> nav-label-height: 0px;
 
     // 设备详情。
     in property <string> selected-device: "";
@@ -1651,6 +1655,7 @@ export component MainWindow inherits Window {
             outbound: root.outbound;
             status: root.status;
             changed card-height => { root.session-card-height = self.card-height; }
+            changed nav-label-height => { root.nav-label-height = self.nav-label-height; }
             device-id: root.device-id;
             device-id-full: root.device-id-full;
             switch-tab(index) => { root.switch-tab(index); }
