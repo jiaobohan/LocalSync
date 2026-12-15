@@ -1,6 +1,6 @@
 # 应用设计
 
-局域网 P2P 文件同步，覆盖 Android / Windows / Debian，同一 WiFi 互联。核心：目录绑定、差异对比、拉取式同步、重连免设置，提供严格 / 宽松两种同步模式。
+局域网 P2P 文件同步，覆盖 Android / Windows / Debian，同一 WiFi / 热点互联。核心：目录绑定、差异对比、拉取式同步、重连免设置，提供严格 / 宽松两种同步模式。
 
 ## 一、定位与角色模型
 
@@ -14,7 +14,7 @@
 
 ### 发现与连接
 
-局域网 mDNS 自动发现为主，手动 IP / 扫码兜底。双方同时连接时按设备 ID 仲裁保留一条（较小者作为 QUIC client）。会话双向：连接由哪一端发起只决定 QUIC 角色与界面展示，两端都可发起对账、预演与执行。v1 只处理 IPv4；IPv6-only 网络二期再评估。
+局域网 mDNS 自动发现为主，手动 IP / 扫码兜底。热点等丢弃组播或限制客户端互播的网络由 UDP 广播公告兜底：设备在 UDP 5354 周期向各接口定向广播地址与子网首地址公告（格式见 `doc/Protocol.md`「发现公告」，只含协议版本、设备 ID 前缀与监听端口）并接收同网段公告，收到直接公告后单播回一条；子网首地址（热点主机，如 `x.x.x.1`）把客户端公告加上中继标记再广播，使不能直接互通的客户端也能互相发现，热点主机自己同样通过公告被发现与发现客户端，普通客户端不承担中继。mDNS 与广播公告按设备 ID 前缀合并地址，同一设备只下发一份；公告未认证，只作发现线索，连接后仍由证书 SPKI 与设备 ID 校验身份。公告只中继发现、不转发文件数据；热点完全隔离客户端互访时虽能互相看到，仍无法建立直接同步连接。公告周期 5 秒、30 秒过期，正常退出发 goodbye；广播端口被占用时降级为仅 mDNS，不阻塞发现启动。双方同时连接时按设备 ID 仲裁保留一条（较小者作为 QUIC client）。会话双向：连接由哪一端发起只决定 QUIC 角色与界面展示，两端都可发起对账、预演与执行。v1 只处理 IPv4；IPv6-only 网络二期再评估。
 
 发现泵不随会话 / 对账 / 预演 / 传输暂停：浏览队列有界且投递会阻塞，停读会让在线状态停在旧值。正常退出先发 goodbye；异常离线的感知由缩短的 SRV/A 广告 TTL（30 秒）兜底（常量见 `discovery`）。
 
@@ -96,7 +96,7 @@
 选型与版本见 `Cargo.toml`；关键实现决策如下：
 
 - **quinn**：两端同时具备 client / server 能力；设备 ID 小者为 client；交通参数集中在 `transport::Tuning`；0-RTT early data 不启用（局域网 RTT < 1 ms，先做 PSK 会话恢复）；
-- **mdns-sd**：服务 `_localsync._udp.local.`；TXT 只放协议版本、设备 ID 指纹前缀、端口，不放路径；SRV/A 广告用短 TTL，正常退出先发 goodbye；Android 需 `MulticastLock`，接口变化后重新注册；
+- **mdns-sd**：服务 `_localsync._udp.local.`；TXT 只放协议版本、设备 ID 指纹前缀、端口，不放路径；SRV/A 广告用短 TTL，正常退出先发 goodbye；Android 需 `MulticastLock`，接口变化后重新注册；热点 / 组播受限网络由 `discovery::fallback` 的 UDP 5354 广播公告与热点主机中继兜底，公告不进入会话协议；
 - **身份**：rcgen 生成 Ed25519 自签证书，rustls 自定义校验器比对并固定 SPKI；
 - **SQLite**：WAL、`synchronous=NORMAL`、`busy_timeout`；WAL 的收益在并发与 fsync 抖动，而非“防强杀”；
 - **安全存储**：Android Keystore / Windows DPAPI / Debian Secret Service（缺失时 `0600` 文件 + 告警）；
@@ -136,9 +136,9 @@
 
 ## 四、平台要点
 
-**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；绑定 Wi-Fi、通知权限、`MulticastLock`；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；会话日志导出到系统「下载/LocalSync」；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
+**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；发现前先绑定 Wi-Fi 网络（优先活动网络，否则枚举任意 Wi-Fi 网络，覆盖热点没有默认上网网络的情况）并持有 `MulticastLock`，热点主机没有 Wi-Fi 客户端网络时依靠通配套接字与 UDP 5354 广播发现兜底；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；会话日志导出到系统「下载/LocalSync」；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
 
-**Windows**：安装器预置防火墙规则；保留名、ADS、大小写不敏感、长路径；原子替换用 `ReplaceFileW` / `MoveFileExW(REPLACE_EXISTING)`（`fs::rename` 在目标存在时失败）；二期接 USN。
+**Windows**：安装器预置防火墙规则（含 UDP 5354 广播发现）；保留名、ADS、大小写不敏感、长路径；原子替换用 `ReplaceFileW` / `MoveFileExW(REPLACE_EXISTING)`（`fs::rename` 在目标存在时失败）；二期接 USN。
 
 **Debian**：大小写敏感；符号链接不跟随、不同步；嵌套挂载点不受支持（见「卷与挂载点」）；非 UTF-8 文件名按字节处理；Secret Service 缺失路径可见。
 

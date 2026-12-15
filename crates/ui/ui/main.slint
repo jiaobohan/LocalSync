@@ -1953,7 +1953,7 @@ export component MainWindow inherits Window {
                                             if !root.short : Text {
                                                 text: device.connected
                                                     ? (root.compact ? "点击查看共享目录" : device.direction + " · 打开查看共享目录")
-                                                    : device.online ? "在同一 WiFi 下，可直接连接" : device.seen;
+                                                    : device.online ? "在同一网络下，可直接连接" : device.seen;
                                                 font-size: Theme.font-caption;
                                                 color: device.connected ? Theme.accent : Theme.text-muted;
                                                 overflow: elide;

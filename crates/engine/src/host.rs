@@ -964,6 +964,30 @@ const PAIR_DIAL_GRACE: Duration = Duration::from_millis(300);
 /// 执行期用户取消写入 `sync_log.abort_reason` 的固定文案（`doc/StateMachine.md`）。
 const SYNC_CANCELLED_REASON: &str = "用户取消";
 
+/// 发现期 Android 网络准备的启动失败回滚。
+struct DiscoveryNetworkGuard {
+    active: bool,
+}
+
+impl DiscoveryNetworkGuard {
+    fn begin() -> Self {
+        localsync_platform::network::begin_discovery();
+        Self { active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DiscoveryNetworkGuard {
+    fn drop(&mut self) {
+        if self.active {
+            localsync_platform::network::end_discovery();
+        }
+    }
+}
+
 struct Host {
     endpoint: Arc<PeerEndpoint>,
     device_id: DeviceId,
@@ -1032,6 +1056,10 @@ impl Host {
         events: mpsc::UnboundedSender<HostEvent>,
     ) -> Result<Self> {
         let local_name = saved_name.unwrap_or(config.peer_name);
+        // 先完成 Android 的 Wi-Fi 绑定与多播锁，再创建 QUIC / mDNS / 广播套接字，
+        // 保证在热点无默认上网网络时这些套接字都使用该 Wi-Fi 网络；
+        // 启动中途失败由 guard 释放，成功则交给发现泵停机时成对释放。
+        let network_guard = config.discovery.then(DiscoveryNetworkGuard::begin);
         let endpoint = Arc::new(PeerEndpoint::bind(
             identity,
             local_name.clone(),
@@ -1045,6 +1073,9 @@ impl Host {
         } else {
             None
         };
+        if let Some(guard) = network_guard {
+            guard.disarm();
+        }
         let pair_request_ttl = config.pair_request_ttl;
         let (pair_closed_tx, pair_closed_rx) = mpsc::unbounded_channel();
 

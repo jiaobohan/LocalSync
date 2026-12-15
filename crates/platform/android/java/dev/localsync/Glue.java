@@ -84,23 +84,45 @@ public final class Glue {
         boolean bound = false;
         ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
+            // 热点通常没有可上网的默认网络；即使 Wi-Fi 不是活动网络也要绑定到它。
+            Network selected = null;
             Network active = connectivity.getActiveNetwork();
-            NetworkCapabilities capabilities =
-                    active == null ? null : connectivity.getNetworkCapabilities(active);
-            if (capabilities != null
-                    && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                bound = connectivity.bindProcessToNetwork(active);
+            if (isWifi(connectivity, active)) {
+                selected = active;
+            } else {
+                for (Network network : connectivity.getAllNetworks()) {
+                    if (isWifi(connectivity, network)) {
+                        selected = network;
+                        break;
+                    }
+                }
+            }
+            if (selected != null) {
+                bound = connectivity.bindProcessToNetwork(selected);
             }
         }
         WifiManager wifi = context.getApplicationContext().getSystemService(WifiManager.class);
         if (wifi != null && multicastLock == null) {
-            WifiManager.MulticastLock lock = wifi.createMulticastLock("localsync-mdns");
-            lock.setReferenceCounted(false);
-            lock.acquire();
-            multicastLock = lock;
+            try {
+                WifiManager.MulticastLock lock = wifi.createMulticastLock("localsync-mdns");
+                lock.setReferenceCounted(false);
+                lock.acquire();
+                multicastLock = lock;
+            } catch (RuntimeException error) {
+                Log.w("LocalSync", "获取多播锁失败", error);
+            }
         }
         Log.i("LocalSync", "发现期网络准备：绑定=" + bound + " 多播锁=" + (multicastLock != null));
         return bound;
+    }
+
+    private static boolean isWifi(final ConnectivityManager connectivity, final Network network) {
+        if (network == null) {
+            return false;
+        }
+        NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(network);
+        return capabilities != null
+                && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
     }
 
     /** 发现期收尾：释放多播锁并取消 Wi-Fi 绑定。可重复调用。 */

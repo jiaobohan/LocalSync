@@ -2496,7 +2496,7 @@ fn default_status(state: &UiState) -> String {
                 format!("对端已连接：{name}（{addr}）")
             }
         }
-        _ if state.peers.is_empty() => "正在搜索同一 WiFi 下的设备…".to_owned(),
+        _ if state.peers.is_empty() => "正在搜索同一网络下的设备…".to_owned(),
         _ => format!("已发现 {} 台设备", state.peers.len()),
     }
 }
@@ -2587,7 +2587,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.remote_filter = RemoteFilter::All;
             state.picker_path = None;
             state.progress_started_at = None;
-            window.set_status("正在搜索同一 WiFi 下的设备…".into());
+            window.set_status("正在搜索同一网络下的设备…".into());
             refresh_views(window, state, models);
         }
         HostEvent::DeviceName(name) => {
@@ -2616,7 +2616,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_status_kind(0);
                 window.set_status(
                     if state.peers.is_empty() {
-                        "正在搜索同一 WiFi 下的设备…".to_owned()
+                        "正在搜索同一网络下的设备…".to_owned()
                     } else {
                         format!("已发现 {} 台设备", state.peers.len())
                     }
@@ -11485,7 +11485,7 @@ mod tests {
         dismiss_notice(&harness.window, &harness.state);
         assert_eq!(harness.window.get_status_kind(), 0);
         assert!(!harness.window.get_status_error());
-        assert_eq!(harness.window.get_status(), "正在搜索同一 WiFi 下的设备…");
+        assert_eq!(harness.window.get_status(), "正在搜索同一网络下的设备…");
     }
 
     /// 错误通知不被 mDNS 设备进出冲掉：只有用户关闭、下一次操作或会话事件才替换。

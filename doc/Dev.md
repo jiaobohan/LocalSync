@@ -119,9 +119,10 @@ tools/android/build-apk.sh            # → target/apk/localsync.apk（加 --rel
 | `quinn` | `transport` | QUIC；必须关默认特性改用 `rustls-ring` |
 | `rustls` | `transport` | TLS 1.3 双向认证；`ring` 后端，`default-features = false` |
 | `rustls-pki-types` | `transport` | 证书 / 私钥 DER 类型 |
-| `socket2` | `transport` | 显式设置 UDP 收发缓冲（Windows 默认 64 KB 会卡吞吐） |
-| `tokio` | `transport`、`engine`、`cli` | 异步运行时；`engine` 用多线程 rt，`cli` 用 `signal` |
+| `socket2` | `transport`、`discovery` | `transport` 显式设置 UDP 收发缓冲（Windows 默认 64 KB 会卡吞吐）；`discovery` 为 UDP 5354 广播发现设置广播与端口复用 |
+| `tokio` | `transport`、`discovery`、`engine`、`cli` | 异步运行时；`discovery` 用于同时等待 mDNS 与广播公告并处理公告过期，`engine` 用多线程 rt，`cli` 用 `signal` |
 | `mdns-sd` | `discovery` | 纯 Rust mDNS，自带接口增删监测；公开 `set_host_ttl` 压广告 TTL |
+| `if-addrs` | `discovery` | 枚举 IPv4 接口、掩码与定向广播地址（`mdns-sd` 同源依赖）；UDP 5354 广播发现用于选择发送目标与判定热点主机的子网首地址 |
 | `pico-args` | `cli` | 极简参数解析，避免为联调工具引入 clap |
 | `rusqlite` | `store` | 持久化；`bundled` 自带 SQLite C 源码，免系统依赖 |
 | `ring` | `pairing`、`engine` | HKDF-SHA256 短码派生；`SystemRandom` 生成 `mapping_id`；与 rustls 同版本 |

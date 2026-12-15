@@ -2532,9 +2532,12 @@ dependencies = [
 name = "localsync-discovery"
 version = "0.1.0"
 dependencies = [
+ "if-addrs",
  "localsync-proto",
  "mdns-sd",
+ "socket2",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

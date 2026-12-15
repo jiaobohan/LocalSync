@@ -4,13 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "LocalSync 发现层：mDNS 服务注册、浏览、TXT 解析"
+description = "LocalSync 发现层：mDNS 服务注册、浏览、TXT 解析与热点 UDP 广播兜底"
 publish = false
 
 [dependencies]
 localsync-proto = { path = "../proto" }
+if-addrs = { workspace = true }
 mdns-sd = { workspace = true }
+socket2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true
