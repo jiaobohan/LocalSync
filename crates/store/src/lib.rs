@@ -61,6 +61,9 @@ pub enum StoreError {
     #[error("目录不存在：{directory_id}")]
     DirectoryNotFound { directory_id: i64 },
 
+    #[error("目录 {directory_id} 不能移除：{detail}")]
+    DirectoryNotRemovable { directory_id: i64, detail: String },
+
     #[error("数据库迁移失败：{detail}")]
     MigrationFailed { detail: String },
 

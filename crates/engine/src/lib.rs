@@ -39,11 +39,11 @@ pub use engine::{Engine, ManifestOutcome, generate_mapping_id, generate_session_
 pub use error::{EngineError, ManifestSourceError, Result};
 pub use hooks::{EngineHooks, HookError, HookPoint, NoHooks};
 pub use host::{
-    ConnectionView, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle, HostTarget,
-    IgnoredPathView, KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass,
-    PreviewCounts, PreviewItemView, ProgressView, RemoteFileView, RemoteFilesView, ShareView,
-    SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashStateEntryView, TrashStateView,
-    TrashView, TrustedDeviceView,
+    ConnectionView, DeletePreviewView, DirectoryView, HostCommand, HostConfig, HostEvent,
+    HostHandle, HostTarget, IgnoredPathView, KeyProtectionView, MappingView, PeerView,
+    PreviewAction, PreviewClass, PreviewCounts, PreviewItemView, ProgressView, RemoteFileView,
+    RemoteFilesView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashStateEntryView,
+    TrashStateView, TrashView, TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use localsync_diff::{CompareMode, ConflictChoice, IgnoreRules, IgnoreScope};

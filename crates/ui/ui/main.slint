@@ -2,7 +2,7 @@
 //
 // 信息架构：设备主页以信任库为持久列表（在线 / 离线），
 // 连接后进入对方共享目录 → 同步详情；发现页负责添加设备与配对；
-// 本机页管理身份与共享目录；回收站独立保留。
+// 本机页管理身份与我的目录；回收站独立保留。
 // 视觉 token 在 theme.slint，通用控件在 components.slint。
 
 import { VerticalBox, HorizontalBox, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
@@ -52,6 +52,22 @@ export struct MappingRow {
     state: string,
     tech: string,
     selected: bool,
+}
+
+export struct DirectoryRow {
+    id: string,
+    title: string,
+    root: string,
+    role: string,
+    meta: string,
+    state: string,
+    tech: string,
+    selected: bool,
+    shared: bool,
+    can-remove: bool,
+    remove-hint: string,
+    selectable: bool,
+    select-hint: string,
 }
 
 export struct PreviewRow {
@@ -855,7 +871,7 @@ component Sidebar inherits Rectangle {
     in property <bool> collapsed;
     in property <int> device-count;
     in property <int> pair-request-count;
-    in property <int> published-count;
+    in property <int> directory-count;
     in property <int> trash-count;
     in property <bool> connected;
     in property <bool> connecting;
@@ -953,7 +969,7 @@ component Sidebar inherits Rectangle {
             icon-name: "folder";
             selected: root.tab == 1;
             collapsed: root.collapsed;
-            badge: "\{root.published-count}";
+            badge: "\{root.directory-count}";
             clicked => { root.switch-tab(1); }
             navigate(delta) => { root.switch-tab(root.step(delta)); }
         }
@@ -1275,7 +1291,8 @@ export component MainWindow inherits Window {
     in property <bool> peer-outbound: false;
     in property <int> peer-mapping-count: 0;
     in property <[MappingRow]> mappings;
-    in property <[MappingRow]> published;
+    in property <[DirectoryRow]> directories;
+    in property <[DirectoryRow]> directory-options;
     // 对方共享目录的只读树；卡片默认折叠，点标题展开 / 收起，目录行再按层展开。
     in property <[RemoteFileRow]> remote-files;
     in-out property <bool> remote-open: false;
@@ -1479,8 +1496,11 @@ export component MainWindow inherits Window {
     in-out property <bool> dialog-busy: false;
     in-out property <string> mapping-root: "";
     in-out property <string> mapping-name: "";
-    property <string> dialog-confirm-label: root.dialog == "create" ? "共享"
+    in-out property <bool> add-shared: false;
+    property <string> dialog-confirm-label: root.dialog == "create" ? "添加"
         : root.dialog == "change-root" || root.dialog == "change-share" ? "保存"
+        : root.dialog == "pick-root" ? "确定"
+        : root.dialog == "remove-directory" ? "移除"
         : root.dialog == "rename-device" ? "保存"
         : root.dialog == "delete" ? "删除"
         : root.dialog == "revoke" ? "撤销授权"
@@ -1488,8 +1508,10 @@ export component MainWindow inherits Window {
     property <bool> dialog-confirm-enabled: !root.dialog-busy
         && (root.dialog == "rename-device"
             ? root.device-name-input != ""
-            : (root.dialog != "create" && root.dialog != "change-root" && root.dialog != "change-share")
-                || root.mapping-root != "");
+            : (root.dialog == "create" || root.dialog == "change-share"
+                || root.dialog == "change-root" || root.dialog == "pick-root")
+                ? root.mapping-root != ""
+                : true);
 
     // 配对。
     in property <bool> pairing: false;
@@ -1548,8 +1570,11 @@ export component MainWindow inherits Window {
     callback leave-preview();
     callback edit-mapping-root(id: string);
     callback remove-mapping(id: string);
-    callback edit-share-root(id: string);
-    callback remove-share(id: string);
+    callback edit-directory(id: string);
+    callback remove-directory(id: string);
+    callback toggle-directory-shared(id: string, shared: bool);
+    callback open-root-picker();
+    callback pick-directory(id: string);
     callback mapping-dialog-confirm();
     callback mapping-dialog-cancel();
     callback refresh-trash();
@@ -1644,7 +1669,7 @@ export component MainWindow inherits Window {
             collapsed: root.narrow;
             device-count: root.trusted.length;
             pair-request-count: root.pair-request-count;
-            published-count: root.published.length;
+            directory-count: root.directories.length;
             trash-count: root.trash-pending-count;
             connected: root.connected;
             connecting: root.connecting;
@@ -2814,7 +2839,7 @@ export component MainWindow inherits Window {
                                             FieldLabel { text: "本机目录"; vertical-alignment: center; }
                                             Rectangle { horizontal-stretch: 1; }
                                             if root.selected-ready : AppButton {
-                                                text: "修改";
+                                                text: "更换目录";
                                                 small: true;
                                                 enabled: root.mapping-actions-enabled;
                                                 clicked => { root.edit-mapping-root(root.selected-mapping); }
@@ -2847,15 +2872,17 @@ export component MainWindow inherits Window {
                                             FieldLabel { text: "本机目录"; vertical-alignment: center; }
                                             Rectangle { horizontal-stretch: 1; }
                                             AppButton {
-                                                text: "浏览…";
+                                                text: root.mapping-root == "" ? "选择目录" : "重新选择";
                                                 small: true;
-                                                clicked => { root.browse-directory(); }
+                                                enabled: root.mapping-actions-enabled;
+                                                clicked => { root.open-root-picker(); }
                                             }
                                         }
-                                        LineEdit {
-                                            text <=> root.mapping-root;
-                                            placeholder-text: "本机目录绝对路径";
-                                            min-width: 0px;
+                                        Text {
+                                            text: root.mapping-root == "" ? "从「我的目录」中选择" : root.mapping-root;
+                                            color: root.mapping-root == "" ? Theme.text-muted : Theme.text;
+                                            font-size: Theme.font-small;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
@@ -3010,53 +3037,54 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         Text {
-                            text: "我共享的目录";
+                            text: "我的目录";
                             font-size: Theme.font-title;
                             font-weight: 600;
                             color: Theme.text;
                         }
                         Badge {
-                            text: "\{root.published.length}";
+                            text: "\{root.directories.length}";
                             tone: 0;
                         }
                         Rectangle { horizontal-stretch: 1; }
                         create-button := AppButton {
-                            text: "添加共享目录";
+                            text: "添加目录";
                             primary: true;
                             enabled: !root.syncing && !root.previewing;
                             changed height => { root.create-button-height = self.height; }
                             clicked => {
                                 root.dialog = "create";
-                                root.dialog-title = "共享目录";
+                                root.dialog-title = "添加目录";
                                 root.dialog-hint = "";
                                 root.mapping-root = "";
                                 root.mapping-name = "";
+                                root.add-shared = false;
                                 root.dialog-error = "";
                                 root.dialog-busy = false;
                             }
                         }
                     }
 
-                    if root.published.length == 0 : EmptyState {
+                    if root.directories.length == 0 : EmptyState {
                         vertical-stretch: 1;
                         padding: Theme.space-3;
                         spacing: Theme.space-2;
                         icon-name: "folder";
-                        title: "还没有共享目录";
+                        title: "还没有目录";
                     }
 
-                    // 共享目录行按内容取高：卡片不再固定 108px，多行时不会互相覆盖。
-                    if root.published.length > 0 : VerticalBox {
+                    // 目录卡片：宽屏两行（信息 + 状态与操作），紧凑布局三行；
+                    // 共享开关与修改 / 移除集中在卡片内，路径过长时省略。
+                    if root.directories.length > 0 : VerticalBox {
                         padding: 0px;
                         spacing: Theme.space-2;
                         alignment: start;
                         vertical-stretch: 0;
-                        for row in root.published : VerticalBox {
+                        for row in root.directories : VerticalBox {
                             padding: 0px;
                             vertical-stretch: 0;
                             Card {
                                 width: 100%;
-                                min-height: 100px;
                                 VerticalBox {
                                     padding: Theme.space-3;
                                     spacing: Theme.space-2;
@@ -3065,29 +3093,40 @@ export component MainWindow inherits Window {
                                     HorizontalBox {
                                         padding: 0px;
                                         spacing: Theme.space-3;
+                                        cross-axis-alignment: center;
                                         Rectangle {
-                                            width: 40px;
-                                            height: 40px;
-                                            border-radius: 12px;
-                                            background: Theme.accent-soft;
+                                            width: 36px;
+                                            height: 36px;
+                                            border-radius: 10px;
+                                            background: row.shared ? Theme.accent-soft : Theme.surface-muted;
                                             Icon {
                                                 x: (parent.width - self.width) / 2;
                                                 y: (parent.height - self.height) / 2;
                                                 name: "folder";
-                                                size: 18px;
-                                                color: Theme.accent;
+                                                size: 17px;
+                                                color: row.shared ? Theme.accent : Theme.text-secondary;
                                             }
                                         }
                                         VerticalBox {
                                             padding: 0px;
                                             horizontal-stretch: 1;
-                                            spacing: 3px;
-                                            Text {
-                                                text: row.title;
-                                                font-size: Theme.font-body;
-                                                font-weight: 600;
-                                                color: Theme.text;
-                                                overflow: elide;
+                                            spacing: 2px;
+                                            HorizontalBox {
+                                                padding: 0px;
+                                                spacing: Theme.space-2;
+                                                cross-axis-alignment: center;
+                                                Text {
+                                                    text: row.title;
+                                                    horizontal-stretch: 1;
+                                                    font-size: Theme.font-body;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    overflow: elide;
+                                                }
+                                                if row.state != "" : Badge {
+                                                    text: row.state;
+                                                    tone: row.state == "已共享" ? 2 : row.state == "已暂停" ? 3 : 0;
+                                                }
                                             }
                                             Text {
                                                 text: row.root;
@@ -3104,34 +3143,95 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        if row.state == "已暂停" : Badge {
-                                            text: row.state;
-                                            tone: 3;
+                                    }
+
+                                    if root.mobile || root.compact : VerticalBox {
+                                        padding: 0px;
+                                        spacing: Theme.space-1;
+                                        HorizontalBox {
+                                            padding: 0px;
+                                            spacing: Theme.space-2;
+                                            Text {
+                                                text: row.role;
+                                                horizontal-stretch: 1;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-secondary;
+                                                overflow: elide;
+                                            }
+                                            if row.meta != "" : Text {
+                                                text: row.meta;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        HorizontalBox {
+                                            padding: 0px;
+                                            spacing: Theme.space-2;
+                                            cross-axis-alignment: center;
+                                            SwitchRow {
+                                                width: 76px;
+                                                text: "共享";
+                                                checked: row.shared;
+                                                enabled: root.mapping-actions-enabled;
+                                                toggled(checked) => { root.toggle-directory-shared(row.id, checked); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            AppButton {
+                                                text: "修改";
+                                                small: true;
+                                                enabled: root.mapping-actions-enabled;
+                                                clicked => { root.edit-directory(row.id); }
+                                            }
+                                            AppButton {
+                                                text: "移除";
+                                                small: true;
+                                                enabled: root.mapping-actions-enabled && row.can-remove;
+                                                tooltip: row.remove-hint;
+                                                clicked => { root.remove-directory(row.id); }
+                                            }
                                         }
                                     }
 
-                                    HorizontalBox {
+                                    if !root.mobile && !root.compact : HorizontalBox {
                                         padding: 0px;
                                         spacing: Theme.space-2;
+                                        cross-axis-alignment: center;
                                         Text {
+                                            text: row.role;
+                                            horizontal-stretch: 1;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text-secondary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        if row.meta != "" : Text {
                                             text: row.meta;
                                             font-size: Theme.font-caption;
                                             color: Theme.text-muted;
-                                            horizontal-stretch: 1;
                                             vertical-alignment: center;
                                             overflow: elide;
+                                        }
+                                        SwitchRow {
+                                            width: 76px;
+                                            text: "共享";
+                                            checked: row.shared;
+                                            enabled: root.mapping-actions-enabled;
+                                            toggled(checked) => { root.toggle-directory-shared(row.id, checked); }
                                         }
                                         AppButton {
                                             text: "修改";
                                             small: true;
-                                            enabled: root.mapping-actions-enabled && row.state != "已暂停";
-                                            clicked => { root.edit-share-root(row.id); }
+                                            enabled: root.mapping-actions-enabled;
+                                            clicked => { root.edit-directory(row.id); }
                                         }
                                         AppButton {
-                                            text: "删除";
+                                            text: "移除";
                                             small: true;
-                                            enabled: root.mapping-actions-enabled;
-                                            clicked => { root.remove-share(row.id); }
+                                            enabled: root.mapping-actions-enabled && row.can-remove;
+                                            tooltip: row.remove-hint;
+                                            clicked => { root.remove-directory(row.id); }
                                         }
                                     }
                                 }
@@ -4491,16 +4591,17 @@ export component MainWindow inherits Window {
     DialogShell {
         open: root.dialog != "";
         title: root.dialog-title;
-        content-focus: root.dialog == "create" || root.dialog == "change-root"
-            || root.dialog == "change-share" || root.dialog == "rename-device";
+        content-focus: root.dialog == "create" || root.dialog == "change-share"
+            || root.dialog == "rename-device";
         subtitle: root.dialog-hint;
         error: root.dialog-error;
         busy: root.dialog-busy;
-        danger: root.dialog == "delete" || root.dialog == "revoke";
-        tall: root.dialog == "create" || root.dialog == "change-share";
+        danger: root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke";
+        tall: root.dialog == "create" || root.dialog == "change-share"
+            || root.dialog == "change-root" || root.dialog == "pick-root";
         panel-height: root.dialog == "create" || root.dialog == "change-share" ? 480px
             : root.dialog == "rename-device" ? 280px
-            : (root.dialog == "delete" || root.dialog == "revoke") ? 360px
+            : (root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke") ? 360px
             : 460px;
         confirm-text: root.dialog-confirm-label;
         confirm-enabled: root.dialog-confirm-enabled;
@@ -4538,9 +4639,9 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.dialog == "create" || root.dialog == "change-root" || root.dialog == "change-share" : VerticalBox {
+        if root.dialog == "create" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: root.dialog == "change-root" ? "新的本机目录" : "本机目录"; }
+            FieldLabel { text: "本机目录"; }
             HorizontalBox {
                 spacing: Theme.space-2;
                 LineEdit {
@@ -4561,7 +4662,97 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.dialog == "delete" || root.dialog == "revoke" : Card {
+        if root.dialog == "create" : SwitchRow {
+            text: "立即共享";
+            hint: "对所有已配对设备可见，之后可随时关闭";
+            checked <=> root.add-shared;
+            enabled: !root.dialog-busy;
+        }
+
+        if root.dialog == "change-root" || root.dialog == "pick-root" : VerticalBox {
+            spacing: Theme.space-2;
+            FieldLabel { text: root.dialog == "change-root" ? "选择新的本机目录" : "选择本机目录"; }
+            if root.dialog == "pick-root" && root.directory-options.length > 0 : Text {
+                text: "只能选择「我的目录」中的目录；灰色项表示当前不可选。";
+                font-size: Theme.font-caption;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+            if root.directory-options.length == 0 : Text {
+                text: "「我的目录」还没有目录；请先在本机页添加。";
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            for row in root.directory-options : ClickableCard {
+                width: 100%;
+                height: 60px;
+                enabled: row.selectable;
+                selected: row.selected;
+                disabled-dim: false;
+                muted: !row.selectable;
+                label: row.title;
+                HorizontalBox {
+                    padding-left: Theme.space-3;
+                    padding-right: Theme.space-3;
+                    spacing: Theme.space-2;
+                    cross-axis-alignment: center;
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: row.selectable ? (row.selected ? Theme.surface : Theme.accent-soft) : Theme.surface;
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "folder";
+                            size: 15px;
+                            color: row.selectable ? Theme.accent : Theme.text-muted;
+                        }
+                    }
+                    VerticalBox {
+                        padding: 0px;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        alignment: center;
+                        HorizontalBox {
+                            padding: 0px;
+                            spacing: Theme.space-2;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: row.title;
+                                horizontal-stretch: 1;
+                                font-size: Theme.font-small;
+                                font-weight: 600;
+                                color: row.selectable ? Theme.text : Theme.text-muted;
+                                overflow: elide;
+                            }
+                            if row.select-hint != "" : Badge {
+                                text: row.select-hint;
+                                tone: 3;
+                            }
+                        }
+                        Text {
+                            text: row.root;
+                            font-size: Theme.font-caption;
+                            color: row.selectable ? Theme.text-secondary : Theme.text-muted;
+                            overflow: elide;
+                            Tooltip {
+                                VerticalBox {
+                                    Text {
+                                        text: row.root;
+                                        color: Theme.text;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                clicked => { root.pick-directory(row.id); }
+            }
+        }
+
+        if root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke" : Card {
             VerticalBox {
                 padding: Theme.space-3;
                 alignment: start;
@@ -4581,9 +4772,11 @@ export component MainWindow inherits Window {
                 Text {
                     text: root.dialog == "delete"
                         ? "删除后，所有已配对设备将不能再读取该目录；本机文件不受影响。"
-                        : "撤销授权后，该目录不能再同步；本机文件不受影响。";
+                        : root.dialog == "remove-directory"
+                        ? "仅从「我的目录」移除记录，不删除磁盘文件；关闭共享会同时撤销对其他设备的共享。"
+                        : "撤销授权后，该目录不能同步；本机文件不受影响。";
                     font-size: Theme.font-caption;
-                    color: root.dialog == "delete" ? Theme.danger : Theme.text-secondary;
+                    color: root.dialog == "delete" || root.dialog == "remove-directory" ? Theme.danger : Theme.text-secondary;
                     wrap: word-wrap;
                 }
             }

@@ -51,10 +51,13 @@ pub enum EngineError {
     #[error("共享目录 {share_id} 不存在")]
     UnknownShare { share_id: i64 },
 
+    #[error("目录 {directory_id} 不存在")]
+    UnknownDirectory { directory_id: i64 },
+
     #[error("该目录已在共享（共享项 {share_id}）")]
     ShareExists { share_id: i64 },
 
-    #[error("本机目录与已共享目录 {share_id} 重叠")]
+    #[error("本机目录与已有目录 {share_id} 重叠")]
     ShareRootConflict { share_id: i64 },
 
     #[error("清单源不可用：{0}")]

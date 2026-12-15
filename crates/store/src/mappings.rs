@@ -842,45 +842,96 @@ impl Store {
         self.update_share(share_id, root_path, &name, now_ms)
     }
 
-    /// 修改共享目录的路径与展示名。
+    /// 添加一个本地目录（不发布共享）；路径已存在时复用并更新展示名。
+    pub fn add_local_directory(
+        &mut self,
+        root_path: &[u8],
+        name: &str,
+        now_ms: i64,
+    ) -> Result<DirectoryRecord> {
+        validate_root(root_path)?;
+        if !name.is_empty() {
+            validate_share_name(name)?;
+        }
+        let tx = self.connection.transaction()?;
+        let directory_id = match find_local_directory(&tx, root_path)? {
+            Some((directory_id, existing_name, _)) => {
+                let chosen = if name.is_empty() {
+                    existing_name.clone()
+                } else {
+                    name.to_owned()
+                };
+                if chosen != existing_name {
+                    tx.execute(
+                        "UPDATE directories SET name = ?2, updated_at = ?3 WHERE directory_id = ?1",
+                        params![directory_id, chosen, now_ms],
+                    )?;
+                }
+                directory_id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO directories
+                        (local_path, name, published, paused, created_at, updated_at)
+                     VALUES (?1, ?2, 0, 0, ?3, ?3)",
+                    params![root_path, name, now_ms],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.commit()?;
+        self.directory(directory_id)?
+            .ok_or(StoreError::DirectoryNotFound { directory_id })
+    }
+
+    /// 修改本地目录的本机路径与展示名；不要求目录已发布共享。
     ///
     /// 目录节点是一条记录：改路径就是移动该节点，所有引用它的关系（共享与镜像）
     /// 一起指向新路径；旧路径的哈希缓存与所有关系的基线作废。存在未恢复的
     /// 回收站条目时拒绝移动，避免恢复时把旧内容写进新根。
-    pub fn update_share(
+    pub fn update_local_directory(
         &mut self,
-        share_id: i64,
+        directory_id: i64,
         root_path: &[u8],
         name: &str,
         now_ms: i64,
-    ) -> Result<ShareRecord> {
+    ) -> Result<DirectoryRecord> {
         validate_root(root_path)?;
-        validate_share_name(name)?;
-
         let tx = self.connection.transaction()?;
-        let share = load_share(&tx, share_id)?.ok_or(StoreError::ShareNotFound { share_id })?;
-        if share.paused {
-            return Err(StoreError::InvalidShareField {
-                field: "paused",
-                detail: "共享已暂停；不能通过修改目录恢复授权".to_owned(),
-            });
+        let record = load_local_directory(&tx, directory_id)?
+            .ok_or(StoreError::DirectoryNotFound { directory_id })?;
+        if record.published || !name.is_empty() {
+            validate_share_name(name)?;
         }
 
-        if share.root_path != root_path {
+        let mut final_id = directory_id;
+        let path_changed = record.local_path.as_deref() != Some(root_path);
+        if path_changed {
             match find_local_directory(&tx, root_path)? {
-                Some((target, _, published)) if target != share_id => {
+                Some((target, _, published)) if target != directory_id => {
                     if published {
                         return Err(StoreError::ShareExists { share_id: target });
                     }
-                    // 目标目录已存在（例如某条镜像的本机目录）：把出向关系移过去，
-                    // 旧目录若只被这些关系引用则删除，仍是镜像目标则保留。
-                    if pending_trash(&tx, share_id)? > 0
-                        && directory_is_unreferenced_except_outgoing(&tx, share_id)?
-                    {
+                    if pending_trash(&tx, directory_id)? > 0 {
                         return Err(StoreError::InvalidShareField {
                             field: "root_path",
-                            detail: "该共享目录还有未恢复的回收站条目；请先恢复或停止共享"
-                                .to_owned(),
+                            detail: "该目录还有未恢复的回收站条目；请先恢复或移除".to_owned(),
+                        });
+                    }
+                    let old_mirror: Option<(Vec<u8>, Option<i64>)> = tx
+                        .query_row(
+                            "SELECT mapping_id, grant_id FROM mappings
+                              WHERE origin = 1 AND target_directory_id = ?1 AND accepted = 1
+                              LIMIT 1",
+                            [directory_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    if old_mirror.is_some()
+                        && let Some(existing) = mirror_on_directory(&tx, target, None)?
+                    {
+                        return Err(StoreError::MappingRootConflict {
+                            mapping_id: existing.to_hex(),
                         });
                     }
                     let relations: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = {
@@ -889,7 +940,7 @@ impl Store {
                               WHERE origin = 0 AND source_directory_id = ?1",
                         )?;
                         statement
-                            .query_map([share_id], |row| {
+                            .query_map([directory_id], |row| {
                                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?
@@ -914,6 +965,12 @@ impl Store {
                             )?;
                         }
                         let grant_id = create_grant(&tx, peer, target, now_ms)?;
+                        if record.paused {
+                            tx.execute(
+                                "UPDATE grants SET revoked_at = ?2 WHERE grant_id = ?1",
+                                params![grant_id, now_ms],
+                            )?;
+                        }
                         tx.execute(
                             "UPDATE mappings
                                 SET source_directory_id = ?2, grant_id = ?3, updated_at = ?4
@@ -924,73 +981,220 @@ impl Store {
                             "DELETE FROM sync_state WHERE mapping_id = ?1",
                             [mapping_bytes.clone()],
                         )?;
+                    }
+                    if let Some((mirror_bytes, mirror_grant)) = &old_mirror {
+                        if let Some(grant_id) = mirror_grant {
+                            tx.execute(
+                                "UPDATE grants SET directory_id = ?2 WHERE grant_id = ?1",
+                                params![grant_id, target],
+                            )?;
+                        }
                         tx.execute(
-                            "UPDATE directories SET name = ?2, updated_at = ?3
-                              WHERE directory_id = (
-                                  SELECT target_directory_id FROM mappings WHERE mapping_id = ?1
-                              )",
-                            params![mapping_bytes, name, now_ms],
+                            "UPDATE mappings
+                                SET target_directory_id = ?2, updated_at = ?3
+                              WHERE mapping_id = ?1",
+                            params![mirror_bytes, target, now_ms],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM sync_state WHERE mapping_id = ?1",
+                            [mirror_bytes.clone()],
                         )?;
                     }
                     tx.execute(
                         "UPDATE directories
                             SET published = 0, paused = 0, name = '', updated_at = ?2
                           WHERE directory_id = ?1",
-                        params![share_id, now_ms],
+                        params![directory_id, now_ms],
                     )?;
                     tx.execute(
                         "UPDATE directories
-                            SET published = 1, paused = 0, name = ?2, updated_at = ?3
+                            SET published = ?2, paused = ?3, name = ?4, updated_at = ?5
                           WHERE directory_id = ?1",
-                        params![target, name, now_ms],
+                        params![
+                            target,
+                            i64::from(record.published),
+                            i64::from(record.paused),
+                            name,
+                            now_ms
+                        ],
                     )?;
-                    cleanup_directory(&tx, share_id)?;
-                    tx.commit()?;
-                    return self
-                        .share(target)?
-                        .ok_or(StoreError::ShareNotFound { share_id: target });
+                    cleanup_directory(&tx, directory_id)?;
+                    final_id = target;
                 }
-                _ => {}
+                _ => {
+                    if pending_trash(&tx, directory_id)? > 0 {
+                        return Err(StoreError::InvalidShareField {
+                            field: "root_path",
+                            detail: "该目录还有未恢复的回收站条目；请先恢复或移除".to_owned(),
+                        });
+                    }
+                    tx.execute(
+                        "UPDATE directories
+                            SET local_path = ?2, name = ?3, generation = 0,
+                                manifest_digest = NULL, updated_at = ?4
+                          WHERE directory_id = ?1",
+                        params![directory_id, root_path, name, now_ms],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM hash_cache WHERE directory_id = ?1",
+                        [directory_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM sync_state
+                          WHERE mapping_id IN (
+                              SELECT mapping_id FROM mappings
+                               WHERE source_directory_id = ?1 OR target_directory_id = ?1
+                          )",
+                        [directory_id],
+                    )?;
+                }
             }
-            if pending_trash(&tx, share_id)? > 0 {
-                return Err(StoreError::InvalidShareField {
-                    field: "root_path",
-                    detail: "该共享目录还有未恢复的回收站条目；请先恢复或停止共享".to_owned(),
-                });
-            }
+        } else {
             tx.execute(
-                "UPDATE directories
-                    SET local_path = ?2, generation = 0, manifest_digest = NULL, updated_at = ?3
-                  WHERE directory_id = ?1",
-                params![share_id, root_path, now_ms],
-            )?;
-            tx.execute("DELETE FROM hash_cache WHERE directory_id = ?1", [share_id])?;
-            tx.execute(
-                "DELETE FROM sync_state
-                  WHERE mapping_id IN (
-                      SELECT mapping_id FROM mappings
-                       WHERE source_directory_id = ?1 OR target_directory_id = ?1
-                  )",
-                [share_id],
+                "UPDATE directories SET name = ?2, updated_at = ?3 WHERE directory_id = ?1",
+                params![directory_id, name, now_ms],
             )?;
         }
 
-        tx.execute(
-            "UPDATE directories SET name = ?2, updated_at = ?3 WHERE directory_id = ?1",
-            params![share_id, name, now_ms],
-        )?;
         tx.execute(
             "UPDATE directories SET name = ?2, updated_at = ?3
               WHERE directory_id IN (
                   SELECT target_directory_id FROM mappings
                    WHERE origin = 0 AND source_directory_id = ?1
+                     AND target_directory_id IS NOT NULL
               )",
-            params![share_id, name, now_ms],
+            params![final_id, name, now_ms],
         )?;
         tx.commit()?;
 
-        self.share(share_id)?
-            .ok_or(StoreError::ShareNotFound { share_id })
+        self.directory(final_id)?
+            .ok_or(StoreError::DirectoryNotFound {
+                directory_id: final_id,
+            })
+    }
+
+    /// 修改共享目录的路径与展示名（仅限已发布目录）。
+    pub fn update_share(
+        &mut self,
+        share_id: i64,
+        root_path: &[u8],
+        name: &str,
+        now_ms: i64,
+    ) -> Result<ShareRecord> {
+        if self.share(share_id)?.is_none() {
+            return Err(StoreError::ShareNotFound { share_id });
+        }
+        let updated = self.update_local_directory(share_id, root_path, name, now_ms)?;
+        self.share(updated.directory_id)?
+            .ok_or(StoreError::ShareNotFound {
+                share_id: updated.directory_id,
+            })
+    }
+
+    /// 恢复已暂停的共享：为每条出向关系换发新授权，保留关系与 `mapping_id`。
+    pub fn resume_share(&mut self, share_id: i64, now_ms: i64) -> Result<()> {
+        let tx = self.connection.transaction()?;
+        let share = load_share(&tx, share_id)?.ok_or(StoreError::ShareNotFound { share_id })?;
+        if !share.paused {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE directories SET paused = 0, updated_at = ?2 WHERE directory_id = ?1",
+            params![share_id, now_ms],
+        )?;
+        let relations: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = {
+            let mut statement = tx.prepare(
+                "SELECT mapping_id, peer_device_id, grant_id FROM mappings
+                  WHERE origin = 0 AND source_directory_id = ?1",
+            )?;
+            statement
+                .query_map([share_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (mapping_bytes, peer_bytes, old_grant) in relations {
+            let peer = device_id_from_bytes(&peer_bytes, "peer_device_id")?;
+            if let Some(old_grant) = old_grant {
+                tx.execute(
+                    "UPDATE grants SET revoked_at = COALESCE(revoked_at, ?2) WHERE grant_id = ?1",
+                    params![old_grant, now_ms],
+                )?;
+            }
+            let grant_id = create_grant(&tx, peer, share_id, now_ms)?;
+            tx.execute(
+                "UPDATE mappings SET grant_id = ?2, updated_at = ?3 WHERE mapping_id = ?1",
+                params![mapping_bytes, grant_id, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 从「我的目录」移除一条本地目录记录（不删除磁盘文件）。
+    ///
+    /// 仍在共享、被镜像关系使用或回收站还有未恢复条目时拒绝；已暂停共享的
+    /// 目录会随记录一起删除出向关系与授权。
+    pub fn remove_local_directory(&mut self, directory_id: i64, now_ms: i64) -> Result<()> {
+        let tx = self.connection.transaction()?;
+        let record = load_local_directory(&tx, directory_id)?
+            .ok_or(StoreError::DirectoryNotFound { directory_id })?;
+        if record.published && !record.paused {
+            return Err(StoreError::DirectoryNotRemovable {
+                directory_id,
+                detail: "目录仍在共享；请先关闭共享".to_owned(),
+            });
+        }
+        if let Some(existing) = mirror_on_directory(&tx, directory_id, None)? {
+            return Err(StoreError::DirectoryNotRemovable {
+                directory_id,
+                detail: format!("目录正作为镜像关系 {} 的本机目录", existing.to_hex()),
+            });
+        }
+        if pending_trash(&tx, directory_id)? > 0 {
+            return Err(StoreError::DirectoryNotRemovable {
+                directory_id,
+                detail: "回收站还有该目录的未恢复条目；请先处理回收站".to_owned(),
+            });
+        }
+        if record.published && record.paused {
+            let relations: Vec<Vec<u8>> = {
+                let mut statement = tx.prepare(
+                    "SELECT mapping_id FROM mappings
+                      WHERE origin = 0 AND source_directory_id = ?1",
+                )?;
+                statement
+                    .query_map([directory_id], |row| row.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for mapping_bytes in relations {
+                let mapping_id = MappingId::try_from(mapping_bytes.as_slice())
+                    .map_err(|error| row_error("mapping_id", error.to_string()))?;
+                remove_relation(&tx, mapping_id, now_ms)?;
+            }
+        }
+        let references: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mappings
+              WHERE source_directory_id = ?1 OR target_directory_id = ?1",
+            [directory_id],
+            |row| row.get(0),
+        )?;
+        if references > 0 {
+            return Err(StoreError::DirectoryNotRemovable {
+                directory_id,
+                detail: "目录仍被同步关系使用".to_owned(),
+            });
+        }
+        tx.execute(
+            "UPDATE directories
+                SET published = 0, paused = 0, name = '', updated_at = ?2
+              WHERE directory_id = ?1",
+            params![directory_id, now_ms],
+        )?;
+        cleanup_directory(&tx, directory_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// 删除共享目录：删除出向关系并撤销授权；目录仍被镜像使用时保留。
@@ -1419,20 +1623,6 @@ fn mirror_on_directory(
     })
 }
 
-fn directory_is_unreferenced_except_outgoing(
-    connection: &Connection,
-    directory_id: i64,
-) -> Result<bool> {
-    let references: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM mappings
-          WHERE target_directory_id = ?1
-             OR (source_directory_id = ?1 AND origin <> 0)",
-        [directory_id],
-        |row| row.get(0),
-    )?;
-    Ok(references == 0)
-}
-
 fn directory_is_unreferenced_except(
     connection: &Connection,
     directory_id: i64,
@@ -1497,6 +1687,23 @@ fn load_share(connection: &Connection, share_id: i64) -> Result<Option<ShareReco
               WHERE directory_id = ?1 AND published = 1",
             [share_id],
             map_share_row,
+        )
+        .optional()?;
+    Ok(record)
+}
+
+fn load_local_directory(
+    connection: &Connection,
+    directory_id: i64,
+) -> Result<Option<DirectoryRecord>> {
+    let record = connection
+        .query_row(
+            "SELECT directory_id, local_path, peer_device_id, mapping_id, name, generation,
+                    manifest_digest, published, paused, created_at, updated_at
+               FROM directories
+              WHERE directory_id = ?1 AND local_path IS NOT NULL",
+            [directory_id],
+            map_directory_row,
         )
         .optional()?;
     Ok(record)
@@ -2247,6 +2454,46 @@ mod tests {
     }
 
     #[test]
+    fn local_directory_lifecycle_pause_resume_and_remove() {
+        let mut store = store();
+        let peer = device(2);
+        add_device(&mut store, peer);
+
+        let added = store.add_local_directory(b"/mine", "我的", 10).unwrap();
+        assert_eq!(added.directory_id, 1);
+        assert!(!added.published);
+        let again = store.add_local_directory(b"/mine", "", 11).unwrap();
+        assert_eq!(again.directory_id, added.directory_id);
+        assert_eq!(again.name, "我的");
+        let updated = store
+            .update_local_directory(added.directory_id, b"/mine2", "改名", 12)
+            .unwrap();
+        assert_eq!(updated.local_path.as_deref(), Some(&b"/mine2"[..]));
+        assert_eq!(updated.name, "改名");
+
+        let outgoing = mapping(1);
+        store
+            .create_share(b"/mine2", "改名", &[(peer, outgoing)], 13)
+            .unwrap();
+        store.revoke_share(added.directory_id, 14).unwrap();
+        assert!(store.mapping(outgoing).unwrap().unwrap().grant_revoked);
+        store.resume_share(added.directory_id, 15).unwrap();
+        assert!(!store.share(added.directory_id).unwrap().unwrap().paused);
+        assert!(!store.mapping(outgoing).unwrap().unwrap().grant_revoked);
+
+        assert!(matches!(
+            store.remove_local_directory(added.directory_id, 16),
+            Err(StoreError::DirectoryNotRemovable { .. })
+        ));
+        store.revoke_share(added.directory_id, 17).unwrap();
+        store
+            .remove_local_directory(added.directory_id, 18)
+            .unwrap();
+        assert!(store.directory(added.directory_id).unwrap().is_none());
+        assert!(store.mappings().unwrap().is_empty());
+    }
+
+    #[test]
     fn revoke_and_delete_share() {
         let mut store = store();
         let peer = device(2);
@@ -2260,11 +2507,12 @@ mod tests {
         store.revoke_share(share.share_id, 20).unwrap();
         assert!(store.share(share.share_id).unwrap().unwrap().paused);
         assert!(store.mapping(id).unwrap().unwrap().grant_revoked);
-        assert!(
-            store
-                .change_share_root(share.share_id, b"/blocked", 21)
-                .is_err()
-        );
+        // 暂停期间仍可改名 / 改路径，但不能借此恢复授权。
+        let moved = store
+            .change_share_root(share.share_id, b"/blocked", 21)
+            .unwrap();
+        assert!(moved.paused);
+        assert!(store.mapping(id).unwrap().unwrap().grant_revoked);
 
         store.delete_share(share.share_id, 30).unwrap();
         assert!(store.shares().unwrap().is_empty());

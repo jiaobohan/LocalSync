@@ -18,10 +18,10 @@ use std::{
 
 use chrono::{Local, TimeZone as _};
 use localsync_engine::{
-    CompareMode, ConflictChoice, DeletePreviewView, HostCommand, HostConfig, HostEvent, HostHandle,
-    HostTarget, IgnoreRules, IgnoreScope, KeyProtectionView, MappingView, PeerView, PreviewAction,
-    PreviewClass, PreviewItemView, RemoteFileView, ShareView, SyncPreviewView, SyncSummaryView,
-    SyncTerminalView, TrashStateView, TrashView, TrustedDeviceView,
+    CompareMode, ConflictChoice, DeletePreviewView, DirectoryView, HostCommand, HostConfig,
+    HostEvent, HostHandle, HostTarget, IgnoreRules, IgnoreScope, KeyProtectionView, MappingView,
+    PeerView, PreviewAction, PreviewClass, PreviewItemView, RemoteFileView, SyncPreviewView,
+    SyncSummaryView, SyncTerminalView, TrashStateView, TrashView, TrustedDeviceView,
 };
 #[cfg(test)]
 use localsync_proto::PathBytes;
@@ -41,8 +41,8 @@ mod generated {
 }
 
 use generated::{
-    ConflictRow, DeleteRow, DirRow, MainWindow, MappingRow, PairRequestRow, PeerRow, PreviewRow,
-    RemoteFileRow, SummaryStat, TrashGroupRow, TrashRestoreRow, TrashRow, TrustedRow,
+    ConflictRow, DeleteRow, DirRow, DirectoryRow, MainWindow, MappingRow, PairRequestRow, PeerRow,
+    PreviewRow, RemoteFileRow, SummaryStat, TrashGroupRow, TrashRestoreRow, TrashRow, TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
@@ -150,7 +150,8 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_pair_requests(ModelRc::from(Rc::clone(&models.pair_requests)));
     window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
     window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
-    window.set_published(ModelRc::from(Rc::clone(&models.published)));
+    window.set_directories(ModelRc::from(Rc::clone(&models.directories)));
+    window.set_directory_options(ModelRc::from(Rc::clone(&models.directory_options)));
     window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
     window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
     window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
@@ -381,8 +382,8 @@ struct UiState {
     peers: Vec<PeerView>,
     trusted: Vec<TrustedDeviceView>,
     mappings: Vec<MappingView>,
-    /// 本机共享目录设置；与连接和映射列表分开，没有配对设备也存在。
-    shares: Vec<ShareView>,
+    /// 我的目录；与连接和映射列表分开，没有配对设备也存在。
+    directories: Vec<DirectoryView>,
     connected_peer: Option<DeviceId>,
     /// 当前会话的对端展示名 / 地址，用于对话框关闭后恢复状态行。
     connected_name: Option<String>,
@@ -404,8 +405,8 @@ struct UiState {
     /// 已选中映射、等会话可用后再发浏览命令。
     pending_remote: Option<MappingId>,
     selected: Option<MappingId>,
-    /// 当前操作的本地共享项目；与 `selected` 互斥，用于共享目录对话框。
-    selected_share: Option<i64>,
+    /// 当前操作的目录；与 `selected` 互斥，用于目录对话框。
+    selected_directory: Option<i64>,
     /// 设备详情当前选中的设备；断开后保留在详情页直到返回列表。
     selected_device: Option<DeviceId>,
     preview: Option<PreviewState>,
@@ -686,7 +687,8 @@ struct Models {
     pair_requests: Rc<VecModel<PairRequestRow>>,
     trusted: Rc<VecModel<TrustedRow>>,
     mappings: Rc<VecModel<MappingRow>>,
-    published: Rc<VecModel<MappingRow>>,
+    directories: Rc<VecModel<DirectoryRow>>,
+    directory_options: Rc<VecModel<DirectoryRow>>,
     remote_files: Rc<VecModel<RemoteFileRow>>,
     preview: Rc<VecModel<PreviewRow>>,
     trusted_names: Rc<VecModel<SharedString>>,
@@ -707,7 +709,8 @@ impl Models {
             pair_requests: Rc::new(VecModel::default()),
             trusted: Rc::new(VecModel::default()),
             mappings: Rc::new(VecModel::default()),
-            published: Rc::new(VecModel::default()),
+            directories: Rc::new(VecModel::default()),
+            directory_options: Rc::new(VecModel::default()),
             remote_files: Rc::new(VecModel::default()),
             preview: Rc::new(VecModel::default()),
             trusted_names: Rc::new(VecModel::default()),
@@ -933,7 +936,7 @@ fn wire_callbacks(
         clear_remote(&window, &mut st, &device_models);
         st.selected_device = Some(device_id);
         st.selected = None;
-        st.selected_share = None;
+        st.selected_directory = None;
         window.set_tab(0);
         window.set_tech_open(false);
         refresh_views(&window, &st, &device_models);
@@ -977,7 +980,7 @@ fn wire_callbacks(
             }
             clear_preview(&window, &mut st, &select_models);
             st.selected = Some(mapping_id);
-            st.selected_share = None;
+            st.selected_directory = None;
             // 过滤器按目录重置，避免在“已忽略”视图下打开一个没有任何规则的新目录。
             st.remote_filter = RemoteFilter::All;
             // 文件结构默认折叠：先显示标题与汇总，用户需要时再展开。
@@ -1198,11 +1201,11 @@ fn wire_callbacks(
         };
         st.selected = Some(mapping_id);
         st.selected_device = Some(peer);
-        st.selected_share = None;
+        st.selected_directory = None;
         window.set_mapping_root(current.into());
         window.set_dialog("change-root".into());
-        window.set_dialog_title("修改本机目录".into());
-        window.set_dialog_hint("".into());
+        window.set_dialog_title("更换本机目录".into());
+        window.set_dialog_hint("从「我的目录」中选择".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -1234,7 +1237,7 @@ fn wire_callbacks(
         };
         st.selected = Some(mapping_id);
         st.selected_device = Some(peer);
-        st.selected_share = None;
+        st.selected_directory = None;
         window.set_mapping_root("".into());
         window.set_dialog("delete".into());
         window.set_dialog_title("删除共享目录".into());
@@ -1252,15 +1255,15 @@ fn wire_callbacks(
         refresh_views(&window, &shared.borrow(), &remove_models);
     });
 
-    // 本机页：共享目录是本机设置，不依赖连接或目标设备。
+    // 本机页：「我的目录」是本机设置，不依赖连接或目标设备。
     let weak = window.as_weak();
     let shared = Rc::clone(state);
-    let share_edit_models = models.clone();
-    window.on_edit_share_root(move |id| {
+    let directory_edit_models = models.clone();
+    window.on_edit_directory(move |id| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let Ok(share_id) = id.as_str().parse::<i64>() else {
+        let Ok(directory_id) = id.as_str().parse::<i64>() else {
             return;
         };
         let mut st = shared.borrow_mut();
@@ -1268,53 +1271,146 @@ fn wire_callbacks(
             return;
         }
         let Some((root, name)) = st
-            .shares
+            .directories
             .iter()
-            .find(|share| share.share_id == share_id)
-            .map(|share| (share.root.display().to_string(), share.name.clone()))
+            .find(|directory| directory.directory_id == directory_id)
+            .map(|directory| (directory.root.display().to_string(), directory.name.clone()))
         else {
             return;
         };
         st.selected = None;
-        st.selected_share = Some(share_id);
+        st.selected_directory = Some(directory_id);
         window.set_mapping_root(root.into());
         window.set_mapping_name(name.into());
         window.set_dialog("change-share".into());
-        window.set_dialog_title("修改共享目录".into());
+        window.set_dialog_title("修改目录".into());
         window.set_dialog_hint("".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
-        refresh_views(&window, &shared.borrow(), &share_edit_models);
+        refresh_views(&window, &shared.borrow(), &directory_edit_models);
     });
 
     let weak = window.as_weak();
     let shared = Rc::clone(state);
-    let share_remove_models = models.clone();
-    window.on_remove_share(move |id| {
+    let directory_remove_models = models.clone();
+    window.on_remove_directory(move |id| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let Ok(share_id) = id.as_str().parse::<i64>() else {
+        let Ok(directory_id) = id.as_str().parse::<i64>() else {
             return;
         };
         let mut st = shared.borrow_mut();
         if st.syncing || st.previewing {
             return;
         }
-        if !st.shares.iter().any(|share| share.share_id == share_id) {
+        if !st
+            .directories
+            .iter()
+            .any(|directory| directory.directory_id == directory_id)
+        {
             return;
         }
         st.selected = None;
-        st.selected_share = Some(share_id);
+        st.selected_directory = Some(directory_id);
         window.set_mapping_root("".into());
-        window.set_dialog("delete".into());
-        window.set_dialog_title("删除共享目录".into());
-        window.set_dialog_hint("从所有设备删除该共享并撤销授权；不删除任何文件。".into());
+        window.set_dialog("remove-directory".into());
+        window.set_dialog_title("移除目录".into());
+        window.set_dialog_hint("仅从「我的目录」移除记录，不删除磁盘文件。".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
-        refresh_views(&window, &shared.borrow(), &share_remove_models);
+        refresh_views(&window, &shared.borrow(), &directory_remove_models);
+    });
+
+    // 共享开关：关闭为暂停（保留映射身份），开启为发布 / 恢复。
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    window.on_toggle_directory_shared(move |id, shared_flag| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let Ok(directory_id) = id.as_str().parse::<i64>() else {
+            return;
+        };
+        let busy = {
+            let st = shared.borrow();
+            st.syncing || st.previewing
+        };
+        if busy {
+            return;
+        }
+        if handle.borrow().send(HostCommand::SetDirectoryShared {
+            directory_id,
+            shared: shared_flag,
+        }) {
+            window.set_status_error(false);
+            window.set_status(
+                if shared_flag {
+                    "正在开启共享……"
+                } else {
+                    "正在关闭共享……"
+                }
+                .into(),
+            );
+        } else {
+            window.set_status_kind(3);
+            window.set_status("宿主已停止，无法更新共享设置".into());
+            window.set_status_error(true);
+        }
+    });
+
+    // 设备详情首次选择本机目录：从「我的目录」选择，不再输入任意路径。
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let picker_models = models.clone();
+    window.on_open_root_picker(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let busy = {
+            let st = shared.borrow();
+            st.syncing || st.previewing
+        };
+        if busy {
+            return;
+        }
+        window.set_dialog("pick-root".into());
+        window.set_dialog_title("选择本机目录".into());
+        window.set_dialog_hint("从「我的目录」中选择".into());
+        window.set_dialog_error("".into());
+        window.set_dialog_busy(false);
+        refresh_views(&window, &shared.borrow(), &picker_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let pick_models = models.clone();
+    window.on_pick_directory(move |id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let Ok(directory_id) = id.as_str().parse::<i64>() else {
+            return;
+        };
+        {
+            let st = shared.borrow();
+            let Some(directory) = st
+                .directories
+                .iter()
+                .find(|directory| directory.directory_id == directory_id)
+            else {
+                return;
+            };
+            window.set_mapping_root(directory.root.display().to_string().into());
+        }
+        if window.get_dialog() == "pick-root" {
+            window.set_dialog("".into());
+            window.set_dialog_error("".into());
+        }
+        refresh_views(&window, &shared.borrow(), &pick_models);
     });
 
     let weak = window.as_weak();
@@ -2036,6 +2132,15 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
+        if window.get_dialog() == "pick-root" {
+            if window.get_mapping_root().trim().is_empty() {
+                window.set_dialog_error("请选择本机目录".into());
+            } else {
+                window.set_dialog("".into());
+                window.set_dialog_error("".into());
+            }
+            return;
+        }
         let command = {
             let st = shared.borrow();
             dialog_command(&window, &st)
@@ -2054,7 +2159,7 @@ fn wire_callbacks(
             let status = if window.get_dialog() == "rename-device" {
                 "正在保存设备名……"
             } else {
-                "正在保存共享设置……"
+                "正在保存目录设置……"
             };
             window.set_status(status.into());
         } else {
@@ -2079,7 +2184,7 @@ fn wire_callbacks(
             return;
         }
         shared.borrow_mut().dialog_pending = false;
-        shared.borrow_mut().selected_share = None;
+        shared.borrow_mut().selected_directory = None;
         window.set_dialog("".into());
         window.set_dialog_error("".into());
     });
@@ -2435,14 +2540,15 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
             if root_text.is_empty() {
                 return Err("请输入本机目录");
             }
-            Ok(HostCommand::CreateShare {
+            Ok(HostCommand::AddDirectory {
                 root: PathBuf::from(root_text),
                 name: window.get_mapping_name().trim().to_owned(),
+                shared: window.get_add_shared(),
             })
         }
         "change-root" => {
             if root_text.is_empty() {
-                return Err("请输入本机目录");
+                return Err("请选择本机目录");
             }
             let mapping_id = selected.ok_or("请选择一个映射")?;
             Ok(HostCommand::ChangeMappingRoot {
@@ -2454,21 +2560,20 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
             if root_text.is_empty() {
                 return Err("请输入本机目录");
             }
-            let share_id = state.selected_share.ok_or("请选择一个共享目录")?;
-            Ok(HostCommand::UpdateShare {
-                share_id,
+            let directory_id = state.selected_directory.ok_or("请选择一个目录")?;
+            Ok(HostCommand::UpdateDirectory {
+                directory_id,
                 root: PathBuf::from(root_text),
                 name: window.get_mapping_name().trim().to_owned(),
             })
         }
-        "delete" => {
-            if let Some(share_id) = state.selected_share {
-                return Ok(HostCommand::DeleteShare { share_id });
-            }
-            Ok(HostCommand::DeleteMapping {
-                mapping_id: selected.ok_or("请选择一个映射")?,
-            })
+        "remove-directory" => {
+            let directory_id = state.selected_directory.ok_or("请选择一个目录")?;
+            Ok(HostCommand::RemoveDirectory { directory_id })
         }
+        "delete" => Ok(HostCommand::DeleteMapping {
+            mapping_id: selected.ok_or("请选择一个映射")?,
+        }),
         "revoke" => Ok(HostCommand::RevokeGrant {
             mapping_id: selected.ok_or("请选择一个映射")?,
         }),
@@ -2552,9 +2657,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.outbound = false;
             state.selected = None;
             state.selected_device = None;
-            state.selected_share = None;
+            state.selected_directory = None;
             state.mappings.clear();
-            state.shares.clear();
+            state.directories.clear();
             state.previewing = false;
             state.syncing = false;
             state.dialog_pending = false;
@@ -2566,7 +2671,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             clear_selected(window);
             reset_trash_state(window, state, models);
             models.mappings.set_vec(Vec::new());
-            models.published.set_vec(Vec::new());
+            models.directories.set_vec(Vec::new());
+            models.directory_options.set_vec(Vec::new());
             window.set_mapping_count(0);
             window.set_syncing(false);
             window.set_previewing(false);
@@ -2874,24 +2980,42 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_dialog_error("".into());
                 // 接受 / 创建映射后，状态行不能停在「正在提交映射操作……」。
                 let status = match dialog.as_str() {
-                    "create" => "已共享，所有已配对设备可见".to_owned(),
+                    "create" => {
+                        if window.get_add_shared() {
+                            "已添加到我的目录并开启共享".to_owned()
+                        } else {
+                            "已添加到我的目录".to_owned()
+                        }
+                    }
                     "change-root" => "本机目录已修改；下次同步会重新扫描".to_owned(),
-                    "change-share" => "共享目录已修改，设备将按新名称对账".to_owned(),
+                    "change-share" => "目录已修改".to_owned(),
+                    "remove-directory" => "已从我的目录移除".to_owned(),
                     _ => default_status(state),
                 };
                 window.set_status_kind(1);
                 window.set_status(status.clone().into());
                 show_toast(window, state, &status, false);
-                state.selected_share = None;
+                state.selected_directory = None;
             }
         }
-        HostEvent::Shares(list) => {
-            state.shares = list;
-            if state.selected_share.is_some_and(|share_id| {
-                !state.shares.iter().any(|share| share.share_id == share_id)
+        HostEvent::Directories(list) => {
+            state.directories = list;
+            if state.selected_directory.is_some_and(|directory_id| {
+                !state
+                    .directories
+                    .iter()
+                    .any(|directory| directory.directory_id == directory_id)
             }) {
-                state.selected_share = None;
+                state.selected_directory = None;
                 clear_selected(window);
+            }
+            let status = window.get_status();
+            if status == "正在开启共享……" {
+                window.set_status_kind(1);
+                window.set_status("已开启共享，所有已配对设备可见".into());
+            } else if status == "正在关闭共享……" {
+                window.set_status_kind(1);
+                window.set_status("已关闭共享；映射保留，设备将看到授权已撤销".into());
             }
             refresh_views(window, state, models);
         }
@@ -3232,7 +3356,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.outbound = false;
             state.selected = None;
             state.selected_device = None;
-            state.selected_share = None;
+            state.selected_directory = None;
             state.previewing = false;
             state.syncing = false;
             state.dialog_pending = false;
@@ -3255,7 +3379,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_delete_dialog_open(false);
             reset_trash_state(window, state, models);
             state.mappings.clear();
-            state.shares.clear();
+            state.directories.clear();
             clear_preview(window, state, models);
             clear_remote(window, state, models);
             clear_selected(window);
@@ -4673,7 +4797,7 @@ fn leave_device_detail(window: &MainWindow, state: &mut UiState, models: &Models
     clear_remote(window, state, models);
     state.selected = None;
     state.selected_device = None;
-    state.selected_share = None;
+    state.selected_directory = None;
     window.set_tech_open(false);
     refresh_views(window, state, models);
     needs_cancel
@@ -4813,7 +4937,8 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
     window.set_nearby_count(i32::try_from(state.peers.len()).unwrap_or(i32::MAX));
     refresh_device_header(window, state);
     refresh_mapping_models(window, state, models);
-    refresh_shares(window, state, models);
+    refresh_directories(window, state, models);
+    refresh_directory_options(window, state, models);
     refresh_trash_view(window, state, models);
     window.set_mapping_count(
         i32::try_from(
@@ -4908,21 +5033,39 @@ fn refresh_mapping_models(_window: &MainWindow, state: &UiState, models: &Models
     models.mappings.set_vec(rows);
 }
 
-/// 本机页的共享目录：本地设置，不对应具体连接或目标设备。
-fn refresh_shares(_window: &MainWindow, state: &UiState, models: &Models) {
+/// 本机页的「我的目录」：本地设置，不对应具体连接或目标设备。
+fn refresh_directories(_window: &MainWindow, state: &UiState, models: &Models) {
     models
-        .published
-        .set_vec(share_rows(&state.shares, state.selected_share));
+        .directories
+        .set_vec(directory_rows(&state.directories, state.selected_directory));
+}
+
+/// 设备详情选择本机目录：只列“我的目录”，并标明不可用项。
+fn refresh_directory_options(window: &MainWindow, state: &UiState, models: &Models) {
+    let current = state.selected.and_then(|id| {
+        state
+            .mappings
+            .iter()
+            .find(|mapping| mapping.mapping_id == id)
+    });
+    let current_root = window.get_mapping_root();
+    models.directory_options.set_vec(directory_option_rows(
+        &state.directories,
+        &state.mappings,
+        current,
+        current_root.as_str(),
+    ));
 }
 
 /// 手机端返回目录列表：清空详情选择，不发送宿主命令。
 fn clear_mapping_selection(window: &MainWindow, state: &mut UiState, models: &Models) {
     state.selected = None;
-    state.selected_share = None;
+    state.selected_directory = None;
     clear_remote(window, state, models);
     clear_selected(window);
     refresh_mapping_models(window, state, models);
-    refresh_shares(window, state, models);
+    refresh_directories(window, state, models);
+    refresh_directory_options(window, state, models);
     refresh_can_execute(window, state);
 }
 
@@ -4943,34 +5086,24 @@ fn clear_selected(window: &MainWindow) {
 
 fn update_selected(window: &MainWindow, state: &UiState) {
     if state.selected.is_none()
-        && let Some(share) = state
-            .selected_share
-            .and_then(|share_id| state.shares.iter().find(|share| share.share_id == share_id))
+        && let Some(directory) = state.selected_directory.and_then(|directory_id| {
+            state
+                .directories
+                .iter()
+                .find(|directory| directory.directory_id == directory_id)
+        })
     {
         clear_selected(window);
-        window.set_selected_title(share.name.clone().into());
-        window.set_selected_role(
-            if share.peer_count == 0 {
-                "尚未共享给任何设备".to_owned()
-            } else {
-                format!("共享给 {} 台已配对设备", share.peer_count)
-            }
-            .into(),
-        );
-        window.set_selected_root(share.root.display().to_string().into());
-        window.set_selected_meta(share_meta(share).into());
-        window.set_selected_tech(
-            format!(
-                "共享 #{} · {} 条映射 · {} 台已配对设备",
-                share.share_id, share.mapping_count, share.peer_count
-            )
-            .into(),
-        );
-        window.set_selected_state(share_state_label(share).to_owned().into());
+        window.set_selected_title(directory_title(directory).into());
+        window.set_selected_role(directory_role(directory).into());
+        window.set_selected_root(directory.root.display().to_string().into());
+        window.set_selected_meta(directory_meta(directory).into());
+        window.set_selected_tech(directory_tech(directory).into());
+        window.set_selected_state(directory_state_label(directory).to_owned().into());
         window.set_selected_needs_root(false);
         window.set_selected_ready(false);
         window.set_selected_created(false);
-        window.set_selected_revoked(share.paused);
+        window.set_selected_revoked(directory.paused);
         window.set_selected_can_preview(false);
         return;
     }
@@ -6095,60 +6228,143 @@ fn apply_remote_ignore(
     }
 }
 
-/// 共享目录的状态：只反映本机是否暂停，不再借用设备的待配对状态。
-fn share_state_label(share: &ShareView) -> &'static str {
-    if share.paused {
+/// 目录的状态：未共享 / 已暂停 / 已共享。
+fn directory_state_label(directory: &DirectoryView) -> &'static str {
+    if !directory.published {
+        "未共享"
+    } else if directory.paused {
         "已暂停"
     } else {
         "已共享"
     }
 }
 
-/// 共享目录的附加信息：只显示已物化的映射数，不再重复状态文字。
-fn share_meta(share: &ShareView) -> String {
-    if share.mapping_count == 0 {
-        String::new()
+fn directory_role(directory: &DirectoryView) -> String {
+    if directory.published && !directory.paused {
+        if directory.peer_count == 0 {
+            "尚未共享给任何设备".to_owned()
+        } else {
+            format!("共享给所有已配对设备（{} 台）", directory.peer_count)
+        }
+    } else if directory.published && directory.paused {
+        "重新开启后沿用原映射".to_owned()
+    } else if directory.mirror_count > 0 {
+        "作为对方目录的本机同步目标".to_owned()
     } else {
-        format!("{} 条映射", share.mapping_count)
+        "仅保存在本机".to_owned()
     }
 }
 
-fn share_folder(share: &ShareView) -> String {
-    if !share.name.trim().is_empty() {
-        return share.name.clone();
+fn directory_meta(directory: &DirectoryView) -> String {
+    let mut parts = Vec::new();
+    if directory.mapping_count > 0 {
+        parts.push(format!("{} 条映射", directory.mapping_count));
     }
-    share
+    if directory.mirror_count > 0 {
+        parts.push(format!("{} 个镜像", directory.mirror_count));
+    }
+    parts.join(" · ")
+}
+
+fn directory_title(directory: &DirectoryView) -> String {
+    if !directory.name.trim().is_empty() {
+        return directory.name.clone();
+    }
+    directory
         .root
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| share.root.display().to_string())
+        .unwrap_or_else(|| directory.root.display().to_string())
 }
 
-/// 本机页的共享目录行：以本地共享项为单位，不按设备拆行。
-fn share_rows(shares: &[ShareView], selected: Option<i64>) -> Vec<MappingRow> {
-    shares
+fn directory_tech(directory: &DirectoryView) -> String {
+    format!(
+        "目录 #{} · {} 条共享映射 · {} 台已配对设备",
+        directory.directory_id, directory.mapping_count, directory.peer_count
+    )
+}
+
+fn directory_remove_hint(directory: &DirectoryView) -> String {
+    if directory.published && !directory.paused {
+        "先关闭共享".to_owned()
+    } else if directory.mirror_count > 0 {
+        "正在作为本机目录使用，不能移除".to_owned()
+    } else if directory.pending_trash > 0 {
+        "回收站还有该目录的条目".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn directory_can_remove(directory: &DirectoryView) -> bool {
+    (!directory.published || directory.paused)
+        && directory.mirror_count == 0
+        && directory.pending_trash == 0
+}
+
+/// 本机页的目录行：以本地目录为单位，不按设备拆行。
+fn directory_rows(directories: &[DirectoryView], selected: Option<i64>) -> Vec<DirectoryRow> {
+    directories
         .iter()
-        .map(|share| MappingRow {
-            id: share.share_id.to_string().into(),
-            title: share_folder(share).into(),
-            role: if share.paused {
-                "已暂停共享".to_owned()
-            } else if share.peer_count == 0 {
-                "尚未共享给任何设备".to_owned()
+        .map(|directory| DirectoryRow {
+            id: directory.directory_id.to_string().into(),
+            title: directory_title(directory).into(),
+            root: directory.root.display().to_string().into(),
+            role: directory_role(directory).into(),
+            meta: directory_meta(directory).into(),
+            state: directory_state_label(directory).to_owned().into(),
+            tech: directory_tech(directory).into(),
+            selected: selected == Some(directory.directory_id),
+            shared: directory.published && !directory.paused,
+            can_remove: directory_can_remove(directory),
+            remove_hint: directory_remove_hint(directory).into(),
+            selectable: true,
+            select_hint: "".into(),
+        })
+        .collect()
+}
+
+/// 设备详情选目录时的候选行：禁用并说明不可选原因。
+fn directory_option_rows(
+    directories: &[DirectoryView],
+    mappings: &[MappingView],
+    current: Option<&MappingView>,
+    current_root: &str,
+) -> Vec<DirectoryRow> {
+    directories
+        .iter()
+        .map(|directory| {
+            let root = directory.root.display().to_string();
+            let hint = if current.is_some_and(|mapping| {
+                mapping.accepted && mapping.root.as_deref() == Some(directory.root.as_path())
+            }) {
+                "正在使用".to_owned()
+            } else if mappings.iter().any(|mapping| {
+                !mapping.created_locally
+                    && mapping.accepted
+                    && Some(mapping.mapping_id) != current.map(|item| item.mapping_id)
+                    && mapping.root.as_deref() == Some(directory.root.as_path())
+            }) {
+                "已被使用".to_owned()
             } else {
-                format!("共享给所有已配对设备（{} 台）", share.peer_count)
+                String::new()
+            };
+            DirectoryRow {
+                id: directory.directory_id.to_string().into(),
+                title: directory_title(directory).into(),
+                root: root.clone().into(),
+                role: directory_role(directory).into(),
+                meta: directory_meta(directory).into(),
+                state: directory_state_label(directory).to_owned().into(),
+                tech: directory_tech(directory).into(),
+                selected: hint.is_empty() && current_root.trim() == root,
+                shared: directory.published && !directory.paused,
+                can_remove: false,
+                remove_hint: "".into(),
+                selectable: hint.is_empty(),
+                select_hint: hint.into(),
             }
-            .into(),
-            root: share.root.display().to_string().into(),
-            meta: share_meta(share).into(),
-            state: share_state_label(share).to_owned().into(),
-            tech: format!(
-                "共享 #{} · {} 条映射 · {} 台已配对设备",
-                share.share_id, share.mapping_count, share.peer_count
-            )
-            .into(),
-            selected: selected == Some(share.share_id),
         })
         .collect()
 }
@@ -6795,7 +7011,8 @@ mod tests {
             window.set_pair_requests(ModelRc::from(Rc::clone(&models.pair_requests)));
             window.set_trusted(ModelRc::from(Rc::clone(&models.trusted)));
             window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
-            window.set_published(ModelRc::from(Rc::clone(&models.published)));
+            window.set_directories(ModelRc::from(Rc::clone(&models.directories)));
+            window.set_directory_options(ModelRc::from(Rc::clone(&models.directory_options)));
             window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
             window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
             window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
@@ -6964,20 +7181,23 @@ mod tests {
     }
 
     fn share(
-        share_id: i64,
+        directory_id: i64,
         name: &str,
         root: &str,
         paused: bool,
         peer_count: usize,
         mapping_count: usize,
-    ) -> ShareView {
-        ShareView {
-            share_id,
+    ) -> DirectoryView {
+        DirectoryView {
+            directory_id,
             name: name.to_owned(),
             root: PathBuf::from(root),
+            published: true,
             paused,
             peer_count,
             mapping_count,
+            mirror_count: 0,
+            pending_trash: 0,
         }
     }
 
@@ -7868,36 +8088,63 @@ mod tests {
         assert!(fired.get(), "预演面板内的按钮必须响应鼠标点击");
     }
 
-    /// 尚未选择本机目录的对方共享，路径输入框必须点击即聚焦。
+    /// 尚未选择本机目录的对方共享：只能从「我的目录」选择，且不可用项带原因。
     #[test]
-    fn unset_peer_mapping_path_input_focuses_on_click() {
+    fn unset_peer_mapping_selects_from_my_directories() {
         init_headless_backend();
         let mut h = Harness::new();
         h.apply(ready_event());
         h.apply(HostEvent::Trusted(vec![trusted(0x01, "phone")]));
         let pending = mapping(0x03, 0x01, false, false, false, SyncMode::Strict);
-        h.apply(HostEvent::Mappings(vec![pending.clone()]));
+        let mut mirror = mapping(0x04, 0x01, false, true, false, SyncMode::Loose);
+        mirror.root = Some(PathBuf::from("D:/sync/busy"));
+        h.apply(HostEvent::Mappings(vec![pending.clone(), mirror]));
+        h.apply(HostEvent::Directories(vec![
+            share(7, "docs", "D:/sync/docs", false, 1, 0),
+            share(8, "busy", "D:/sync/busy", true, 1, 1),
+            DirectoryView {
+                directory_id: 9,
+                name: "local".to_owned(),
+                root: PathBuf::from("D:/sync/local"),
+                published: false,
+                paused: false,
+                peer_count: 0,
+                mapping_count: 0,
+                mirror_count: 1,
+                pending_trash: 0,
+            },
+        ]));
         h.apply(connection_event(0x01, "phone", false));
         h.window.set_tab(0);
         h.open_device(DeviceId::from_bytes([0x01; 32]));
         h.select(pending.mapping_id);
-        h.window.set_mapping_root("".into());
-        show_sized(&h.window, 900.0, 600.0);
+        h.window.set_dialog("pick-root".into());
+        refresh_views(&h.window, &h.state, &h.models);
 
-        // 输入框纵向位置随字体 / 卡片高度 / 页头密度变化：在详情面板中部扫描，命中即输入。
-        let mut focused = false;
-        for y in (120..=360).step_by(3) {
-            h.window.set_mapping_root("".into());
-            click_at(&h.window, 600.0, f64::from(y) as f32);
-            h.window
-                .window()
-                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "abc".into() });
-            if h.window.get_mapping_root() == "abc" {
-                focused = true;
-                break;
-            }
-        }
-        assert!(focused, "点击路径输入框后应能直接输入");
+        assert_eq!(h.models.directory_options.row_count(), 3);
+        let first = h.models.directory_options.row_data(0).unwrap();
+        assert!(first.selectable);
+        assert_eq!(first.select_hint, "");
+        let second = h.models.directory_options.row_data(1).unwrap();
+        assert!(!second.selectable, "已被其他镜像占用的目录不可选");
+        assert_eq!(second.select_hint, "已被使用");
+        assert!(!second.shared, "暂停的共享在界面上视为未共享");
+        let third = h.models.directory_options.row_data(2).unwrap();
+        assert!(third.selectable);
+        assert_eq!(third.state, "未共享");
+
+        // 当前映射已选择的目录显示“正在使用”，同样不可重复选择。
+        let dirs = vec![share(7, "docs", "D:/sync/docs", false, 1, 0)];
+        let current = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        let rows = directory_option_rows(
+            &dirs,
+            std::slice::from_ref(&current),
+            Some(&current),
+            "D:/sync/docs",
+        );
+        assert!(!rows[0].selectable);
+        assert!(!rows[0].selected, "不可选项不使用选中态强调");
+        assert_eq!(rows[0].select_hint, "正在使用");
     }
 
     #[test]
@@ -8008,7 +8255,7 @@ mod tests {
         harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
         let local = mapping(0x02, 0xab, true, true, false, SyncMode::Loose);
         harness.apply(HostEvent::Mappings(vec![local.clone()]));
-        harness.apply(HostEvent::Shares(vec![share(
+        harness.apply(HostEvent::Directories(vec![share(
             7,
             "docs",
             "D:/sync/docs",
@@ -8024,9 +8271,9 @@ mod tests {
             detail: "连接断开".to_owned(),
         });
         assert_eq!(harness.state.mappings.len(), 1);
-        assert_eq!(harness.state.shares.len(), 1);
-        assert_eq!(harness.models.published.row_count(), 1);
-        assert_eq!(harness.models.published.row_data(0).unwrap().id, "7");
+        assert_eq!(harness.state.directories.len(), 1);
+        assert_eq!(harness.models.directories.row_count(), 1);
+        assert_eq!(harness.models.directories.row_data(0).unwrap().id, "7");
         assert!(harness.window.get_mapping_actions_enabled());
         assert!(!harness.window.get_connected());
     }
@@ -8151,7 +8398,7 @@ mod tests {
 
         assert_eq!(harness.window.get_dialog(), "");
         assert!(!harness.window.get_dialog_busy());
-        assert_eq!(harness.window.get_status(), "已共享，所有已配对设备可见");
+        assert_eq!(harness.window.get_status(), "已添加到我的目录");
     }
 
     #[test]
@@ -8611,27 +8858,67 @@ mod tests {
         assert_eq!(rows[1].state, "已共享");
         assert!(rows[1].selected);
 
-        // 本机页：以本地共享项为单位，标题是本机目录名。
-        let shares = vec![
+        // 本机页：以本地目录为单位，标题是本机目录名。
+        let dirs = vec![
             share(9, "docs", "D:/sync/docs", false, 2, 2),
             share(10, "old", "D:/sync/old", true, 1, 1),
             share(11, "new", "D:/sync/new", false, 0, 0),
+            DirectoryView {
+                directory_id: 12,
+                name: "local".to_owned(),
+                root: PathBuf::from("D:/sync/local"),
+                published: false,
+                paused: false,
+                peer_count: 0,
+                mapping_count: 0,
+                mirror_count: 0,
+                pending_trash: 0,
+            },
         ];
-        let published = share_rows(&shares, Some(9));
-        assert_eq!(published.len(), 3);
-        assert_eq!(published[0].title, "docs");
-        assert_eq!(published[0].role, "共享给所有已配对设备（2 台）");
-        assert_eq!(published[0].meta, "2 条映射");
-        assert_eq!(published[0].state, "已共享");
-        assert!(published[0].selected);
-        assert_eq!(published[1].state, "已暂停");
-        assert_eq!(published[2].role, "尚未共享给任何设备");
-        assert_eq!(published[2].state, "已共享");
-        assert_eq!(published[2].meta, "");
+        let rows = directory_rows(&dirs, Some(9));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].title, "docs");
+        assert_eq!(rows[0].role, "共享给所有已配对设备（2 台）");
+        assert_eq!(rows[0].meta, "2 条映射");
+        assert_eq!(rows[0].state, "已共享");
+        assert!(rows[0].shared);
+        assert!(rows[0].selected);
+        assert_eq!(rows[1].state, "已暂停");
+        assert!(!rows[1].shared);
+        assert_eq!(rows[2].role, "尚未共享给任何设备");
+        assert_eq!(rows[2].state, "已共享");
+        assert_eq!(rows[2].meta, "");
+        assert_eq!(rows[3].state, "未共享");
+        assert_eq!(rows[3].role, "仅保存在本机");
+        assert!(!rows[3].shared);
 
         let revoked = mapping(0x03, 0xab, false, true, true, SyncMode::Loose);
         let rows = device_mapping_rows(std::slice::from_ref(&revoked), peer, None);
         assert_eq!(rows[0].state, "已暂停");
+    }
+
+    #[test]
+    fn directory_rows_disable_remove_with_reason() {
+        let active = share(1, "active", "D:/sync/active", false, 1, 1);
+        let paused = share(2, "paused", "D:/sync/paused", true, 1, 1);
+        let mut mirrored = share(3, "mirror", "D:/sync/mirror", false, 0, 0);
+        mirrored.published = false;
+        mirrored.mirror_count = 1;
+        let mut trashed = share(4, "trash", "D:/sync/trash", false, 0, 0);
+        trashed.published = false;
+        trashed.pending_trash = 1;
+        let rows = directory_rows(&[active, paused, mirrored, trashed], None);
+        assert!(!rows[0].can_remove);
+        assert_eq!(rows[0].remove_hint, "先关闭共享");
+        assert!(rows[1].can_remove, "暂停的共享可移除，同时删除出向关系");
+        assert_eq!(rows[1].remove_hint, "");
+        assert!(!rows[2].can_remove);
+        assert_eq!(rows[2].remove_hint, "正在作为本机目录使用，不能移除");
+        assert!(!rows[3].can_remove);
+        assert_eq!(rows[3].remove_hint, "回收站还有该目录的条目");
+        assert_eq!(rows[2].role, "作为对方目录的本机同步目标");
+        assert_eq!(rows[2].meta, "1 个镜像");
+        assert_eq!(rows[3].role, "仅保存在本机");
     }
 
     #[test]
@@ -9293,7 +9580,7 @@ mod tests {
         let local = mapping(0x02, 0xab, false, false, false, SyncMode::Loose);
         let peer = mapping(0x03, 0x01, true, true, false, SyncMode::Strict);
         h.apply(HostEvent::Mappings(vec![local.clone(), peer]));
-        h.apply(HostEvent::Shares(vec![share(
+        h.apply(HostEvent::Directories(vec![share(
             7,
             "docs",
             "D:/sync/docs",
@@ -9326,7 +9613,7 @@ mod tests {
             h.models.mappings.row_data(0).unwrap().id,
             local.mapping_id.to_hex()
         );
-        assert_eq!(h.models.published.row_count(), 1);
+        assert_eq!(h.models.directories.row_count(), 1);
 
         // 断开后设备仍在列表中，详情保留离线状态与目录。
         h.apply(HostEvent::Disconnected {
@@ -9582,7 +9869,7 @@ mod tests {
         h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
         let accepted = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
         h.apply(HostEvent::Mappings(vec![accepted]));
-        h.apply(HostEvent::Shares(vec![share(
+        h.apply(HostEvent::Directories(vec![share(
             7,
             "docs",
             "D:/sync/docs",
@@ -9608,7 +9895,7 @@ mod tests {
         init_headless_backend();
         let mut h = Harness::new();
         h.apply(ready_event());
-        h.apply(HostEvent::Shares(vec![share(
+        h.apply(HostEvent::Directories(vec![share(
             7,
             "docs",
             "D:/sync/docs",
@@ -9617,8 +9904,8 @@ mod tests {
             0,
         )]));
         h.window.set_tab(1);
-        assert_eq!(h.models.published.row_count(), 1);
-        let row = h.models.published.row_data(0).unwrap();
+        assert_eq!(h.models.directories.row_count(), 1);
+        let row = h.models.directories.row_data(0).unwrap();
         assert_eq!(row.title, "docs");
         assert_eq!(row.role, "尚未共享给任何设备");
         assert_eq!(row.id, "7");
@@ -9637,7 +9924,7 @@ mod tests {
         // change tracker 在元素创建时不会上报初始高度；先渲染空页并下发一次
         // 共享目录建立基线，再下发最终列表读取整页内容高度。
         let _ = h.window.window().take_snapshot();
-        h.apply(HostEvent::Shares(vec![share(
+        h.apply(HostEvent::Directories(vec![share(
             7,
             "docs",
             "D:/sync/docs",
@@ -9647,7 +9934,7 @@ mod tests {
         )]));
         let _ = h.window.window().take_snapshot();
 
-        h.apply(HostEvent::Shares(vec![
+        h.apply(HostEvent::Directories(vec![
             share(7, "docs", "D:/sync/docs", false, 1, 1),
             share(8, "photos", "D:/sync/photos", false, 1, 1),
             share(9, "music", "D:/sync/music", false, 1, 1),
@@ -11574,16 +11861,24 @@ mod tests {
         let mut harness = Harness::new();
         harness.apply(ready_event());
 
-        // 没有任何已配对设备也能创建本地共享目录。
+        // 没有任何已配对设备也能把目录加入「我的目录」。
         harness.window.set_dialog("create".into());
         harness.window.set_mapping_name("文档".into());
         harness.window.set_mapping_root("D:/sync/docs".into());
         let command = dialog_command(&harness.window, &harness.state).unwrap();
-        let HostCommand::CreateShare { root, name } = command else {
-            panic!("应为 CreateShare");
+        let HostCommand::AddDirectory { root, name, shared } = command else {
+            panic!("应为 AddDirectory");
         };
         assert_eq!(root, PathBuf::from("D:/sync/docs"));
         assert_eq!(name, "文档");
+        assert!(!shared, "添加目录默认不共享");
+        harness.window.set_add_shared(true);
+        let command = dialog_command(&harness.window, &harness.state).unwrap();
+        assert!(matches!(
+            command,
+            HostCommand::AddDirectory { shared: true, .. }
+        ));
+        harness.window.set_add_shared(false);
 
         harness.window.set_mapping_root("  ".into());
         assert_eq!(
@@ -11619,23 +11914,26 @@ mod tests {
             HostCommand::RevokeGrant { mapping_id } if mapping_id == ready.mapping_id
         ));
 
-        // 共享目录修改 / 删除走共享项目，不依赖任何映射。
-        harness.state.selected_share = Some(9);
+        // 目录修改 / 移除走目录本身，不依赖任何映射。
+        harness.state.selected_directory = Some(9);
         harness.window.set_dialog("change-share".into());
         harness.window.set_mapping_name("新名称".into());
         harness.window.set_mapping_root("D:/sync/new-share".into());
         let command = dialog_command(&harness.window, &harness.state).unwrap();
         assert!(matches!(
             command,
-            HostCommand::UpdateShare { share_id, root, name }
-                if share_id == 9
+            HostCommand::UpdateDirectory { directory_id, root, name }
+                if directory_id == 9
                     && root.as_path() == Path::new("D:/sync/new-share")
                     && name == "新名称"
         ));
 
-        harness.window.set_dialog("delete".into());
+        harness.window.set_dialog("remove-directory".into());
         let command = dialog_command(&harness.window, &harness.state).unwrap();
-        assert!(matches!(command, HostCommand::DeleteShare { share_id } if share_id == 9));
+        assert!(matches!(
+            command,
+            HostCommand::RemoveDirectory { directory_id } if directory_id == 9
+        ));
     }
 
     #[test]

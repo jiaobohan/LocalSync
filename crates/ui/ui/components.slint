@@ -715,15 +715,20 @@ export component Card inherits Rectangle {
 export component ClickableCard inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> selected: false;
+    /// 禁用时是否整体降不透明度；需要保留可读的禁用原因时设为 false。
+    in property <bool> disabled-dim: true;
+    /// 静音样式：使用弱化底色与边框，用于不可选的列表项。
+    in property <bool> muted: false;
     /// 窄屏通栏列表：去掉卡片边框与圆角，让行直接铺满内容区。
     in property <bool> flat: false;
     in property <string> label;
     callback clicked;
 
-    background: root.flat ? (root.selected ? Theme.surface-selected : transparent)
+    background: root.muted ? Theme.surface-muted
+        : root.flat ? (root.selected ? Theme.surface-selected : transparent)
         : root.selected ? Theme.surface-selected : Theme.surface;
     border-width: root.flat ? 0px : root.selected ? 2px : 1px;
-    border-color: root.selected ? Theme.accent : Theme.border;
+    border-color: root.muted ? Theme.border : root.selected ? Theme.accent : Theme.border;
     border-radius: root.flat ? 0px : Theme.radius-lg;
     forward-focus: focus;
 
@@ -733,7 +738,7 @@ export component ClickableCard inherits Rectangle {
     accessible-action-default => { root.clicked(); }
 
     states [
-        disabled when !root.enabled : { opacity: 0.55; }
+        disabled when !root.enabled : { opacity: root.disabled-dim ? 0.55 : 1.0; }
         pressed when touch.pressed && root.enabled : { background: Theme.surface-hover; }
         hover when touch.has-hover && root.enabled : { background: Theme.surface-hover; }
     ]

@@ -828,18 +828,18 @@ async fn local_shares_exist_without_peers_and_follow_new_pairings() {
         name: "共享文档".to_owned(),
     });
     let event = wait_for(&mut a, "A 的本地共享", |event| {
-        matches!(event, HostEvent::Shares(list) if list.len() == 1 && list[0].peer_count == 0)
+        matches!(event, HostEvent::Directories(list) if list.len() == 1 && list[0].peer_count == 0)
     })
     .await;
-    let HostEvent::Shares(list) = event else {
+    let HostEvent::Directories(list) = event else {
         unreachable!();
     };
-    let share_id = list[0].share_id;
+    let share_id = list[0].directory_id;
 
     // 配对后自动为这台设备物化映射。
     pair(&mut a, &mut b).await;
     wait_for(&mut a, "配对后共享可见", |event| {
-        matches!(event, HostEvent::Shares(list) if list.iter().any(|share| share.share_id == share_id && share.peer_count == 1 && share.mapping_count == 1))
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|share| share.directory_id == share_id && share.peer_count == 1 && share.mapping_count == 1))
     })
     .await;
 
@@ -892,7 +892,7 @@ async fn local_shares_exist_without_peers_and_follow_new_pairings() {
     })
     .await;
     wait_for(&mut a, "修改共享目录", |event| {
-        matches!(event, HostEvent::Shares(list) if list.iter().any(|share| share.share_id == share_id && share.root == a_root_new))
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|share| share.directory_id == share_id && share.root == a_root_new))
     })
     .await;
 
@@ -906,7 +906,7 @@ async fn local_shares_exist_without_peers_and_follow_new_pairings() {
     wait_for(
         &mut a,
         "删除共享",
-        |event| matches!(event, HostEvent::Shares(list) if list.is_empty()),
+        |event| matches!(event, HostEvent::Directories(list) if list.is_empty()),
     )
     .await;
 
@@ -1725,10 +1725,10 @@ async fn local_commands_work_while_pair_request_pending() {
     let event = wait_for(
         &mut b,
         "待处理期间创建共享",
-        |event| matches!(event, HostEvent::Shares(shares) if !shares.is_empty()),
+        |event| matches!(event, HostEvent::Directories(shares) if !shares.is_empty()),
     )
     .await;
-    assert!(matches!(event, HostEvent::Shares(_)));
+    assert!(matches!(event, HostEvent::Directories(_)));
 
     b.send(HostCommand::PairRespond { accept: false });
     wait_for(&mut b, "请求关闭", |event| {
@@ -2025,7 +2025,7 @@ async fn share_can_reuse_an_accepted_mirror_directory() {
     wait_for(
         &mut a,
         "A 的共享",
-        |event| matches!(event, HostEvent::Shares(list) if list.len() == 1),
+        |event| matches!(event, HostEvent::Directories(list) if list.len() == 1),
     )
     .await;
 
@@ -2073,10 +2073,10 @@ async fn share_can_reuse_an_accepted_mirror_directory() {
     assert!(list.iter().any(|mapping| mapping.created_locally));
 
     let event = wait_for(&mut b, "B 在镜像目录上共享", |event| {
-        matches!(event, HostEvent::Shares(list) if list.iter().any(|share| share.root == b_root))
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|share| share.root == b_root))
     })
     .await;
-    let HostEvent::Shares(list) = event else {
+    let HostEvent::Directories(list) = event else {
         unreachable!();
     };
     let share = list.iter().find(|share| share.root == b_root).unwrap();
@@ -2442,13 +2442,13 @@ async fn share_deleted_mid_session_removes_mirror_without_reconnect() {
     let event = wait_for(
         &mut a,
         "A 的共享",
-        |event| matches!(event, HostEvent::Shares(list) if list.len() == 1),
+        |event| matches!(event, HostEvent::Directories(list) if list.len() == 1),
     )
     .await;
-    let HostEvent::Shares(list) = event else {
+    let HostEvent::Directories(list) = event else {
         unreachable!();
     };
-    let share_id = list[0].share_id;
+    let share_id = list[0].directory_id;
 
     connect(&mut b, a.listen_addr()).await;
     b.send(HostCommand::SetDetailPeer { peer: Some(a_id) });
@@ -2480,7 +2480,7 @@ async fn share_deleted_mid_session_removes_mirror_without_reconnect() {
     wait_for(
         &mut a,
         "A 删除共享",
-        |event| matches!(event, HostEvent::Shares(list) if list.is_empty()),
+        |event| matches!(event, HostEvent::Directories(list) if list.is_empty()),
     )
     .await;
     wait_for(&mut b, "B 的镜像被删除", |event| {
@@ -2577,7 +2577,7 @@ async fn mappings_notice_is_gated_by_capability() {
     wait_for(
         &mut b,
         "B 的本地共享",
-        |event| matches!(event, HostEvent::Shares(list) if list.len() == 1),
+        |event| matches!(event, HostEvent::Directories(list) if list.len() == 1),
     )
     .await;
 
@@ -3023,4 +3023,215 @@ async fn device_name_change_while_outbound_pair_pending_updates_request_name() {
     drop(b);
     let _ = fs::remove_dir_all(&a_data);
     let _ = fs::remove_dir_all(&b_data);
+}
+
+/// 「我的目录」：添加不共享 -> 开启共享 -> 暂停 -> 恢复 -> 移除，映射身份保持不变。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_sharing_toggle_resume_and_remove_keep_identity() {
+    let a_data = temp_dir("mine-a");
+    let b_data = temp_dir("mine-b");
+    let a_root = temp_dir("mine-root-a");
+    let b_root = temp_dir("mine-root-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    ready(&mut a).await;
+    ready(&mut b).await;
+
+    a.send(HostCommand::AddDirectory {
+        root: a_root.clone(),
+        name: "我的文档".to_owned(),
+        shared: false,
+    });
+    let event = wait_for(
+        &mut a,
+        "添加目录",
+        |event| matches!(event, HostEvent::Directories(list) if list.len() == 1),
+    )
+    .await;
+    let HostEvent::Directories(list) = event else {
+        unreachable!();
+    };
+    let directory_id = list[0].directory_id;
+    assert!(!list[0].published, "添加后默认不共享");
+    assert_eq!(list[0].mapping_count, 0);
+
+    pair(&mut a, &mut b).await;
+    connect(&mut b, a.listen_addr()).await;
+    b.send(HostCommand::SetDetailPeer {
+        peer: Some(a.device_id()),
+    });
+    wait_for(
+        &mut b,
+        "B 对账完成",
+        |event| matches!(event, HostEvent::Mappings(list) if list.is_empty()),
+    )
+    .await;
+
+    a.send(HostCommand::SetDirectoryShared {
+        directory_id,
+        shared: true,
+    });
+    wait_for(&mut a, "开启共享", |event| {
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|directory| directory.directory_id == directory_id && directory.published && !directory.paused && directory.mapping_count == 1))
+    })
+    .await;
+    let event = wait_for(&mut b, "B 看到共享目录", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.peer == a.device_id() && !mapping.created_locally && mapping.name == "我的文档"))
+    })
+    .await;
+    let HostEvent::Mappings(list) = event else {
+        unreachable!();
+    };
+    let mapping_id = list
+        .iter()
+        .find(|mapping| mapping.peer == a.device_id() && !mapping.created_locally)
+        .unwrap()
+        .mapping_id;
+
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受镜像", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted))
+    })
+    .await;
+    let event = wait_for(&mut b, "B 的我的目录包含镜像目录", |event| {
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|directory| directory.root == b_root && directory.mirror_count == 1))
+    })
+    .await;
+    let HostEvent::Directories(list) = event else {
+        unreachable!();
+    };
+    let b_directory_id = list
+        .iter()
+        .find(|directory| directory.root == b_root)
+        .unwrap()
+        .directory_id;
+    b.send(HostCommand::RemoveDirectory {
+        directory_id: b_directory_id,
+    });
+    let event = wait_for(
+        &mut b,
+        "镜像目录不可移除",
+        |event| matches!(event, HostEvent::Error { detail } if detail.contains("不能移除")),
+    )
+    .await;
+    let HostEvent::Error { detail } = event else {
+        unreachable!();
+    };
+    assert!(detail.contains("镜像"), "{detail}");
+
+    // 关闭共享：映射保留、授权撤销；再次开启后恢复同一 mapping_id。
+    a.send(HostCommand::SetDirectoryShared {
+        directory_id,
+        shared: false,
+    });
+    wait_for(&mut a, "暂停后映射保留但授权撤销", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.created_locally && mapping.root.as_deref() == Some(a_root.as_path()) && mapping.grant_revoked))
+    })
+    .await;
+    wait_for(&mut a, "关闭共享", |event| {
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|directory| directory.directory_id == directory_id && directory.published && directory.paused && directory.mapping_count == 1))
+    })
+    .await;
+    a.send(HostCommand::SetDirectoryShared {
+        directory_id,
+        shared: true,
+    });
+    wait_for(&mut a, "恢复后授权生效", |event| {
+        matches!(event, HostEvent::Mappings(list) if list.iter().any(|mapping| mapping.mapping_id == mapping_id && !mapping.grant_revoked))
+    })
+    .await;
+    wait_for(&mut a, "恢复共享", |event| {
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|directory| directory.directory_id == directory_id && directory.published && !directory.paused && directory.mapping_count == 1))
+    })
+    .await;
+
+    a.send(HostCommand::RemoveDirectory { directory_id });
+    let event = wait_for(
+        &mut a,
+        "共享中不可移除",
+        |event| matches!(event, HostEvent::Error { detail } if detail.contains("不能移除")),
+    )
+    .await;
+    let HostEvent::Error { detail } = event else {
+        unreachable!();
+    };
+    assert!(detail.contains("仍在共享"), "{detail}");
+
+    a.send(HostCommand::SetDirectoryShared {
+        directory_id,
+        shared: false,
+    });
+    wait_for(&mut a, "再次关闭共享", |event| {
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|directory| directory.directory_id == directory_id && directory.paused))
+    })
+    .await;
+    a.send(HostCommand::RemoveDirectory { directory_id });
+    wait_for(
+        &mut a,
+        "移除目录",
+        |event| matches!(event, HostEvent::Directories(list) if list.is_empty()),
+    )
+    .await;
+    assert!(a_root.join(".").exists(), "移除只删记录，不删除磁盘目录");
+
+    drop(a);
+    drop(b);
+    for dir in [&a_data, &b_data, &a_root, &b_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// 添加目录时可选择立即开启共享，也可保持未共享。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_directory_can_start_shared_or_unshared() {
+    let data = temp_dir("add-shared-data");
+    let shared_root = temp_dir("add-shared-root");
+    let local_root = temp_dir("add-local-root");
+    let mut host = host(&data, "a");
+    ready(&mut host).await;
+
+    host.send(HostCommand::AddDirectory {
+        root: shared_root.clone(),
+        name: "立即共享".to_owned(),
+        shared: true,
+    });
+    let event = wait_for(
+        &mut host,
+        "添加并共享",
+        |event| matches!(event, HostEvent::Directories(list) if list.len() == 1),
+    )
+    .await;
+    let HostEvent::Directories(list) = event else {
+        unreachable!();
+    };
+    assert!(list[0].published && !list[0].paused, "添加时应立即开启共享");
+
+    host.send(HostCommand::AddDirectory {
+        root: local_root.clone(),
+        name: "仅本机".to_owned(),
+        shared: false,
+    });
+    let event = wait_for(
+        &mut host,
+        "添加未共享",
+        |event| matches!(event, HostEvent::Directories(list) if list.len() == 2),
+    )
+    .await;
+    let HostEvent::Directories(list) = event else {
+        unreachable!();
+    };
+    let local = list
+        .iter()
+        .find(|directory| directory.root == local_root)
+        .unwrap();
+    assert!(!local.published, "关闭立即共享时保持未共享");
+
+    drop(host);
+    for dir in [&data, &shared_root, &local_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
 }

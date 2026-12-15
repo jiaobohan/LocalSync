@@ -155,7 +155,7 @@ A: 读 HelloAck     B: 读 HelloAck
 - `Fault` / `Bye` / `ChangesHint` / `PairConfirm` / `MappingsChanged` / `PeerNameChanged` 是事件，可随时到达，不占用请求槽；接收方的每个等待响应的循环都必须消费它们而不当成响应；
 - 收到不属于当前请求的响应视为协议错误，立即断连；
 - 同一对端创建的映射上限 256（`MAX_MAPPINGS`）；超出时本地拒绝创建，不发列表；
-- 本地共享目录（`directory.published` / `name` / `paused`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射。
+- 本地目录（「我的目录」）与共享开关（`directory.published` / `name` / `paused`）是 `engine` / `store` 的内部概念，不新增协议消息：同一共享项对每个已配对设备物化成独立 `mapping_id`，对端只看到普通映射；关闭共享以 `GrantRevoked` 呈现，恢复后同一 `mapping_id` 重新生效。
 
 ### 会话内变更通知
 

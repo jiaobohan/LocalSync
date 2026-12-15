@@ -153,6 +153,36 @@ pub enum HostCommand {
         /// 共享项目。
         share_id: i64,
     },
+    /// 添加本地目录到「我的目录」，可同时开启共享。
+    AddDirectory {
+        /// 本机目录。
+        root: PathBuf,
+        /// 展示名；空字符串表示使用默认名。
+        name: String,
+        /// 添加后是否立即开启共享。
+        shared: bool,
+    },
+    /// 修改「我的目录」的本机路径与展示名。
+    UpdateDirectory {
+        /// 目录。
+        directory_id: i64,
+        /// 新的本机目录。
+        root: PathBuf,
+        /// 展示名；空字符串表示使用默认名。
+        name: String,
+    },
+    /// 设置目录是否共享：关闭为暂停，保留映射身份。
+    SetDirectoryShared {
+        /// 目录。
+        directory_id: i64,
+        /// 是否共享。
+        shared: bool,
+    },
+    /// 从「我的目录」移除记录；不删除磁盘文件。
+    RemoveDirectory {
+        /// 目录。
+        directory_id: i64,
+    },
     /// 接受镜像映射并选择本机目录。
     AcceptMapping {
         /// 映射。
@@ -307,21 +337,27 @@ pub struct MappingView {
     pub ignored_paths: Vec<IgnoredPathView>,
 }
 
-/// 本地共享目录视图。
+/// 「我的目录」视图：一条本地目录及其共享 / 镜像状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShareView {
-    /// 共享项目 ID。
-    pub share_id: i64,
-    /// 共享目录展示名；接收端只看到这个名称。
+pub struct DirectoryView {
+    /// 目录 ID。
+    pub directory_id: i64,
+    /// 展示名；未共享时可能为空。
     pub name: String,
     /// 本机目录。
     pub root: PathBuf,
-    /// 是否暂停共享。
+    /// 是否已发布共享（含暂停）。
+    pub published: bool,
+    /// 共享是否已暂停。
     pub paused: bool,
-    /// 已配对设备数（当前策略下全部可见）。
+    /// 已配对设备数（当前策略下共享对全部设备可见）。
     pub peer_count: usize,
-    /// 已物化的映射数。
+    /// 已物化的出向映射数。
     pub mapping_count: usize,
+    /// 以本目录为目标的已接受镜像关系数。
+    pub mirror_count: usize,
+    /// 本目录待恢复的回收站条目数。
+    pub pending_trash: usize,
 }
 
 /// 对方共享目录的一条清单条目（只读浏览）。
@@ -719,8 +755,8 @@ pub enum HostEvent {
     },
     /// 映射列表变化。
     Mappings(Vec<MappingView>),
-    /// 本地共享目录变化；不依赖任何设备或连接。
-    Shares(Vec<ShareView>),
+    /// 「我的目录」变化；不依赖任何设备或连接。
+    Directories(Vec<DirectoryView>),
     /// 对方共享目录的只读清单；失败时 `entries` 为空并带 `error`。
     RemoteFiles(RemoteFilesView),
     /// 预演完成。
@@ -1125,7 +1161,7 @@ impl Host {
         });
         host.emit_mappings();
         host.emit_trusted();
-        host.emit_shares();
+        host.emit_directories();
         if let Some(error) = ensure_error {
             host.error(&error);
         }
@@ -1429,6 +1465,44 @@ impl Host {
             HostCommand::DeleteShare { share_id } => {
                 self.cancel_prepared_for_share(share_id);
                 match self.engine.delete_share(share_id) {
+                    Ok(()) => self.emit_local_changes(),
+                    Err(error) => self.error(&error),
+                }
+            }
+            HostCommand::AddDirectory { root, name, shared } => match encode_root(&root) {
+                Ok(encoded) => match self.engine.add_directory(encoded, name, shared) {
+                    Ok(_) => self.emit_local_changes(),
+                    Err(error) => self.error(&error),
+                },
+                Err(error) => self.error(&error),
+            },
+            HostCommand::UpdateDirectory {
+                directory_id,
+                root,
+                name,
+            } => match encode_root(&root) {
+                Ok(encoded) => {
+                    self.cancel_prepared_for_share(directory_id);
+                    match self.engine.update_directory(directory_id, encoded, name) {
+                        Ok(_) => self.emit_local_changes(),
+                        Err(error) => self.error(&error),
+                    }
+                }
+                Err(error) => self.error(&error),
+            },
+            HostCommand::SetDirectoryShared {
+                directory_id,
+                shared,
+            } => {
+                self.cancel_prepared_for_share(directory_id);
+                match self.engine.set_directory_shared(directory_id, shared) {
+                    Ok(()) => self.emit_local_changes(),
+                    Err(error) => self.error(&error),
+                }
+            }
+            HostCommand::RemoveDirectory { directory_id } => {
+                self.cancel_prepared_for_share(directory_id);
+                match self.engine.remove_directory(directory_id) {
                     Ok(()) => self.emit_local_changes(),
                     Err(error) => self.error(&error),
                 }
@@ -2737,7 +2811,7 @@ impl Host {
                 self.emit_trusted();
                 finish_session(session).await;
                 self.emit_mappings();
-                self.emit_shares();
+                self.emit_directories();
                 Ok(())
             }
             Msg::PairConfirm(_) => {
@@ -2925,14 +2999,14 @@ impl Host {
         self.emit(HostEvent::Mappings(mapping_views(&self.engine)));
     }
 
-    fn emit_shares(&self) {
-        self.emit(HostEvent::Shares(share_views(&self.engine)));
+    fn emit_directories(&self) {
+        self.emit(HostEvent::Directories(directory_views(&self.engine)));
     }
 
-    /// 本地共享 / 映射变化后同时刷新两个列表。
+    /// 本地目录 / 映射变化后同时刷新两个列表。
     fn emit_local_changes(&self) {
         self.emit_mappings();
-        self.emit_shares();
+        self.emit_directories();
     }
 
     fn emit_trusted(&self) {
@@ -3354,7 +3428,7 @@ fn mapping_name(record: &localsync_store::MappingRecord, shares: &HashMap<i64, S
         .unwrap_or_else(|_| "共享目录".to_owned())
 }
 
-fn share_views(engine: &Engine) -> Vec<ShareView> {
+fn directory_views(engine: &Engine) -> Vec<DirectoryView> {
     let peer_count = engine
         .store()
         .devices()
@@ -3367,20 +3441,46 @@ fn share_views(engine: &Engine) -> Vec<ShareView> {
         .unwrap_or(0);
     let mappings = engine.mappings().unwrap_or_default();
     engine
-        .shares()
+        .store()
+        .local_directories()
         .unwrap_or_default()
         .into_iter()
-        .map(|share| ShareView {
-            share_id: share.share_id,
-            name: share.name,
-            root: platform::root_from_bytes(&share.root_path)
-                .unwrap_or_else(|_| PathBuf::from("<路径损坏>")),
-            paused: share.paused,
-            peer_count,
-            mapping_count: mappings
-                .iter()
-                .filter(|mapping| mapping.share_id == Some(share.share_id))
-                .count(),
+        .map(|directory| {
+            let directory_id = directory.directory_id;
+            DirectoryView {
+                directory_id,
+                name: directory.name,
+                root: directory
+                    .local_path
+                    .as_ref()
+                    .map(|path| {
+                        platform::root_from_bytes(path)
+                            .unwrap_or_else(|_| PathBuf::from("<路径损坏>"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("<路径损坏>")),
+                published: directory.published,
+                paused: directory.paused,
+                peer_count,
+                mapping_count: mappings
+                    .iter()
+                    .filter(|mapping| {
+                        mapping.is_created() && mapping.share_id == Some(directory_id)
+                    })
+                    .count(),
+                mirror_count: mappings
+                    .iter()
+                    .filter(|mapping| {
+                        !mapping.is_created()
+                            && mapping.accepted
+                            && mapping.local_directory_id == Some(directory_id)
+                    })
+                    .count(),
+                pending_trash: engine
+                    .store()
+                    .pending_trash_ids(Some(directory_id))
+                    .map(|ids| ids.len())
+                    .unwrap_or(0),
+            }
         })
         .collect()
 }

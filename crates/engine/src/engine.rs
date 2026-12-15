@@ -31,7 +31,7 @@ use localsync_proto::{
     ManifestEntry, ManifestNotModified, ManifestOpen, MappingId, MappingInfo, MappingState,
     MappingsGet, MappingsListing, Msg, PathKey, PathStyle, PeerName, ShareName, SyncMode,
 };
-use localsync_store::{HashCacheEntry, MappingRecord, ShareRecord, Store};
+use localsync_store::{DirectoryRecord, HashCacheEntry, MappingRecord, ShareRecord, Store};
 use localsync_transport::Session;
 
 use crate::{
@@ -583,6 +583,172 @@ impl Engine {
         Ok(())
     }
 
+    /// 恢复已暂停的共享：换发授权并补齐新配对设备的出向关系。
+    pub fn resume_share(&mut self, share_id: i64) -> Result<()> {
+        self.store.resume_share(share_id, self.now_ms())?;
+        self.ensure_share_mappings()?;
+        self.note_listing_dirty();
+        Ok(())
+    }
+
+    /// 添加一条本地目录；`shared` 为 `true` 时同一步开启共享。
+    ///
+    /// 同一路径已存在时复用并更新展示名；默认不共享。
+    pub fn add_directory(
+        &mut self,
+        local_root: Vec<u8>,
+        name: String,
+        shared: bool,
+    ) -> Result<DirectoryRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
+        let root = platform::root_from_bytes(&local_root)?;
+        check_reserved_area(&root)?;
+        let name = self.normalize_directory_name(&name)?;
+        let key = platform::root_key(&root)?;
+        let mut existing_id = None;
+        for directory in self.store.local_directories()? {
+            let Some(path) = directory.local_path.as_ref() else {
+                continue;
+            };
+            let other = platform::root_key(&platform::root_from_bytes(path)?)?;
+            if other == key {
+                existing_id = Some(directory.directory_id);
+                break;
+            }
+            if platform::roots_overlap(&key, &other) {
+                return Err(self.directory_conflict(&directory));
+            }
+        }
+        let record = if let Some(directory_id) = existing_id {
+            if name.is_empty() {
+                self.store
+                    .directory(directory_id)?
+                    .ok_or(EngineError::UnknownDirectory { directory_id })?
+            } else {
+                self.update_directory(directory_id, local_root, name)?
+            }
+        } else {
+            self.store
+                .add_local_directory(&local_root, &name, self.now_ms())?
+        };
+        if shared {
+            self.set_directory_shared(record.directory_id, true)?;
+            return self.store.directory(record.directory_id)?.ok_or(
+                EngineError::UnknownDirectory {
+                    directory_id: record.directory_id,
+                },
+            );
+        }
+        Ok(record)
+    }
+
+    /// 修改本地目录的本机路径与展示名；已暂停 / 未共享目录同样可改。
+    pub fn update_directory(
+        &mut self,
+        directory_id: i64,
+        local_root: Vec<u8>,
+        name: String,
+    ) -> Result<DirectoryRecord> {
+        let local_root = self.resolve_local_root(&local_root)?;
+        let current = self
+            .store
+            .directory(directory_id)?
+            .filter(|directory| directory.local_path.is_some())
+            .ok_or(EngineError::UnknownDirectory { directory_id })?;
+        self.ensure_share_root_available(&local_root, Some(directory_id))?;
+        let name = if current.published {
+            self.normalize_share_name(&local_root, &name)?
+        } else {
+            self.normalize_directory_name(&name)?
+        };
+        let root_changed = current.local_path.as_deref() != Some(local_root.as_slice());
+        let mapping_ids: Vec<MappingId> = self
+            .store
+            .mappings()?
+            .into_iter()
+            .filter(|mapping| mapping.local_directory_id == Some(directory_id))
+            .map(|mapping| mapping.mapping_id)
+            .collect();
+        if root_changed {
+            for mapping_id in &mapping_ids {
+                self.clear_mapping_state(*mapping_id);
+            }
+        }
+        let updated =
+            self.store
+                .update_local_directory(directory_id, &local_root, &name, self.now_ms())?;
+        if root_changed {
+            self.clear_directory_state(directory_id);
+        }
+        if current.published {
+            self.note_listing_dirty();
+        }
+        Ok(updated)
+    }
+
+    /// 设置目录是否共享：关闭 = 暂停（保留映射身份），开启 = 发布或恢复。
+    pub fn set_directory_shared(&mut self, directory_id: i64, shared: bool) -> Result<()> {
+        let directory = self
+            .store
+            .directory(directory_id)?
+            .filter(|directory| directory.local_path.is_some())
+            .ok_or(EngineError::UnknownDirectory { directory_id })?;
+        if shared {
+            if directory.published {
+                if directory.paused {
+                    self.resume_share(directory_id)?;
+                }
+                return Ok(());
+            }
+            let root = directory
+                .local_path
+                .clone()
+                .ok_or(EngineError::UnknownDirectory { directory_id })?;
+            self.ensure_share_root_available(&root, Some(directory_id))?;
+            let candidate = if directory.name.trim().is_empty() {
+                self.default_share_name(&root)?
+            } else {
+                directory.name.clone()
+            };
+            let name = self.normalize_share_name(&root, &candidate)?;
+            let peers = self.trusted_peers()?;
+            let mut mappings = Vec::with_capacity(peers.len());
+            for peer in peers {
+                mappings.push((peer, generate_mapping_id()?));
+            }
+            self.store
+                .create_share(&root, &name, &mappings, self.now_ms())?;
+            self.note_listing_dirty();
+        } else if directory.published && !directory.paused {
+            self.revoke_share(directory_id)?;
+        }
+        Ok(())
+    }
+
+    /// 从「我的目录」移除记录；不删除磁盘文件。
+    pub fn remove_directory(&mut self, directory_id: i64) -> Result<()> {
+        let directory = self
+            .store
+            .directory(directory_id)?
+            .filter(|directory| directory.local_path.is_some())
+            .ok_or(EngineError::UnknownDirectory { directory_id })?;
+        let mapping_ids = if directory.published {
+            self.store.mapping_ids_for_share(directory_id)?
+        } else {
+            Vec::new()
+        };
+        self.store
+            .remove_local_directory(directory_id, self.now_ms())?;
+        for mapping_id in mapping_ids {
+            self.clear_mapping_state(mapping_id);
+        }
+        self.clear_directory_state(directory_id);
+        if directory.published {
+            self.note_listing_dirty();
+        }
+        Ok(())
+    }
+
     /// 接受镜像映射。
     pub fn accept_mapping(
         &mut self,
@@ -754,6 +920,14 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    fn normalize_directory_name(&self, name: &str) -> Result<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(ShareName::new(trimmed)?.as_str().to_owned())
     }
 
     fn normalize_share_name(&self, local_root: &[u8], name: &str) -> Result<String> {

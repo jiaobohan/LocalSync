@@ -62,7 +62,7 @@ CREATE UNIQUE INDEX directories_remote ON directories(peer_device_id, mapping_id
 CREATE INDEX directories_published ON directories(created_at) WHERE published = 1;
 ```
 
-`local_path` 是本机目录的平台编码绝对路径；远端目录为 `NULL`，不跨设备传输。`peer_device_id` / `mapping_id` 是远端共享目录的标识 `(设备, mapping_id)`；本机目录为 `NULL`。`name` 本地目录是发布名、远端目录是对端共享名。`generation` / `manifest_digest` 本地目录存扫描代数 / 摘要，远端目录存对端最近报告值。`published` 表示本地目录是否作为共享发布；`paused` 表示本地共享是否暂停（撤销全部出向关系授权，关系保留供对端看到 `GrantRevoked`）。
+`local_path` 是本机目录的平台编码绝对路径；远端目录为 `NULL`，不跨设备传输。`peer_device_id` / `mapping_id` 是远端共享目录的标识 `(设备, mapping_id)`；本机目录为 `NULL`。`name` 本地目录是展示 / 发布名（未共享且未发布时可为空）、远端目录是对端共享名。`generation` / `manifest_digest` 本地目录存扫描代数 / 摘要，远端目录存对端最近报告值。`published` 表示本地目录是否作为共享发布（与是否在「我的目录」中存在无关，所有本机目录都列出）；`paused` 表示共享是否暂停（撤销全部出向关系授权，关系保留供对端看到 `GrantRevoked`；恢复时换发新授权并保持同一 `mapping_id`）。移除目录只删本地记录与外向关系，要求非活动共享、无已接受镜像引用且无未恢复回收站条目。
 
 **一个目录只有一份状态**：扫描结果、哈希缓存、监听、代数 / 摘要都按 `directory_id` 共享；同一目录可以同时被本机共享、被某台设备共享目录镜像。远端目录没有本机路径和文件属性，身份是 `(peer_device_id, mapping_id)`，改名不换身份。
 
@@ -238,9 +238,12 @@ CREATE TABLE ignore_rules (
 | 删除入回收站 | 文件移动成功 → 解析本机目录 → `trash_index` insert → `sync_log.deleted_items + 1`，同事务 |
 | 映射对账 | 远端目录节点与 `mappings` 的增 / 删 / 更新同事务；一轮完整列表一次提交 |
 | 创建本端关系 | 复用 / 创建本机目录 → 创建远端目录节点 → `grants` 插入 → `mappings` 插入，同事务 |
-| 创建共享目录 | 本机目录置 `published = 1` → 为全部已配对设备建关系与授权，同事务 |
-| 修改共享目录 | 路径未变只更新名称；路径变化移动 / 并入目录节点，清空受影响关系的 `sync_state`，同事务 |
-| 删除共享目录 | 删除出向关系并撤销授权；目录仍被镜像引用时保留，否则删除目录并级联清理 |
+| 添加目录 | 插入本机目录 `published = 0`（同路径复用并更新名称）；不建关系、不授权；选择立即共享时在同一命令内继续执行开启共享 |
+| 修改目录 | 路径未变只更新名称；路径变化移动 / 并入目录节点，清空受影响关系的 `sync_state`，同事务；暂停 / 未共享目录可改，但不恢复授权 |
+| 开启共享 | 未发布：本机目录置 `published = 1` → 为全部已配对设备建关系与授权；已暂停：`paused = 0` → 逐条换发新授权，`mapping_id` 不变，同事务 |
+| 关闭共享 | `paused = 1` 并撤销全部出向授权；关系与基线保留，供对端看到 `GrantRevoked` |
+| 移除目录 | 校验非活动共享、无已接受镜像、无未恢复回收站条目 → 删除出向关系并撤销授权 → 删除目录并级联清理；不删除磁盘文件 |
+| 删除共享 | 删除出向关系并撤销授权；目录仍被镜像引用时保留，否则删除目录并级联清理 |
 | 首次选择镜像本机目录 | 解析 / 创建本机目录 → `grants` 插入 → `mappings.target_directory_id` / `accepted` / 模式更新，同事务 |
 | 删除关系 | `grants.revoked_at` 置位 → 删除 `mappings` → 清理无人引用的目录节点，同事务 |
 | 修改镜像本机目录 | 旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
