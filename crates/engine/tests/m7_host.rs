@@ -1814,7 +1814,7 @@ async fn passive_side_can_confirm_before_active_side() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn pairing_request_during_session_is_rejected_busy() {
+async fn pairing_request_during_session_is_pending_and_can_be_accepted() {
     let a_data = temp_dir("busy-session-a");
     let b_data = temp_dir("busy-session-b");
     let c_data = temp_dir("busy-session-c");
@@ -1827,7 +1827,7 @@ async fn pairing_request_during_session_is_rejected_busy() {
 
     pair(&mut a, &mut b).await;
 
-    // B 主动连上 A，A 处于入站服务；此时 C 的配对请求应被快速拒绝，而不是挂起。
+    // B 主动连上 A，A 处于入站服务；此时 C 的配对请求仍登记为待处理，不打断会话。
     connect(&mut b, a.listen_addr()).await;
     wait_for(
         &mut a,
@@ -1839,17 +1839,48 @@ async fn pairing_request_during_session_is_rejected_busy() {
     c.send(HostCommand::Pair {
         target: HostTarget::Direct(a.listen_addr()),
     });
-    let failed = wait_for(&mut c, "会话期间配对被拒", |event| {
-        matches!(event, HostEvent::PairFailed { .. })
+    let request = wait_for(&mut a, "会话期间的配对请求", |event| {
+        matches!(event, HostEvent::PairRequest { .. })
     })
     .await;
-    let HostEvent::PairFailed { detail } = failed else {
+    let HostEvent::PairRequest {
+        peer, code: code_a, ..
+    } = request
+    else {
         unreachable!();
     };
-    assert!(
-        detail.contains("当前已有会话"),
-        "应告知对端当前忙：{detail}"
-    );
+    assert_eq!(peer, c.device_id());
+
+    let code_c = wait_for(&mut c, "C 的短码", |event| {
+        matches!(event, HostEvent::PairCode { .. })
+    })
+    .await;
+    let HostEvent::PairCode { code: code_c, .. } = code_c else {
+        unreachable!();
+    };
+    assert_eq!(code_a, code_c, "会话中登记的配对请求短码必须一致");
+
+    a.send(HostCommand::PairRespond { accept: true });
+    c.send(HostCommand::PairRespond { accept: true });
+    wait_for(&mut a, "A 与 C 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    wait_for(&mut c, "C 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+
+    // 当前 A-B 会话不受影响：断开仍走正常的会话结束路径。
+    a.send(HostCommand::Disconnect);
+    let disconnected = wait_for(&mut a, "A 的会话断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    let HostEvent::Disconnected { detail, .. } = disconnected else {
+        unreachable!();
+    };
+    assert!(detail.contains("本机主动断开"), "{detail}");
 
     drop(a);
     drop(b);

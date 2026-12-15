@@ -94,7 +94,7 @@ A: 读 HelloAck     B: 读 HelloAck
    - 不同 → 回 `Fault { code: Unauthorized }` 后 `Bye`，并计入失败次数；
 4. 任一端取消 → `Fault { code: Aborted }` 后 `Bye`，不修改信任库。
 
-未配对设备的入站连接视为配对请求：被动端可保留连接等待用户决定（默认 60 秒），拒绝或超时回 `Fault { code: Aborted }`；同一时刻只保留一个请求，其他请求与会话中的请求回 `Fault { code: Busy }`。不新增消息，`PairConfirm` 规则不变。
+未配对设备的入站连接视为配对请求：被动端可保留连接等待用户决定（默认 60 秒），拒绝或超时回 `Fault { code: Aborted }`；同一时刻只保留一个待处理请求，其余请求回 `Fault { code: Busy }`。已配对会话进行中收到的配对请求仍登记为待处理，本机主动配对期间到达的其他设备请求在配对结束后再处理。不新增消息，`PairConfirm` 规则不变。
 
 信任闸门：未配对（`Pending` / `Revoked`）设备除配对流程外只能收到 `Fault { code: Unauthorized }` 后 `Bye`，不得访问映射与清单。短码、exporter 与私钥**不落库、不入日志**；信任库只保存设备 ID、公钥、展示名与配对时间。
 

@@ -986,6 +986,8 @@ struct Host {
     refresh_requested: bool,
     pair_request_ttl: Duration,
     pending_pair: Option<PendingPair>,
+    /// 本机主动配对期间到达的其他设备入站连接；配对结束后再登记为待处理请求。
+    deferred_pair: Option<(Session, SessionInfo)>,
     next_pending_id: u64,
     pair_closed_tx: mpsc::UnboundedSender<u64>,
     pair_closed_rx: mpsc::UnboundedReceiver<u64>,
@@ -1063,6 +1065,7 @@ impl Host {
             refresh_requested: false,
             pair_request_ttl,
             pending_pair: None,
+            deferred_pair: None,
             next_pending_id: 1,
             pair_closed_tx,
             pair_closed_rx,
@@ -1143,6 +1146,9 @@ impl Host {
         if let Some(pending) = self.pending_pair.take() {
             pending.session.close();
         }
+        if let Some((session, _)) = self.deferred_pair.take() {
+            session.close();
+        }
         if let Some(pump) = self.discovery.take() {
             pump.shutdown().await;
         }
@@ -1155,7 +1161,6 @@ impl Host {
     async fn handle_idle_command(&mut self, command: HostCommand) {
         match command {
             HostCommand::Connect { target } => {
-                self.cancel_pending_pair("已开始连接其他设备").await;
                 self.connect_session(&target).await;
             }
             HostCommand::Pair { target } => {
@@ -1651,12 +1656,16 @@ impl Host {
             Command(Option<HostCommand>),
             Message(std::result::Result<Msg, TransportError>),
             Inbound(Box<std::result::Result<Session, TransportError>>),
+            PairClosed(Option<u64>),
+            PairTimeout,
             ListingNotice,
             ListingRefresh,
             ListingDeadline,
         }
 
         loop {
+            let listing_deadline = self.listing_notice_at;
+            let pair_deadline = self.pending_deadline();
             let wake = if let Some(command) = self.deferred.pop_front() {
                 Wake::Command(Some(command))
             } else if self.listing_notice_due() {
@@ -1669,7 +1678,9 @@ impl Host {
                     // 传输层由独立任务读控制流；这里取消 future 不会丢半条帧。
                     message = session.recv_message() => Wake::Message(message),
                     accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
-                    () = wait_until(self.listing_notice_at) => Wake::ListingDeadline,
+                    closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
+                    () = wait_until(pair_deadline) => Wake::PairTimeout,
+                    () = wait_until(listing_deadline) => Wake::ListingDeadline,
                 }
             };
             match wake {
@@ -1727,8 +1738,16 @@ impl Host {
                 Wake::Command(Some(HostCommand::Connect { .. } | HostCommand::Pair { .. })) => {
                     self.error_detail("当前已有会话；请先断开");
                 }
-                // 会话开始时已经取消待处理请求；这里只可能是界面迟到的重复回应。
-                Wake::Command(Some(HostCommand::PairRespond { .. } | HostCommand::CancelPair)) => {}
+                Wake::Command(Some(HostCommand::PairRespond { accept })) => {
+                    if self.pending_pair.is_some() {
+                        self.respond_pending_pair(accept).await;
+                    }
+                }
+                Wake::Command(Some(HostCommand::CancelPair)) => {
+                    if self.pending_pair.is_some() {
+                        self.respond_pending_pair(false).await;
+                    }
+                }
                 Wake::Command(Some(command)) => {
                     self.handle_local(command);
                     self.note_listing_dirty();
@@ -1776,7 +1795,7 @@ impl Host {
                     }
                 }
                 Wake::Inbound(result) => match *result {
-                    Ok(second) => self.reject_second_session(second).await,
+                    Ok(second) => self.handle_second_connection(second).await,
                     Err(error) => {
                         if !matches!(error, TransportError::EndpointClosed) {
                             self.error(&error);
@@ -1784,6 +1803,9 @@ impl Host {
                         return Some("端点已关闭".to_owned());
                     }
                 },
+                Wake::PairClosed(Some(id)) => self.pending_pair_closed(id),
+                Wake::PairClosed(None) => {}
+                Wake::PairTimeout => self.expire_pending_pair().await,
             }
         }
     }
@@ -2190,15 +2212,15 @@ impl Host {
             self.begin_inbound_pair(session, info).await;
             return;
         }
-        // 会话优先：本机进入服务前先取消待处理请求，避免两套流程同时占用界面。
-        self.cancel_pending_pair("已开始处理其他会话").await;
+        // 会话期间仍保留待处理的入站配对请求，不打断当前会话。
         self.run_connected(session, info, false).await;
     }
 
-    /// 当前已有会话时快速拒绝第二条入站连接，避免发起方长时间等待。
+    /// 当前已有会话时处理第二条入站连接。
     ///
-    /// 同一时刻只允许一条会话；第二条连接若能完成握手，回 `Busy` 后关闭。
-    async fn reject_second_session(&mut self, session: Session) {
+    /// 同一时刻只允许一条已配对会话：已配对设备回 `Busy` 后关闭；
+    /// 未配对设备登记为待处理配对请求，不打断当前会话。
+    async fn handle_second_connection(&mut self, session: Session) {
         let info = match tokio::time::timeout(PAIR_CONNECT_TIMEOUT, session.establish(None)).await {
             Ok(Ok(info)) => info,
             Ok(Err(error)) => {
@@ -2211,13 +2233,12 @@ impl Host {
                 return;
             }
         };
-        let detail = if self.is_trusted(info.peer_device_id) {
-            "当前已有会话；请先断开"
-        } else {
-            "当前已有会话，暂时无法处理配对请求"
-        };
-        close_with(&session, FaultCode::Busy, detail).await;
-        session.close();
+        if self.is_trusted(info.peer_device_id) {
+            close_with(&session, FaultCode::Busy, "当前已有会话；请先断开").await;
+            session.close();
+            return;
+        }
+        self.begin_inbound_pair(session, info).await;
     }
 
     // ------------------------------------------------------------------
@@ -2231,6 +2252,25 @@ impl Host {
     /// 同时发起）等一个短暂的竞争窗口后直接使用，避免单方主动时永远等不到
     /// “规范方向”。
     async fn run_pair(&mut self, target: &HostTarget, seeded: Option<(Session, SessionInfo)>) {
+        self.run_pair_inner(target, seeded).await;
+        if self.stop {
+            if let Some((session, _)) = self.deferred_pair.take() {
+                session.close();
+            }
+            return;
+        }
+        if let Some((session, info)) = self.deferred_pair.take() {
+            self.begin_inbound_pair(session, info).await;
+        }
+    }
+
+    /// 主动配对的拨号 / 接受竞争与短码确认；结束后由 [`Self::run_pair`]
+    /// 把期间到达的其他设备请求登记为待处理配对请求。
+    async fn run_pair_inner(
+        &mut self,
+        target: &HostTarget,
+        seeded: Option<(Session, SessionInfo)>,
+    ) {
         // 界面命令到达前已被登记为待处理请求的同一目标：直接作为候选入站连接。
         let mut inbound = seeded;
         let mut race_deadline = inbound.as_ref().map(|_| Instant::now() + PAIR_RACE_WINDOW);
@@ -2319,7 +2359,13 @@ impl Host {
                             }
                         };
                         if !target_matches(target, &session, &info) {
-                            close_with(&session, FaultCode::Busy, "正在与另一台设备配对").await;
+                            if !self.is_trusted(info.peer_device_id) && self.deferred_pair.is_none()
+                            {
+                                self.deferred_pair = Some((session, info));
+                            } else {
+                                close_with(&session, FaultCode::Busy, "正在与另一台设备配对").await;
+                                session.close();
+                            }
                             continue;
                         }
                         if !session.is_redundant() {
