@@ -19,9 +19,10 @@ use std::{
 use chrono::{Local, TimeZone as _};
 use localsync_engine::{
     CompareMode, ConflictChoice, DeletePreviewView, DirectoryView, HostCommand, HostConfig,
-    HostEvent, HostHandle, HostTarget, IgnoreRules, IgnoreScope, KeyProtectionView, MappingView,
-    PeerView, PreviewAction, PreviewClass, PreviewItemView, RemoteFileView, SyncPreviewView,
-    SyncSummaryView, SyncTerminalView, TrashStateView, TrashView, TrustedDeviceView,
+    HostEvent, HostHandle, HostTarget, IgnoreRules, IgnoreScope, IgnoredPathView,
+    KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewItemView,
+    RemoteFileView, ShareScopeEntryView, SyncPreviewView, SyncSummaryView, SyncTerminalView,
+    TrashStateView, TrashView, TrustedDeviceView,
 };
 #[cfg(test)]
 use localsync_proto::PathBytes;
@@ -156,6 +157,8 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_name_filters(ModelRc::from(Rc::clone(&models.name_filters)));
     window.set_name_filter_chips(ModelRc::from(Rc::clone(&models.name_filter_chips)));
     window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
+    window.set_rule_editor_rows(ModelRc::from(Rc::clone(&models.rule_editor_rows)));
+    window.set_rule_editor_filters(ModelRc::from(Rc::clone(&models.rule_editor_filters)));
     window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
     window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
     window.set_trash(ModelRc::from(Rc::clone(&models.trash)));
@@ -419,6 +422,10 @@ struct UiState {
     pending_auto_connect: Option<HostTarget>,
     /// 对方共享目录的只读浏览状态；只随当前选中映射存在。
     remote: Option<RemoteBrowse>,
+    /// 路径规则编辑面：本机共享范围（源端）或单条映射的不同步规则（接收端）。
+    rule_editor: Option<RuleEditor>,
+    /// 待确认的源端共享范围新增排除（仅已发布目录需要二次确认）。
+    pending_share_scope: Option<PendingShareScope>,
     /// 已选中映射、等会话可用后再发浏览命令。
     pending_remote: Option<MappingId>,
     selected: Option<MappingId>,
@@ -519,8 +526,8 @@ impl RemoteFilter {
 
     fn empty_text(self) -> &'static str {
         match self {
-            Self::All => "没有未忽略的条目",
-            Self::Ignored => "没有已忽略的条目",
+            Self::All => "没有可同步的条目",
+            Self::Ignored => "没有已不同步的条目",
         }
     }
 }
@@ -683,6 +690,49 @@ struct RemoteTree {
     truncated: bool,
 }
 
+/// 路径规则编辑面的来源：源端共享范围 / 接收端按映射不同步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleEditorMode {
+    /// 本机目录对外发布时的排除（从共享清单剔除）。
+    ShareScope,
+    /// 单条映射拉取时的排除（仅本机计划与校验）。
+    MappingRules,
+}
+
+/// 共享范围 / 不同步规则编辑面里的一条条目。
+#[derive(Debug, Clone)]
+struct RuleEntry {
+    path: PathBuf,
+    kind: EntryKind,
+    size: u64,
+    /// 由已保存规则补出的条目（目录中已不存在或当前离线），只用于查看 / 恢复规则。
+    rule_only: bool,
+}
+
+/// 规则编辑面的界面状态。
+struct RuleEditor {
+    mode: RuleEditorMode,
+    directory_id: Option<i64>,
+    mapping_id: Option<MappingId>,
+    directory_name: String,
+    directory_root: String,
+    directory_published: bool,
+    mapping_subtitle: String,
+    entries: Vec<RuleEntry>,
+    rules: Vec<IgnoredPathView>,
+    expanded: HashSet<PathBuf>,
+    selection: HashSet<PathBuf>,
+    filter: RemoteFilter,
+    loading: bool,
+    error: Option<String>,
+}
+
+/// 已发布目录新增共享排除前的待确认项。
+struct PendingShareScope {
+    directory_id: i64,
+    paths: Vec<PathBuf>,
+}
+
 struct ConflictState {
     key: PathKey,
     path: PathBuf,
@@ -709,6 +759,8 @@ struct Models {
     name_filters: Rc<VecModel<NameFilterRow>>,
     name_filter_chips: Rc<VecModel<NameFilterRow>>,
     remote_files: Rc<VecModel<RemoteFileRow>>,
+    rule_editor_rows: Rc<VecModel<RemoteFileRow>>,
+    rule_editor_filters: Rc<VecModel<SharedString>>,
     preview: Rc<VecModel<PreviewRow>>,
     trusted_names: Rc<VecModel<SharedString>>,
     trash: Rc<VecModel<TrashRow>>,
@@ -733,6 +785,8 @@ impl Models {
             name_filters: Rc::new(VecModel::default()),
             name_filter_chips: Rc::new(VecModel::default()),
             remote_files: Rc::new(VecModel::default()),
+            rule_editor_rows: Rc::new(VecModel::default()),
+            rule_editor_filters: Rc::new(VecModel::default()),
             preview: Rc::new(VecModel::default()),
             trusted_names: Rc::new(VecModel::default()),
             trash: Rc::new(VecModel::default()),
@@ -1381,6 +1435,141 @@ fn wire_callbacks(
             window.set_status("宿主已停止，无法更新共享设置".into());
             window.set_status_error(true);
         }
+    });
+
+    // 源端共享范围：打开本机目录的排除规则编辑面，加载目录树与规则。
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let scope_models = models.clone();
+    window.on_open_share_scope(move |id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let Ok(directory_id) = id.as_str().parse::<i64>() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        open_share_scope_editor(&window, &handle, &mut st, &scope_models, directory_id);
+    });
+
+    // 接收端：每个共享目录的「不同步规则」编辑面，复用当前已加载的对方清单。
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let mapping_editor_models = models.clone();
+    window.on_open_rule_editor(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        open_mapping_rule_editor(&window, &mut st, &mapping_editor_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let close_models = models.clone();
+    window.on_close_rule_editor(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        close_rule_editor(&window, &mut st, &close_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let row_models = models.clone();
+    window.on_rule_editor_toggle_row(move |row_id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        rule_editor_toggle_row(&window, &mut st, &row_models, row_id);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let select_models = models.clone();
+    window.on_rule_editor_toggle_select(move |row_id| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        rule_editor_toggle_selection(&window, &mut st, &select_models, row_id);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let all_models = models.clone();
+    window.on_rule_editor_select_all(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        rule_editor_select_all(&window, &mut st, &all_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let filter_models = models.clone();
+    window.on_rule_editor_filter_changed(move |index| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        set_rule_editor_filter(
+            &window,
+            &mut st,
+            &filter_models,
+            RemoteFilter::from_index(index),
+        );
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let apply_models = models.clone();
+    window.on_rule_editor_apply_selected(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        apply_rule_editor_selected(&window, &handle, &mut st, &apply_models, true);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let restore_models = models.clone();
+    window.on_rule_editor_restore_selected(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        apply_rule_editor_selected(&window, &handle, &mut st, &restore_models, false);
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let confirm_models = models.clone();
+    window.on_share_scope_confirm(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        confirm_share_scope_pending(&window, &handle, &mut st, &confirm_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let cancel_models = models.clone();
+    window.on_share_scope_cancel(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut st = shared.borrow_mut();
+        cancel_share_scope_pending(&window, &mut st, &cancel_models);
     });
 
     // 同步过滤：全局名称过滤，修改后作废已预演结果并立即刷新列表。
@@ -2453,6 +2642,10 @@ fn request_quit(window: &MainWindow, state: &Rc<RefCell<UiState>>) {
 /// 返回栈的一层：`back_layer` 只判定，`back_step` 负责执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackLayer {
+    /// 共享范围新增排除的二次确认。
+    ShareScopeConfirm,
+    /// 共享范围 / 不同步规则编辑面。
+    RuleEditor,
     /// 移动端回收站 ⋯ 菜单。
     TrashMenu,
     /// 回收站多选模式。
@@ -2477,6 +2670,13 @@ enum BackLayer {
 /// 直接反映到下一次判定里。同步 / 预演进行中跳过导航层，与窗口关闭按钮的口径
 /// 一致（末级会先弹退出确认）。
 fn back_layer(window: &MainWindow, state: &UiState) -> BackLayer {
+    // 浮层最先弹：编辑面与确认框覆盖整页，返回只关闭当前浮层。
+    if window.get_share_scope_confirm_open() {
+        return BackLayer::ShareScopeConfirm;
+    }
+    if window.get_rule_editor_open() {
+        return BackLayer::RuleEditor;
+    }
     // 层只看当前页签内部：其它页签保留下来的选中项不参与（否则会退到看不见的视图）。
     if window.get_tab() == 3 {
         if window.get_trash_menu_open() {
@@ -2518,6 +2718,8 @@ fn back_step(window: &MainWindow, state: &Rc<RefCell<UiState>>) -> BackLayer {
         back_layer(window, &st)
     };
     match layer {
+        BackLayer::ShareScopeConfirm => window.invoke_share_scope_cancel(),
+        BackLayer::RuleEditor => window.invoke_close_rule_editor(),
         BackLayer::TrashMenu => window.set_trash_menu_open(false),
         BackLayer::TrashSelection => window.invoke_trash_clear_selection(),
         BackLayer::Preview => window.invoke_leave_preview(),
@@ -2851,12 +3053,90 @@ fn reset_initial_views(window: &MainWindow, state: &mut UiState, models: &Models
     window.set_tech_open(false);
     window.set_picker_open(false);
     window.set_quit_confirm_open(false);
+    window.set_rule_editor_open(false);
+    window.set_share_scope_confirm_open(false);
+    window.set_share_scope_confirm_count(0);
+    window.set_share_scope_confirm_name("".into());
+    state.rule_editor = None;
+    state.pending_share_scope = None;
     state.toast_until = None;
     state.preview_filter = 0;
     state.remote_filter = RemoteFilter::All;
     state.picker_path = None;
     state.progress_started_at = None;
     refresh_views(window, state, models);
+    refresh_rule_editor_view(window, state, models);
+}
+
+fn sync_share_scope_editor_from_directories(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+) {
+    let Some(directory_id) = state
+        .rule_editor
+        .as_ref()
+        .filter(|editor| editor.mode == RuleEditorMode::ShareScope)
+        .and_then(|editor| editor.directory_id)
+    else {
+        return;
+    };
+    let directory = state
+        .directories
+        .iter()
+        .find(|directory| directory.directory_id == directory_id)
+        .cloned();
+    match directory {
+        Some(directory) => {
+            if let Some(editor) = state.rule_editor.as_mut() {
+                editor.directory_name = directory_title(&directory);
+                editor.directory_root = directory.root.display().to_string();
+                editor.directory_published = directory.published;
+            }
+            refresh_rule_editor_view(window, state, models);
+        }
+        None => {
+            state.rule_editor = None;
+            state.pending_share_scope = None;
+            window.set_share_scope_confirm_open(false);
+            refresh_rule_editor_view(window, state, models);
+        }
+    }
+}
+
+fn sync_mapping_rule_editor_from_mappings(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+) {
+    let Some(mapping_id) = state
+        .rule_editor
+        .as_ref()
+        .filter(|editor| editor.mode == RuleEditorMode::MappingRules)
+        .and_then(|editor| editor.mapping_id)
+    else {
+        return;
+    };
+    let rules = state
+        .mappings
+        .iter()
+        .find(|mapping| mapping.mapping_id == mapping_id)
+        .map(|mapping| mapping.ignored_paths.clone());
+    match rules {
+        Some(rules) => {
+            if let Some(editor) = state.rule_editor.as_mut() {
+                editor.rules = rules;
+                editor.selection.clear();
+            }
+            refresh_rule_editor_view(window, state, models);
+        }
+        None => {
+            state.rule_editor = None;
+            state.pending_share_scope = None;
+            window.set_share_scope_confirm_open(false);
+            refresh_rule_editor_view(window, state, models);
+        }
+    }
 }
 
 fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event: HostEvent) {
@@ -3180,6 +3460,11 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 });
                 refresh_remote_view(window, state, models);
             }
+            if window.get_status() == "正在更新不同步规则……" {
+                window.set_status_kind(1);
+                window.set_status("不同步规则已更新；下次预演时生效".into());
+            }
+            sync_mapping_rule_editor_from_mappings(window, state, models);
             refresh_views(window, state, models);
             // 忽略规则随 MappingView 下发；映射事件到达后重算树上的“已忽略”标记。
             refresh_remote_view(window, state, models);
@@ -3227,8 +3512,49 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             } else if status == "正在关闭共享……" {
                 window.set_status_kind(1);
                 window.set_status("已关闭共享；映射保留，设备将看到授权已撤销".into());
+            } else if status == "正在更新共享范围……" {
+                window.set_status_kind(1);
+                window.set_status("共享范围已更新；对端下次检查变化时生效".into());
             }
+            sync_share_scope_editor_from_directories(window, state, models);
             refresh_views(window, state, models);
+        }
+        HostEvent::ShareScope(view) => {
+            let matches = state.rule_editor.as_ref().is_some_and(|editor| {
+                editor.mode == RuleEditorMode::ShareScope
+                    && editor.directory_id == Some(view.directory_id)
+            });
+            if matches {
+                let entries = rule_entries_from_scope(&view.entries);
+                let rules = view.rules;
+                let error = view.error;
+                if let Some(editor) = state.rule_editor.as_mut() {
+                    editor.entries = entries;
+                    editor.rules = rules;
+                    editor.loading = false;
+                    editor.error = error;
+                    editor.selection.clear();
+                }
+                refresh_rule_editor_view(window, state, models);
+            }
+        }
+        HostEvent::ShareExclusions {
+            directory_id,
+            rules,
+        } => {
+            let matches = state.rule_editor.as_ref().is_some_and(|editor| {
+                editor.mode == RuleEditorMode::ShareScope
+                    && editor.directory_id == Some(directory_id)
+            });
+            if matches {
+                if let Some(editor) = state.rule_editor.as_mut() {
+                    editor.rules = rules;
+                    editor.loading = false;
+                    editor.error = None;
+                    editor.selection.clear();
+                }
+                refresh_rule_editor_view(window, state, models);
+            }
         }
         HostEvent::NameFilters(list) => {
             // 编辑列表保持当前展开态（清空时回到默认折叠），避免移除一项就收起全部。
@@ -3243,11 +3569,15 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             }
             refresh_views(window, state, models);
             refresh_remote_view(window, state, models);
+            refresh_rule_editor_view(window, state, models);
         }
         HostEvent::RemoteFiles(view) => {
             if state.selected != Some(view.mapping_id) {
                 return;
             }
+            let mapping_id = view.mapping_id;
+            let editor_entries = rule_entries_from_remote(&view.entries);
+            let editor_error = view.error.clone();
             state.remote = Some(RemoteBrowse {
                 mapping_id: Some(view.mapping_id),
                 entries: view.entries,
@@ -3256,6 +3586,18 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 ..RemoteBrowse::default()
             });
             state.pending_remote = None;
+            let matches_editor = state.rule_editor.as_ref().is_some_and(|editor| {
+                editor.mode == RuleEditorMode::MappingRules && editor.mapping_id == Some(mapping_id)
+            });
+            if matches_editor {
+                if let Some(editor) = state.rule_editor.as_mut() {
+                    editor.entries = editor_entries;
+                    editor.loading = false;
+                    editor.error = editor_error;
+                    editor.selection.clear();
+                }
+                refresh_rule_editor_view(window, state, models);
+            }
             refresh_remote_view(window, state, models);
         }
         HostEvent::Preview(preview) => {
@@ -5532,6 +5874,7 @@ fn clear_selected(window: &MainWindow) {
     window.set_selected_created(false);
     window.set_selected_revoked(false);
     window.set_selected_can_preview(false);
+    window.set_selected_ignored_count(0);
 }
 
 fn update_selected(window: &MainWindow, state: &UiState) {
@@ -5555,6 +5898,7 @@ fn update_selected(window: &MainWindow, state: &UiState) {
         window.set_selected_created(false);
         window.set_selected_revoked(directory.paused);
         window.set_selected_can_preview(false);
+        window.set_selected_ignored_count(0);
         return;
     }
 
@@ -5589,6 +5933,8 @@ fn update_selected(window: &MainWindow, state: &UiState) {
     window.set_selected_revoked(mapping.grant_revoked);
     let can_preview_now = can_preview(state, mapping);
     window.set_selected_can_preview(can_preview_now);
+    window
+        .set_selected_ignored_count(i32::try_from(mapping.ignored_paths.len()).unwrap_or(i32::MAX));
 }
 
 fn refresh_can_execute(window: &MainWindow, state: &UiState) {
@@ -6028,15 +6374,9 @@ fn device_mapping_rows(
             state: state_label(mapping).to_owned().into(),
             tech: mapping_tech(mapping).into(),
             selected: selected == Some(mapping.mapping_id),
+            ignored_count: i32::try_from(mapping.ignored_paths.len()).unwrap_or(i32::MAX),
         })
         .collect()
-}
-
-fn remote_entry_name(entry: &RemoteFileView) -> String {
-    entry.path.file_name().map_or_else(
-        || entry.path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 /// 清单路径 -> 归一化键。编解码失败（损坏路径）时返回 `None`，只影响忽略标记。
@@ -6146,6 +6486,36 @@ fn remote_tree_rows(
     selection: &HashSet<PathBuf>,
     filter: RemoteFilter,
 ) -> RemoteTree {
+    let converted: Vec<RuleEntry> = entries
+        .iter()
+        .map(|entry| RuleEntry {
+            path: entry.path.clone(),
+            kind: entry.kind,
+            size: entry.size,
+            rule_only: false,
+        })
+        .collect();
+    rule_tree_rows(
+        &converted,
+        expanded,
+        ignores,
+        exact_ignores,
+        selection,
+        filter,
+        "目录中未找到",
+    )
+}
+
+/// 规则树：对方清单、共享范围与不同步规则编辑面共用的唯一树行实现。
+fn rule_tree_rows(
+    entries: &[RuleEntry],
+    expanded: &HashSet<PathBuf>,
+    ignores: &IgnoreRules,
+    exact_ignores: &HashSet<PathKey>,
+    selection: &HashSet<PathBuf>,
+    filter: RemoteFilter,
+    rule_only_detail: &str,
+) -> RemoteTree {
     let keys: Vec<Option<PathKey>> = entries
         .iter()
         .map(|entry| remote_entry_key(&entry.path))
@@ -6179,25 +6549,42 @@ fn remote_tree_rows(
         }
     }
 
-    let names: Vec<String> = entries.iter().map(remote_entry_name).collect();
+    let names: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            if entry.rule_only {
+                entry.path.display().to_string()
+            } else {
+                entry.path.file_name().map_or_else(
+                    || entry.path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            }
+        })
+        .collect();
     let lower_names: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
     let mut children: HashMap<PathBuf, Vec<usize>> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if !filter.keeps(scopes[index]) {
             continue;
         }
-        let parent = entry
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_default();
+        // 规则补出的失效条目直接挂在根级，避免缺少祖先目录时永远不可见。
+        let parent = if entry.rule_only {
+            PathBuf::new()
+        } else {
+            entry
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_default()
+        };
         children.entry(parent).or_default().push(index);
     }
     for list in children.values_mut() {
         list.sort_by(|&left, &right| {
-            let left_dir = entries[left].kind == EntryKind::Dir;
-            let right_dir = entries[right].kind == EntryKind::Dir;
+            let left_dir = entries[left].kind == EntryKind::Dir && !entries[left].rule_only;
+            let right_dir = entries[right].kind == EntryKind::Dir && !entries[right].rule_only;
             // 目录在前；同名比较用不区分大小写的展示名，最后用路径兜底保证稳定。
             right_dir
                 .cmp(&left_dir)
@@ -6230,8 +6617,10 @@ fn remote_tree_rows(
         }
 
         let entry = &entries[index];
-        let is_dir = entry.kind == EntryKind::Dir;
-        let detail = if is_dir {
+        let is_dir = entry.kind == EntryKind::Dir && !entry.rule_only;
+        let detail = if entry.rule_only {
+            rule_only_detail.to_owned()
+        } else if is_dir {
             format!("{} 项", children.get(&entry.path).map_or(0, Vec::len))
         } else {
             format_bytes(entry.size)
@@ -6255,6 +6644,7 @@ fn remote_tree_rows(
             contains_ignored,
             selected: selectable && selection.contains(&entry.path),
             selectable,
+            rule_only: entry.rule_only,
         });
         if expanded_here {
             let path = entry.path.clone();
@@ -6335,7 +6725,7 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
             String::new()
         } else {
             let ignored = if tree.ignored_count > 0 {
-                format!(" · 已忽略 {} 项", tree.ignored_count)
+                format!(" · 已不同步 {} 项", tree.ignored_count)
             } else {
                 String::new()
             };
@@ -6365,6 +6755,16 @@ fn clear_remote(window: &MainWindow, state: &mut UiState, models: &Models) {
     state.remote = None;
     state.pending_remote = None;
     state.remote_open = false;
+    if state
+        .rule_editor
+        .as_ref()
+        .is_some_and(|editor| editor.mode == RuleEditorMode::MappingRules)
+    {
+        state.rule_editor = None;
+        state.pending_share_scope = None;
+        window.set_share_scope_confirm_open(false);
+        refresh_rule_editor_view(window, state, models);
+    }
     refresh_remote_view(window, state, models);
 }
 
@@ -6671,9 +7071,9 @@ fn apply_remote_ignore(
             .unwrap_or_default();
         let message = if ignored {
             if selected_count == 1 {
-                format!("已忽略 {label}（仅本机）。可在“已忽略”中恢复。")
+                format!("已设为不同步 {label}（仅本机）。可在“已不同步”中恢复。")
             } else {
-                format!("已忽略 {selected_count} 项（仅本机）。可在“已忽略”中恢复。")
+                format!("已设为不同步 {selected_count} 项（仅本机）。可在“已不同步”中恢复。")
             }
         } else if selected_count == 1 {
             format!("已恢复 {label} 的同步；下次预演会重新包含。")
@@ -6684,6 +7084,693 @@ fn apply_remote_ignore(
     } else {
         show_toast(window, state, "宿主已停止，规则未保存", true);
     }
+}
+
+fn rule_entry_key(entry: &RuleEntry) -> Option<PathKey> {
+    remote_entry_key(&entry.path)
+}
+
+/// 从对方清单条目构造编辑面条目。
+fn rule_entries_from_remote(entries: &[RemoteFileView]) -> Vec<RuleEntry> {
+    entries
+        .iter()
+        .map(|entry| RuleEntry {
+            path: entry.path.clone(),
+            kind: entry.kind,
+            size: entry.size,
+            rule_only: false,
+        })
+        .collect()
+}
+
+/// 从本机共享范围视图构造编辑面条目。
+fn rule_entries_from_scope(entries: &[ShareScopeEntryView]) -> Vec<RuleEntry> {
+    entries
+        .iter()
+        .map(|entry| RuleEntry {
+            path: entry.path.clone(),
+            kind: entry.kind,
+            size: entry.size,
+            rule_only: false,
+        })
+        .collect()
+}
+
+/// 实际条目 + 已保存但目录中不存在的规则（失效规则仍可查看与恢复）。
+fn effective_rule_entries(editor: &RuleEditor) -> Vec<RuleEntry> {
+    let mut entries = editor.entries.clone();
+    let known: HashSet<PathKey> = entries.iter().filter_map(rule_entry_key).collect();
+    for rule in &editor.rules {
+        if !known.contains(&rule.path_key) {
+            entries.push(RuleEntry {
+                path: rule.path.clone(),
+                kind: EntryKind::File,
+                size: 0,
+                rule_only: true,
+            });
+        }
+    }
+    entries
+}
+
+/// 编辑面当前生效的规则集合：源端只看路径规则；接收端同时带上全局名称过滤
+/// 以标记不可在本面板恢复的条目。
+fn rule_editor_sets(state: &UiState, editor: &RuleEditor) -> (IgnoreRules, HashSet<PathKey>) {
+    let path_keys: Vec<PathKey> = editor
+        .rules
+        .iter()
+        .map(|rule| rule.path_key.clone())
+        .collect();
+    let exact: HashSet<PathKey> = path_keys.iter().cloned().collect();
+    let ignores = if editor.mode == RuleEditorMode::MappingRules {
+        let names = state.name_filters.iter().filter_map(|name| {
+            localsync_proto::PathBytes::from_utf8(name)
+                .ok()
+                .map(|path| path.key(localsync_platform::path_style()))
+        });
+        IgnoreRules::with_names(path_keys, names)
+    } else {
+        IgnoreRules::new(path_keys)
+    };
+    (ignores, exact)
+}
+
+fn rule_editor_missing_hint(mode: RuleEditorMode) -> &'static str {
+    match mode {
+        RuleEditorMode::ShareScope => "本机目录中未找到",
+        RuleEditorMode::MappingRules => "对方目录中未找到",
+    }
+}
+
+fn rule_editor_empty_text(mode: RuleEditorMode, filter: RemoteFilter) -> &'static str {
+    match (mode, filter) {
+        (RuleEditorMode::ShareScope, RemoteFilter::All) => "没有可共享的条目",
+        (RuleEditorMode::ShareScope, RemoteFilter::Ignored) => "没有已不共享的条目",
+        (RuleEditorMode::MappingRules, RemoteFilter::All) => "没有可同步的条目",
+        (RuleEditorMode::MappingRules, RemoteFilter::Ignored) => "没有已不同步的条目",
+    }
+}
+
+/// 当前过滤器下编辑面已勾选且可操作的路径（保持树中顺序）。
+fn rule_editor_selected_paths(
+    editor: &RuleEditor,
+    entries: &[RuleEntry],
+    ignores: &IgnoreRules,
+    exact: &HashSet<PathKey>,
+) -> Vec<PathBuf> {
+    let tree = rule_tree_rows(
+        entries,
+        &editor.expanded,
+        ignores,
+        exact,
+        &editor.selection,
+        editor.filter,
+        rule_editor_missing_hint(editor.mode),
+    );
+    tree.rows
+        .iter()
+        .filter(|row| row.selected && row.selectable)
+        .filter_map(|row| usize::try_from(row.id).ok())
+        .filter_map(|index| entries.get(index))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+/// 刷新共享范围 / 不同步规则编辑面；关闭时清空模型并让焦点回根层。
+fn refresh_rule_editor_view(window: &MainWindow, state: &UiState, models: &Models) {
+    let Some(editor) = state.rule_editor.as_ref() else {
+        window.set_rule_editor_open(false);
+        window.set_rule_editor_loading(false);
+        window.set_rule_editor_error("".into());
+        window.set_rule_editor_has_entries(false);
+        window.set_rule_editor_selected_count(0);
+        window.set_rule_editor_selectable_count(0);
+        window.set_rule_editor_all_selected(false);
+        window.set_rule_editor_truncated(false);
+        models.rule_editor_rows.set_vec(Vec::new());
+        return;
+    };
+
+    let mode = editor.mode;
+    let (filters, action_all, action_restore) = match mode {
+        RuleEditorMode::ShareScope => (vec!["全部", "不共享"], "不共享", "恢复共享"),
+        RuleEditorMode::MappingRules => (vec!["全部", "已不同步"], "不同步", "恢复"),
+    };
+    models.rule_editor_filters.set_vec(
+        filters
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    );
+    let action_text = if editor.filter == RemoteFilter::All {
+        action_all
+    } else {
+        action_restore
+    };
+    let action_hint = match (mode, editor.filter) {
+        (RuleEditorMode::ShareScope, RemoteFilter::All) => {
+            "不共享选中的文件和文件夹；它们不会出现在对端的共享目录中。"
+        }
+        (RuleEditorMode::ShareScope, RemoteFilter::Ignored) => {
+            "恢复共享；对端下次检查变化时重新包含这些条目。"
+        }
+        (RuleEditorMode::MappingRules, RemoteFilter::All) => {
+            "仅在本机不同步这些文件 / 文件夹；不修改对方目录。"
+        }
+        (RuleEditorMode::MappingRules, RemoteFilter::Ignored) => {
+            "移除不同步规则；下次预演会重新包含这些条目。"
+        }
+    };
+    window.set_rule_editor_open(true);
+    window.set_rule_editor_mode(match mode {
+        RuleEditorMode::ShareScope => 0,
+        RuleEditorMode::MappingRules => 1,
+    });
+    window.set_rule_editor_title(
+        match mode {
+            RuleEditorMode::ShareScope => "不共享的内容",
+            RuleEditorMode::MappingRules => "不同步的内容",
+        }
+        .into(),
+    );
+    let base_subtitle = match mode {
+        RuleEditorMode::ShareScope => {
+            if editor.directory_root.is_empty() {
+                editor.directory_name.clone()
+            } else {
+                format!("{} · {}", editor.directory_name, editor.directory_root)
+            }
+        }
+        RuleEditorMode::MappingRules => editor.mapping_subtitle.clone(),
+    };
+    window.set_rule_editor_rules_count(i32::try_from(editor.rules.len()).unwrap_or(i32::MAX));
+    window.set_rule_editor_loading(editor.loading);
+    window.set_rule_editor_error(editor.error.clone().unwrap_or_default().into());
+    window.set_rule_editor_filter(editor.filter.index());
+    window.set_rule_editor_action_text(action_text.into());
+    window.set_rule_editor_action_hint(action_hint.into());
+    window.set_rule_editor_empty_text(rule_editor_empty_text(mode, editor.filter).into());
+
+    if editor.loading {
+        window.set_rule_editor_open(true);
+        window.set_rule_editor_has_entries(false);
+        window.set_rule_editor_selected_count(0);
+        window.set_rule_editor_selectable_count(0);
+        window.set_rule_editor_all_selected(false);
+        window.set_rule_editor_truncated(false);
+        window.set_rule_editor_subtitle(base_subtitle.into());
+        models.rule_editor_rows.set_vec(Vec::new());
+        return;
+    }
+
+    let entries = effective_rule_entries(editor);
+    let has_entries = !entries.is_empty();
+    window.set_rule_editor_has_entries(has_entries);
+    let (ignores, exact) = rule_editor_sets(state, editor);
+    let tree = rule_tree_rows(
+        &entries,
+        &editor.expanded,
+        &ignores,
+        &exact,
+        &editor.selection,
+        editor.filter,
+        rule_editor_missing_hint(mode),
+    );
+    let selected_count = tree.rows.iter().filter(|row| row.selected).count();
+    let selectable_count = tree.rows.iter().filter(|row| row.selectable).count();
+    let subtitle = if selected_count > 0 {
+        format!("{base_subtitle} · 已选 {selected_count} 项")
+    } else {
+        base_subtitle
+    };
+    window.set_rule_editor_subtitle(subtitle.into());
+    window.set_rule_editor_selected_count(i32::try_from(selected_count).unwrap_or(i32::MAX));
+    window.set_rule_editor_selectable_count(i32::try_from(selectable_count).unwrap_or(i32::MAX));
+    window.set_rule_editor_all_selected(selectable_count > 0 && selected_count == selectable_count);
+    window.set_rule_editor_truncated(tree.truncated);
+    models.rule_editor_rows.set_vec(tree.rows);
+}
+
+/// 打开本机目录的共享范围编辑面：先建立加载态，再向宿主读取目录树与规则。
+fn open_share_scope_editor(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+    directory_id: i64,
+) {
+    if state.syncing || state.previewing {
+        return;
+    }
+    let Some(directory) = state
+        .directories
+        .iter()
+        .find(|directory| directory.directory_id == directory_id)
+        .cloned()
+    else {
+        return;
+    };
+    state.pending_share_scope = None;
+    window.set_share_scope_confirm_open(false);
+    state.rule_editor = Some(RuleEditor {
+        mode: RuleEditorMode::ShareScope,
+        directory_id: Some(directory_id),
+        mapping_id: None,
+        directory_name: directory_title(&directory),
+        directory_root: directory.root.display().to_string(),
+        directory_published: directory.published,
+        mapping_subtitle: String::new(),
+        entries: Vec::new(),
+        rules: Vec::new(),
+        expanded: HashSet::new(),
+        selection: HashSet::new(),
+        filter: RemoteFilter::All,
+        loading: true,
+        error: None,
+    });
+    refresh_rule_editor_view(window, state, models);
+    if !host
+        .borrow()
+        .send(HostCommand::BrowseShareScope { directory_id })
+        && let Some(editor) = state.rule_editor.as_mut()
+    {
+        editor.loading = false;
+        editor.error = Some("宿主已停止，无法读取共享范围".into());
+        refresh_rule_editor_view(window, state, models);
+    }
+}
+
+/// 打开当前选中共享目录的「不同步规则」编辑面；复用已加载的对方清单。
+fn open_mapping_rule_editor(window: &MainWindow, state: &mut UiState, models: &Models) {
+    if state.syncing || state.previewing {
+        return;
+    }
+    let Some(mapping) = state
+        .selected
+        .and_then(|id| {
+            state
+                .mappings
+                .iter()
+                .find(|mapping| mapping.mapping_id == id)
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let remote = state
+        .remote
+        .as_ref()
+        .filter(|remote| remote.mapping_id == Some(mapping.mapping_id));
+    let entries = remote
+        .map(|remote| rule_entries_from_remote(&remote.entries))
+        .unwrap_or_default();
+    let loading = remote.is_some_and(|remote| remote.loading)
+        || (remote.is_none()
+            && state.pending_remote == Some(mapping.mapping_id)
+            && state.connected_peer == Some(mapping.peer));
+    let error = match remote {
+        Some(remote) if remote.loading => None,
+        Some(remote) => remote.error.clone(),
+        None if loading => None,
+        None if state.connected_peer != Some(mapping.peer) => {
+            Some("设备未连接；可先移除已有规则，连接后刷新目录。".to_owned())
+        }
+        None => Some("尚未读取对方目录；连接后可选择要不同步的条目。".to_owned()),
+    };
+    let filter = if entries.is_empty() && !mapping.ignored_paths.is_empty() {
+        RemoteFilter::Ignored
+    } else {
+        RemoteFilter::All
+    };
+    let title = mapping_folder(&mapping);
+    let subtitle = format!("{} · {}", title, peer_label(mapping.peer, &state.trusted));
+    state.pending_share_scope = None;
+    window.set_share_scope_confirm_open(false);
+    state.rule_editor = Some(RuleEditor {
+        mode: RuleEditorMode::MappingRules,
+        directory_id: None,
+        mapping_id: Some(mapping.mapping_id),
+        directory_name: String::new(),
+        directory_root: String::new(),
+        directory_published: false,
+        mapping_subtitle: subtitle,
+        entries,
+        rules: mapping.ignored_paths,
+        expanded: HashSet::new(),
+        selection: HashSet::new(),
+        filter,
+        loading,
+        error,
+    });
+    refresh_rule_editor_view(window, state, models);
+}
+
+/// 关闭规则编辑面；不改变已保存规则。
+fn close_rule_editor(window: &MainWindow, state: &mut UiState, models: &Models) {
+    state.rule_editor = None;
+    state.pending_share_scope = None;
+    window.set_share_scope_confirm_open(false);
+    refresh_rule_editor_view(window, state, models);
+}
+
+fn rule_editor_toggle_row(window: &MainWindow, state: &mut UiState, models: &Models, row_id: i32) {
+    if state.syncing || state.previewing {
+        return;
+    }
+    let Ok(index) = usize::try_from(row_id) else {
+        return;
+    };
+    let changed = {
+        let Some(editor) = state.rule_editor.as_mut() else {
+            return;
+        };
+        if editor.loading || editor.error.is_some() && editor.entries.is_empty() {
+            return;
+        }
+        let entries = effective_rule_entries(editor);
+        let Some(entry) = entries.get(index) else {
+            return;
+        };
+        if entry.kind != EntryKind::Dir || entry.rule_only {
+            return;
+        }
+        let path = entry.path.clone();
+        if editor.expanded.remove(&path) {
+            let hidden: Vec<PathBuf> = editor
+                .selection
+                .iter()
+                .filter(|selected| *selected != &path && selected.starts_with(&path))
+                .cloned()
+                .collect();
+            for selected in hidden {
+                editor.selection.remove(&selected);
+            }
+        } else {
+            editor.expanded.insert(path);
+        }
+        true
+    };
+    if changed {
+        refresh_rule_editor_view(window, state, models);
+    }
+}
+
+fn rule_editor_toggle_selection(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+    row_id: i32,
+) {
+    if state.syncing || state.previewing {
+        return;
+    }
+    let Ok(index) = usize::try_from(row_id) else {
+        return;
+    };
+    let changed = {
+        let Some(editor) = state.rule_editor.as_ref() else {
+            return;
+        };
+        if editor.loading {
+            return;
+        }
+        let entries = effective_rule_entries(editor);
+        let Some(entry) = entries.get(index) else {
+            return;
+        };
+        let (ignores, exact) = rule_editor_sets(state, editor);
+        let key = rule_entry_key(entry);
+        let scope = key
+            .as_ref()
+            .map_or(IgnoreScope::None, |key| ignores.scope(key));
+        if !remote_entry_selectable(editor.filter, scope, key.as_ref(), &exact, &ignores) {
+            return;
+        }
+        let path = entry.path.clone();
+        let Some(editor) = state.rule_editor.as_mut() else {
+            return;
+        };
+        if !editor.selection.remove(&path) {
+            editor.selection.insert(path);
+        }
+        true
+    };
+    if changed {
+        refresh_rule_editor_view(window, state, models);
+    }
+}
+
+fn rule_editor_select_all(window: &MainWindow, state: &mut UiState, models: &Models) {
+    if state.syncing || state.previewing {
+        return;
+    }
+    let (all_selected, selectable) = {
+        let Some(editor) = state.rule_editor.as_ref() else {
+            return;
+        };
+        if editor.loading {
+            return;
+        }
+        let entries = effective_rule_entries(editor);
+        let (ignores, exact) = rule_editor_sets(state, editor);
+        let tree = rule_tree_rows(
+            &entries,
+            &editor.expanded,
+            &ignores,
+            &exact,
+            &editor.selection,
+            editor.filter,
+            rule_editor_missing_hint(editor.mode),
+        );
+        let mut selectable = Vec::new();
+        let mut selected_count = 0_usize;
+        for row in &tree.rows {
+            if !row.selectable {
+                continue;
+            }
+            if row.selected {
+                selected_count += 1;
+            }
+            if let Ok(index) = usize::try_from(row.id)
+                && let Some(entry) = entries.get(index)
+            {
+                selectable.push(entry.path.clone());
+            }
+        }
+        (
+            !selectable.is_empty() && selected_count == selectable.len(),
+            selectable,
+        )
+    };
+    let Some(editor) = state.rule_editor.as_mut() else {
+        return;
+    };
+    if all_selected {
+        editor.selection.clear();
+    } else {
+        editor.selection.extend(selectable);
+    }
+    refresh_rule_editor_view(window, state, models);
+}
+
+fn set_rule_editor_filter(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+    filter: RemoteFilter,
+) {
+    let Some(editor) = state.rule_editor.as_mut() else {
+        return;
+    };
+    editor.filter = filter;
+    editor.selection.clear();
+    refresh_rule_editor_view(window, state, models);
+}
+
+fn cancel_preview_for_rule_edit(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+) {
+    if state.preview.is_some() {
+        let _ = host.borrow().send(HostCommand::SyncCancel);
+        clear_preview(window, state, models);
+    }
+}
+
+fn send_share_exclusions(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+    directory_id: i64,
+    paths: Vec<PathBuf>,
+    excluded: bool,
+) {
+    cancel_preview_for_rule_edit(window, host, state, models);
+    if let Some(editor) = state.rule_editor.as_mut() {
+        editor.selection.clear();
+    }
+    refresh_rule_editor_view(window, state, models);
+    if host.borrow().send(HostCommand::SetShareExclusions {
+        directory_id,
+        paths,
+        excluded,
+    }) {
+        window.set_status_error(false);
+        window.set_status_kind(0);
+        window.set_status("正在更新共享范围……".into());
+    } else {
+        show_toast(window, state, "宿主已停止，共享范围未保存", true);
+    }
+}
+
+/// 规则编辑面的提交意图：已发布目录的新增排除会先停在确认框，其余直接下发。
+enum RuleEditRequest {
+    Share {
+        directory_id: i64,
+        paths: Vec<PathBuf>,
+        excluded: bool,
+    },
+    Mapping {
+        mapping_id: MappingId,
+        paths: Vec<PathBuf>,
+        excluded: bool,
+    },
+}
+
+/// 把编辑面当前勾选转成命令意图；已发布目录新增排除只打开确认框并返回 `None`。
+fn stage_rule_editor_apply(
+    window: &MainWindow,
+    state: &mut UiState,
+    excluded: bool,
+) -> Option<RuleEditRequest> {
+    if state.syncing || state.previewing {
+        return None;
+    }
+    let editor = state.rule_editor.as_ref()?;
+    let expected = if excluded {
+        RemoteFilter::All
+    } else {
+        RemoteFilter::Ignored
+    };
+    if editor.filter != expected || editor.loading {
+        return None;
+    }
+    let mode = editor.mode;
+    let directory_id = editor.directory_id;
+    let mapping_id = editor.mapping_id;
+    let directory_published = editor.directory_published;
+    let directory_name = editor.directory_name.clone();
+    let entries = effective_rule_entries(editor);
+    let (ignores, exact) = rule_editor_sets(state, editor);
+    let paths = rule_editor_selected_paths(editor, &entries, &ignores, &exact);
+    if paths.is_empty() {
+        return None;
+    }
+    let paths = if excluded {
+        collapse_selected_paths(paths)
+    } else {
+        paths
+    };
+    match mode {
+        RuleEditorMode::ShareScope => {
+            let directory_id = directory_id?;
+            if excluded && directory_published {
+                let count = i32::try_from(paths.len()).unwrap_or(i32::MAX);
+                window.set_share_scope_confirm_count(count);
+                window.set_share_scope_confirm_name(directory_name.into());
+                window.set_share_scope_confirm_open(true);
+                state.pending_share_scope = Some(PendingShareScope {
+                    directory_id,
+                    paths,
+                });
+                return None;
+            }
+            Some(RuleEditRequest::Share {
+                directory_id,
+                paths,
+                excluded,
+            })
+        }
+        RuleEditorMode::MappingRules => {
+            let mapping_id = mapping_id?;
+            Some(RuleEditRequest::Mapping {
+                mapping_id,
+                paths,
+                excluded,
+            })
+        }
+    }
+}
+
+fn apply_rule_editor_selected(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+    excluded: bool,
+) {
+    let Some(request) = stage_rule_editor_apply(window, state, excluded) else {
+        return;
+    };
+    match request {
+        RuleEditRequest::Share {
+            directory_id,
+            paths,
+            excluded,
+        } => send_share_exclusions(window, host, state, models, directory_id, paths, excluded),
+        RuleEditRequest::Mapping {
+            mapping_id,
+            paths,
+            excluded,
+        } => {
+            cancel_preview_for_rule_edit(window, host, state, models);
+            if let Some(editor) = state.rule_editor.as_mut() {
+                editor.selection.clear();
+            }
+            refresh_rule_editor_view(window, state, models);
+            if host.borrow().send(HostCommand::SetIgnore {
+                mapping_id,
+                paths,
+                ignored: excluded,
+            }) {
+                window.set_status_error(false);
+                window.set_status_kind(0);
+                window.set_status("正在更新不同步规则……".into());
+            } else {
+                show_toast(window, state, "宿主已停止，规则未保存", true);
+            }
+        }
+    }
+}
+
+fn confirm_share_scope_pending(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &mut UiState,
+    models: &Models,
+) {
+    window.set_share_scope_confirm_open(false);
+    let Some(pending) = state.pending_share_scope.take() else {
+        return;
+    };
+    send_share_exclusions(
+        window,
+        host,
+        state,
+        models,
+        pending.directory_id,
+        pending.paths,
+        true,
+    );
+}
+
+fn cancel_share_scope_pending(window: &MainWindow, state: &mut UiState, models: &Models) {
+    state.pending_share_scope = None;
+    window.set_share_scope_confirm_open(false);
+    refresh_rule_editor_view(window, state, models);
 }
 
 /// 目录的状态：未共享 / 已暂停 / 已共享。
@@ -6722,6 +7809,14 @@ fn directory_meta(directory: &DirectoryView) -> String {
         parts.push(format!("{} 个镜像", directory.mirror_count));
     }
     parts.join(" · ")
+}
+
+fn directory_scope_label(directory: &DirectoryView) -> String {
+    if directory.excluded_count == 0 {
+        "共享范围 · 全部共享".to_owned()
+    } else {
+        format!("共享范围 · 不共享 {} 项", directory.excluded_count)
+    }
 }
 
 fn directory_title(directory: &DirectoryView) -> String {
@@ -6779,6 +7874,7 @@ fn directory_rows(directories: &[DirectoryView], selected: Option<i64>) -> Vec<D
             remove_hint: directory_remove_hint(directory).into(),
             selectable: true,
             select_hint: "".into(),
+            scope_label: directory_scope_label(directory).into(),
         })
         .collect()
 }
@@ -6822,6 +7918,7 @@ fn directory_option_rows(
                 remove_hint: "".into(),
                 selectable: hint.is_empty(),
                 select_hint: hint.into(),
+                scope_label: directory_scope_label(directory).into(),
             }
         })
         .collect()
@@ -7436,7 +8533,8 @@ fn default_peer_name() -> String {
 mod tests {
     use super::*;
     use localsync_engine::{
-        ConnectionView, DeletePreviewView, PreviewCounts, RemoteFilesView, TrashStateEntryView,
+        ConnectionView, DeletePreviewView, PreviewCounts, RemoteFilesView, ShareScopeEntryView,
+        ShareScopeView, TrashStateEntryView,
     };
     use slint::Model as _;
     use std::cell::Cell;
@@ -7474,6 +8572,8 @@ mod tests {
             window.set_name_filters(ModelRc::from(Rc::clone(&models.name_filters)));
             window.set_name_filter_chips(ModelRc::from(Rc::clone(&models.name_filter_chips)));
             window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
+            window.set_rule_editor_rows(ModelRc::from(Rc::clone(&models.rule_editor_rows)));
+            window.set_rule_editor_filters(ModelRc::from(Rc::clone(&models.rule_editor_filters)));
             window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
             window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
             window.set_trash(ModelRc::from(Rc::clone(&models.trash)));
@@ -7658,6 +8758,7 @@ mod tests {
             mapping_count,
             mirror_count: 0,
             pending_trash: 0,
+            excluded_count: 0,
         }
     }
 
@@ -8579,6 +9680,7 @@ mod tests {
                 mapping_count: 0,
                 mirror_count: 1,
                 pending_trash: 0,
+                excluded_count: 0,
             },
         ]));
         h.apply(connection_event(0x01, "phone", false));
@@ -9380,6 +10482,7 @@ mod tests {
                 mapping_count: 0,
                 mirror_count: 0,
                 pending_trash: 0,
+                excluded_count: 0,
             },
         ];
         let rows = directory_rows(&dirs, Some(9));
@@ -10042,7 +11145,7 @@ mod tests {
         refresh_remote_view(&h.window, &h.state, &h.models);
         assert_eq!(h.window.get_remote_filter(), 0);
         assert!(
-            h.window.get_remote_summary().contains("已忽略 1 项"),
+            h.window.get_remote_summary().contains("已不同步 1 项"),
             "汇总仍要提示被过滤掉的数量：{}",
             h.window.get_remote_summary()
         );
@@ -10060,7 +11163,7 @@ mod tests {
             .map(|row| row.name.to_string())
             .collect();
         assert_eq!(names, ["docs", "a.txt"]);
-        assert_eq!(h.window.get_remote_empty_text(), "没有已忽略的条目");
+        assert_eq!(h.window.get_remote_empty_text(), "没有已不同步的条目");
 
         // 规则被删除后仍停在“已忽略”视图：列表为空，但过滤入口不能消失，
         // 否则用户无法切回“全部”。
@@ -10068,7 +11171,7 @@ mod tests {
         refresh_remote_view(&h.window, &h.state, &h.models);
         assert_eq!(h.models.remote_files.row_count(), 0);
         assert!(h.window.get_remote_has_entries());
-        assert_eq!(h.window.get_remote_empty_text(), "没有已忽略的条目");
+        assert_eq!(h.window.get_remote_empty_text(), "没有已不同步的条目");
     }
 
     #[test]
@@ -13462,5 +14565,338 @@ mod tests {
         assert_eq!(h.window.get_dialog(), "");
         assert!(!h.state.dialog_pending);
         assert_eq!(h.window.get_toast(), "设备名已保存");
+    }
+    fn path_key(text: &str) -> PathKey {
+        PathBytes::from_utf8(text)
+            .unwrap()
+            .key(localsync_platform::path_style())
+    }
+
+    fn scope_rule(path: &str) -> IgnoredPathView {
+        IgnoredPathView {
+            path: PathBuf::from(path),
+            path_key: path_key(path),
+        }
+    }
+
+    fn scope_entry(path: &str, kind: EntryKind, size: u64) -> ShareScopeEntryView {
+        ShareScopeEntryView {
+            path: PathBuf::from(path),
+            kind,
+            size,
+        }
+    }
+
+    #[test]
+    fn share_scope_editor_reads_rules_filters_and_confirms_published_changes() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let mut directory = share(7, "docs", "D:/sync/docs", false, 1, 1);
+        directory.excluded_count = 2;
+        h.apply(HostEvent::Directories(vec![directory.clone()]));
+        assert!(
+            h.models.directories.row_data(0).unwrap().scope_label == "共享范围 · 不共享 2 项",
+            "目录卡片必须显示共享范围计数"
+        );
+
+        h.state.rule_editor = Some(RuleEditor {
+            mode: RuleEditorMode::ShareScope,
+            directory_id: Some(7),
+            mapping_id: None,
+            directory_name: "docs".to_owned(),
+            directory_root: "D:/sync/docs".to_owned(),
+            directory_published: true,
+            mapping_subtitle: String::new(),
+            entries: Vec::new(),
+            rules: Vec::new(),
+            expanded: HashSet::new(),
+            selection: HashSet::new(),
+            filter: RemoteFilter::All,
+            loading: true,
+            error: None,
+        });
+        refresh_rule_editor_view(&h.window, &h.state, &h.models);
+        assert!(h.window.get_rule_editor_open());
+        assert_eq!(h.window.get_rule_editor_title(), "不共享的内容");
+        assert!(h.window.get_rule_editor_loading());
+
+        h.apply(HostEvent::ShareScope(ShareScopeView {
+            directory_id: 7,
+            entries: vec![
+                scope_entry("cache", EntryKind::Dir, 0),
+                scope_entry("cache/secret.bin", EntryKind::File, 6),
+                scope_entry("keep.txt", EntryKind::File, 4),
+            ],
+            rules: vec![scope_rule("cache")],
+            error: None,
+        }));
+        assert!(!h.window.get_rule_editor_loading());
+        assert_eq!(h.window.get_rule_editor_rules_count(), 1);
+        assert!(h.window.get_rule_editor_has_entries());
+        assert_eq!(
+            h.models.rule_editor_rows.row_data(0).unwrap().name.as_str(),
+            "keep.txt",
+            "全部视图隐藏已不共享的子树"
+        );
+
+        set_rule_editor_filter(&h.window, &mut h.state, &h.models, RemoteFilter::Ignored);
+        assert_eq!(h.window.get_rule_editor_filter(), 1);
+        assert_eq!(h.window.get_rule_editor_action_text(), "恢复共享");
+        let cache_row = h.models.rule_editor_rows.row_data(0).unwrap();
+        assert_eq!(cache_row.name, "cache");
+        assert!(cache_row.selectable, "规则正好落在目录行，可恢复");
+        let cache_id = cache_row.id;
+        rule_editor_toggle_selection(&h.window, &mut h.state, &h.models, cache_id);
+        assert_eq!(h.window.get_rule_editor_selected_count(), 1);
+        assert!(h.window.get_rule_editor_subtitle().contains("已选 1 项"));
+        let restore = stage_rule_editor_apply(&h.window, &mut h.state, false);
+        assert!(matches!(
+            restore,
+            Some(RuleEditRequest::Share { directory_id: 7, ref paths, excluded: false })
+                if paths == &vec![PathBuf::from("cache")]
+        ));
+
+        // 已发布目录新增排除：先弹确认框，不立刻下发；取消后保持规则不变。
+        set_rule_editor_filter(&h.window, &mut h.state, &h.models, RemoteFilter::All);
+        let keep_id = h
+            .models
+            .rule_editor_rows
+            .row_data(0)
+            .expect("全部视图保留 keep.txt")
+            .id;
+        rule_editor_toggle_selection(&h.window, &mut h.state, &h.models, keep_id);
+        assert!(
+            stage_rule_editor_apply(&h.window, &mut h.state, true).is_none(),
+            "已发布目录新增排除必须先确认"
+        );
+        assert!(h.window.get_share_scope_confirm_open());
+        assert_eq!(h.window.get_share_scope_confirm_count(), 1);
+        assert_eq!(h.window.get_share_scope_confirm_name(), "docs");
+        cancel_share_scope_pending(&h.window, &mut h.state, &h.models);
+        assert!(!h.window.get_share_scope_confirm_open());
+        assert!(h.state.pending_share_scope.is_none());
+
+        // 未发布目录新增排除不需要确认，直接形成命令意图。
+        if let Some(editor) = h.state.rule_editor.as_mut() {
+            editor.directory_published = false;
+        }
+        let request = stage_rule_editor_apply(&h.window, &mut h.state, true);
+        assert!(matches!(
+            request,
+            Some(RuleEditRequest::Share { directory_id: 7, ref paths, excluded: true })
+                if paths == &vec![PathBuf::from("keep.txt")]
+        ));
+        assert!(!h.window.get_share_scope_confirm_open());
+
+        // 目录事件刷新共享范围计数与状态。
+        directory.excluded_count = 1;
+        h.window.set_status("正在更新共享范围……".into());
+        h.apply(HostEvent::Directories(vec![directory]));
+        assert_eq!(
+            h.window.get_status(),
+            "共享范围已更新；对端下次检查变化时生效"
+        );
+        assert_eq!(
+            h.models.directories.row_data(0).unwrap().scope_label,
+            "共享范围 · 不共享 1 项"
+        );
+    }
+
+    #[test]
+    fn rule_editor_filter_switch_keeps_toolbar_and_tree_area_height_stable() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.state.rule_editor = Some(RuleEditor {
+            mode: RuleEditorMode::ShareScope,
+            directory_id: Some(7),
+            mapping_id: None,
+            directory_name: "docs".to_owned(),
+            directory_root: "D:/sync/docs".to_owned(),
+            directory_published: false,
+            mapping_subtitle: String::new(),
+            entries: vec![RuleEntry {
+                path: PathBuf::from("keep.txt"),
+                kind: EntryKind::File,
+                size: 4,
+                rule_only: false,
+            }],
+            rules: Vec::new(),
+            expanded: HashSet::new(),
+            selection: HashSet::new(),
+            filter: RemoteFilter::All,
+            loading: false,
+            error: None,
+        });
+        refresh_rule_editor_view(&h.window, &h.state, &h.models);
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+        let all_list = h.window.get_rule_editor_list_height();
+        let all_toolbar = h.window.get_rule_editor_toolbar_height();
+        assert!(all_list > 0.0, "全部视图树区域应有可见高度");
+        assert!(all_toolbar > 0.0, "工具栏应有自然高度");
+
+        // 切到空的“不共享”视图：树容器必须仍占据同一区域，不能把剩余高度
+        // 均摊给标题 / 工具栏造成整块面板重排。
+        set_rule_editor_filter(&h.window, &mut h.state, &h.models, RemoteFilter::Ignored);
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+        assert_eq!(h.models.rule_editor_rows.row_count(), 0);
+        assert_eq!(h.window.get_rule_editor_empty_text(), "没有已不共享的条目");
+        assert!(
+            (h.window.get_rule_editor_toolbar_height() - all_toolbar).abs() < 0.5,
+            "切换空视图不应拉伸工具栏：before={all_toolbar} after={}",
+            h.window.get_rule_editor_toolbar_height()
+        );
+        assert!(
+            (h.window.get_rule_editor_list_height() - all_list).abs() < 0.5,
+            "切换空视图不应改变树区域高度：before={all_list} after={}",
+            h.window.get_rule_editor_list_height()
+        );
+
+        set_rule_editor_filter(&h.window, &mut h.state, &h.models, RemoteFilter::All);
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+        assert_eq!(h.models.rule_editor_rows.row_count(), 1);
+        assert!(
+            (h.window.get_rule_editor_toolbar_height() - all_toolbar).abs() < 0.5,
+            "切回全部视图工具栏高度保持稳定"
+        );
+        assert!(
+            (h.window.get_rule_editor_list_height() - all_list).abs() < 0.5,
+            "切回全部视图树区域高度保持稳定"
+        );
+    }
+
+    #[test]
+    fn mapping_rule_editor_shows_saved_rules_offline_and_name_filter_hits_readonly() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let mut mapping = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        mapping.ignored_paths = vec![scope_rule("docs/old/cache.bin")];
+        let mapping_id = mapping.mapping_id;
+        h.apply(HostEvent::Mappings(vec![mapping]));
+        h.state.selected = Some(mapping_id);
+        h.state.connected_peer = Some(DeviceId::from_bytes([0xab; 32]));
+        h.state.remote = Some(RemoteBrowse {
+            mapping_id: Some(mapping_id),
+            error: Some("设备未连接；连接后可查看对方文件结构。".to_owned()),
+            ..RemoteBrowse::default()
+        });
+
+        open_mapping_rule_editor(&h.window, &mut h.state, &h.models);
+        assert!(h.window.get_rule_editor_open());
+        assert_eq!(h.window.get_rule_editor_mode(), 1);
+        assert_eq!(h.window.get_rule_editor_title(), "不同步的内容");
+        assert!(
+            h.window.get_rule_editor_error() != "",
+            "离线时仍显示原因，但已保存规则必须可管理"
+        );
+        assert_eq!(h.window.get_rule_editor_filter(), 1);
+        let row = h.models.rule_editor_rows.row_data(0).unwrap();
+        assert_eq!(row.name, "docs/old/cache.bin");
+        assert!(row.rule_only);
+        assert_eq!(row.detail, "对方目录中未找到");
+        assert!(row.selectable);
+        let row_id = row.id;
+        rule_editor_toggle_selection(&h.window, &mut h.state, &h.models, row_id);
+        assert_eq!(h.window.get_rule_editor_selected_count(), 1);
+        let request = stage_rule_editor_apply(&h.window, &mut h.state, false);
+        assert!(matches!(
+            request,
+            Some(RuleEditRequest::Mapping { mapping_id: id, ref paths, excluded: false })
+                if id == mapping_id && paths == &vec![PathBuf::from("docs/old/cache.bin")]
+        ));
+
+        // 重新连接后收到清单：实际条目替换失效规则；全局名称过滤命中只读。
+        h.state.name_filters = vec!["Thumbs.db".to_owned()];
+        h.apply(HostEvent::RemoteFiles(RemoteFilesView {
+            mapping_id,
+            entries: vec![
+                RemoteFileView {
+                    path: PathBuf::from("docs"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/old"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("docs/old/cache.bin"),
+                    kind: EntryKind::File,
+                    size: 5,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("nested"),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                },
+                RemoteFileView {
+                    path: PathBuf::from("nested/Thumbs.db"),
+                    kind: EntryKind::File,
+                    size: 3,
+                },
+            ],
+            error: None,
+        }));
+        assert_eq!(h.window.get_rule_editor_error(), "");
+        assert_eq!(h.window.get_rule_editor_subtitle(), "docs · laptop");
+        let row_names: Vec<String> = (0..h.models.rule_editor_rows.row_count())
+            .filter_map(|index| h.models.rule_editor_rows.row_data(index))
+            .map(|row| row.name.to_string())
+            .collect();
+        assert!(
+            !row_names.iter().any(|name| name == "docs/old/cache.bin"),
+            "规则路径在对方目录中存在时不再合成失效行：{row_names:?}"
+        );
+        assert!(
+            row_names.iter().any(|name| name == "nested"),
+            "全局名称过滤命中的祖先应出现在已不同步视图：{row_names:?}"
+        );
+        // 展开 docs → old 后规则行仍可恢复；展开 nested 后 Thumbs.db 只读。
+        let docs = (0..h.models.rule_editor_rows.row_count())
+            .filter_map(|index| h.models.rule_editor_rows.row_data(index))
+            .find(|row| row.name == "docs")
+            .expect("应显示通向规则条目的祖先目录");
+        assert!(!docs.selectable);
+        rule_editor_toggle_row(&h.window, &mut h.state, &h.models, docs.id);
+        let old = (0..h.models.rule_editor_rows.row_count())
+            .filter_map(|index| h.models.rule_editor_rows.row_data(index))
+            .find(|row| row.name == "old")
+            .expect("展开 docs 后应出现 old");
+        rule_editor_toggle_row(&h.window, &mut h.state, &h.models, old.id);
+        let cache = (0..h.models.rule_editor_rows.row_count())
+            .filter_map(|index| h.models.rule_editor_rows.row_data(index))
+            .find(|row| row.name == "cache.bin")
+            .expect("展开 old 后应出现规则行");
+        assert!(cache.selectable, "实际存在的规则行可恢复");
+        let nested = (0..h.models.rule_editor_rows.row_count())
+            .filter_map(|index| h.models.rule_editor_rows.row_data(index))
+            .find(|row| row.name == "nested")
+            .expect("应显示通向名称过滤条目的祖先目录");
+        rule_editor_toggle_row(&h.window, &mut h.state, &h.models, nested.id);
+        let thumbs = (0..h.models.rule_editor_rows.row_count())
+            .filter_map(|index| h.models.rule_editor_rows.row_data(index))
+            .find(|row| row.name == "Thumbs.db")
+            .expect("展开后应出现名称过滤命中行");
+        assert!(thumbs.ignored);
+        assert!(!thumbs.selectable, "全局名称过滤命中不能在本面板恢复");
+        let before = h.window.get_rule_editor_selected_count();
+        rule_editor_toggle_selection(&h.window, &mut h.state, &h.models, thumbs.id);
+        assert_eq!(h.window.get_rule_editor_selected_count(), before);
+
+        show_sized(&h.window, 360.0, 720.0);
+        let _ = h.window.window().take_snapshot();
+        assert!(h.window.get_rule_editor_open());
+        assert!(
+            h.window.get_rule_editor_list_height() > 0.0,
+            "规则编辑面的树列表必须获得可见高度：{}",
+            h.window.get_rule_editor_list_height()
+        );
     }
 }

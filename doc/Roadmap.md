@@ -92,6 +92,12 @@ M0–M7 期间的关键决策见「决策节点」；M1 的 UDP 实测结论见�
 
 **退出标准**：真机与桌面完成一次双向同步；国产 ROM 上可自助排障。
 
+### 功能补充：共享范围与不同步规则（已完成 2026-12-16）
+
+**交付**：源端「我的目录 → 共享范围」按本机目录配置对外不共享的文件 / 文件夹，发布清单剔除命中项并重算摘要 / 代数（`share_exclusions`，schema v10）；接收端每个共享目录详情新增「不同步规则」编辑面，复用 `ignore_rules` / `SetIgnore`，离线仍可查看与恢复已保存规则；源端与接收端共用同一套路径规则树与工具栏布局，移动端全屏、桌面居中浮层。
+
+**验收**：`cargo test -p localsync-store --offline` 覆盖 `share_exclusion::tests`、schema v9→v10 迁移与清空数据；`cargo test -p localsync-engine --test m7_host share_exclusions_filter_published_manifest_and_keep_local_files --offline` 与 `cargo test -p localsync-engine --test m4_scanning share_exclusions_filter_only_published_manifest_not_local_plan --offline` 验证对外清单剔除、本机文件与镜像计划不受影响；`cargo test -p localsync-ui --lib --offline` 覆盖共享范围 / 不同步编辑面断言。真机界面复查待 M8 真机窗口执行。
+
 ### M9 发布准备（S）
 
 **目标**：可安装、合规、可支持。

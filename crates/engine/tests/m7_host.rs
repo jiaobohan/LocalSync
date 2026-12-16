@@ -3687,3 +3687,197 @@ async fn trusted_peer_reconnects_after_clear_data_and_repairs_pairing() {
     let _ = fs::remove_dir_all(&a_data);
     let _ = fs::remove_dir_all(&b_data);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn share_exclusions_filter_published_manifest_and_keep_local_files() {
+    let a_data = temp_dir("scope-data-a");
+    let b_data = temp_dir("scope-data-b");
+    let a_root = temp_dir("scope-root-a");
+    let b_root = temp_dir("scope-root-b");
+
+    fs::create_dir_all(a_root.join("cache")).unwrap();
+    fs::write(a_root.join("keep.txt"), b"keep").unwrap();
+    fs::write(a_root.join("cache/secret.bin"), b"secret").unwrap();
+    fs::write(a_root.join("cache2.txt"), b"prefix sibling").unwrap();
+
+    let mut a = host(&a_data, "scope-a");
+    let mut b = host(&b_data, "scope-b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射与目录", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+    let event = wait_for(&mut a, "本机目录", |event| {
+        matches!(event, HostEvent::Directories(list) if list.iter().any(|directory| directory.root == a_root))
+    })
+    .await;
+    let HostEvent::Directories(list) = event else {
+        unreachable!();
+    };
+    let directory_id = list
+        .into_iter()
+        .find(|directory| directory.root == a_root)
+        .expect("应包含刚创建的目录")
+        .directory_id;
+    let initial = {
+        a.send(HostCommand::BrowseShareScope { directory_id });
+        let event = wait_for(&mut a, "共享范围目录树", |event| {
+            matches!(event, HostEvent::ShareScope(_))
+        })
+        .await;
+        let HostEvent::ShareScope(view) = event else {
+            unreachable!();
+        };
+        assert!(view.error.is_none(), "读取目录失败：{:?}", view.error);
+        assert!(
+            view.entries
+                .iter()
+                .any(|entry| entry.path == Path::new("cache/secret.bin"))
+        );
+        assert!(view.rules.is_empty());
+        view.entries.len()
+    };
+
+    a.send(HostCommand::SetShareExclusions {
+        directory_id,
+        paths: vec![PathBuf::from("cache")],
+        excluded: true,
+    });
+    let event = wait_for(&mut a, "共享排除落库", |event| {
+        matches!(event, HostEvent::ShareExclusions { .. })
+    })
+    .await;
+    let HostEvent::ShareExclusions {
+        directory_id: id,
+        rules,
+    } = event
+    else {
+        unreachable!();
+    };
+    assert_eq!(id, directory_id);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].path, Path::new("cache"));
+    assert_eq!(rules[0].path_key.as_bytes(), b"cache");
+
+    // B 接受映射并浏览：cache 整棵子树都不在对外清单里，但 A 本机文件仍在。
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+    b.send(HostCommand::BrowseMapping { mapping_id });
+    let event = wait_for(
+        &mut b,
+        "浏览排除后的清单",
+        |event| matches!(event, HostEvent::RemoteFiles(view) if view.mapping_id == mapping_id),
+    )
+    .await;
+    let HostEvent::RemoteFiles(view) = event else {
+        unreachable!();
+    };
+    assert!(view.error.is_none());
+    assert!(
+        view.entries
+            .iter()
+            .any(|entry| entry.path == Path::new("keep.txt"))
+    );
+    assert!(
+        view.entries
+            .iter()
+            .any(|entry| entry.path == Path::new("cache2.txt"))
+    );
+    assert!(
+        view.entries
+            .iter()
+            .all(|entry| entry.path != Path::new("cache") && !entry.path.starts_with("cache")),
+        "排除目录不得出现在对外清单：{:?}",
+        view.entries
+    );
+    assert!(
+        a_root.join("cache/secret.bin").exists(),
+        "排除不删除本机文件"
+    );
+
+    // 移除排除后清单恢复包含子树。
+    a.send(HostCommand::SetShareExclusions {
+        directory_id,
+        paths: vec![PathBuf::from("cache")],
+        excluded: false,
+    });
+    wait_for(
+        &mut a,
+        "共享排除移除",
+        |event| matches!(event, HostEvent::ShareExclusions { rules, .. } if rules.is_empty()),
+    )
+    .await;
+    b.send(HostCommand::BrowseMapping { mapping_id });
+    let event = wait_for(
+        &mut b,
+        "浏览恢复后的清单",
+        |event| matches!(event, HostEvent::RemoteFiles(view) if view.mapping_id == mapping_id),
+    )
+    .await;
+    let HostEvent::RemoteFiles(view) = event else {
+        unreachable!();
+    };
+    assert!(
+        view.entries
+            .iter()
+            .any(|entry| entry.path == Path::new("cache/secret.bin")),
+        "移除排除后子树应重新发布"
+    );
+    let after = {
+        a.send(HostCommand::BrowseShareScope { directory_id });
+        let event = wait_for(&mut a, "再次读取共享范围", |event| {
+            matches!(event, HostEvent::ShareScope(_))
+        })
+        .await;
+        let HostEvent::ShareScope(view) = event else {
+            unreachable!();
+        };
+        view.entries.len()
+    };
+    assert_eq!(after, initial);
+
+    b.send(HostCommand::Disconnect);
+    wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}

@@ -8,7 +8,7 @@
 | --- | --- |
 | 引擎 | SQLite 3（`rusqlite` bundled） |
 | PRAGMA | `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`、`temp_store=MEMORY` |
-| schema 版本 | `PRAGMA user_version`，当前 `9`（见「迁移与演进」） |
+| schema 版本 | `PRAGMA user_version`，当前 `10`（见「迁移与演进」） |
 | 表选项 | `STRICT`；需按主键整行读写的表用 `WITHOUT ROWID` |
 | 时间 | Unix 毫秒，`INTEGER`；一律本机时钟，跨设备时钟不参与正确性判定 |
 | 路径 | `BLOB`，原始字节（`OsStr` 字节序列），不做 lossy 转换 |
@@ -239,6 +239,20 @@ CREATE TABLE name_filters (
 
 规则属于本机全部映射（不绑定关系），删除关系不级联；`name_key` 是单个文件名 / 目录名按平台风格归一化后的键（Windows / Android 折叠 ASCII 大小写并去尾随点空格，Debian 保留原始字节），`name` 是界面展示与回传命令的原始 UTF-8 名称（最长 255 字节，不含路径分隔符与控制字符）。匹配任意层级的同名文件 / 目录，目录命中时连带子树；被名称过滤命中的本机内容同样发布在清单里，规则只影响本机计划与校验，不进入清单、不跨设备同步、不改变协议消息。同一归一化键重复添加保持原行（幂等），本机最多 `MAX_NAME_FILTERS` 条；修改后作废当前预演。
 
+### 12. `share_exclusions` — 共享范围排除
+
+```sql
+CREATE TABLE share_exclusions (
+    directory_id INTEGER NOT NULL REFERENCES directories(directory_id) ON DELETE CASCADE,
+    path_key     BLOB    NOT NULL CHECK (length(path_key) > 0),
+    path         BLOB    NOT NULL CHECK (length(path) > 0),
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (directory_id, path_key)
+) STRICT, WITHOUT ROWID;
+```
+
+规则属于**本机目录**（`directories.local_path IS NOT NULL`），随目录删除级联删除，单目录最多 `MAX_SHARE_EXCLUSIONS` 条。`path_key` 是协议归一化键，按 `/` 分段做前缀匹配；排除目录即从对外清单剔除整棵子树；`path` 是本机平台编码的相对路径，仅用于界面展示与回传命令。规则只改变**对外发布的清单**：生成清单时剔除命中条目并重算摘要，代数按发布摘要变化推进；本机完整扫描条目、哈希缓存、回收站与以该目录为目标的镜像计划不受影响。对端只看到剔除后的清单，与“源端不存在”不可区分；严格模式按源端缺失预演并在确认后移入回收站，宽松模式保留本机副本。规则不新增协议消息，同一目录重复添加保持原行（幂等）。
+
 ## 三、事务边界
 
 | 场景 | 事务内容 |
@@ -262,7 +276,8 @@ CREATE TABLE name_filters (
 | 修改本机设置 | 单条 `settings` upsert；握手广播在事务提交成功后进行 |
 | 新增 / 取消忽略规则 | 同一命令按路径逐条 insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废 |
 | 新增 / 删除名称过滤 | 单条 `name_filters` insert（`ON CONFLICT(name_key) DO NOTHING`）/ delete；预演结果在命令处理时作废 |
-| 清理应用数据 | 先按清空回收站规则删除全部待恢复副本及其索引行（单条失败不回滚其余），再在单事务内删除 `sync_log` / `ignore_rules` / `name_filters` / `sync_state` / `mappings` / `grants` / `trash_index` / `hash_cache` / `directories` / `devices` / `settings` 全部行并重置 `sqlite_sequence`；schema 与 `user_version` 不变，不触碰目录中的其他文件 |
+| 新增 / 取消共享排除 | 同一命令按路径逐条 `share_exclusions` insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废；下次扫描按新规则重算发布摘要 / 代数 |
+| 清理应用数据 | 先按清空回收站规则删除全部待恢复副本及其索引行（单条失败不回滚其余），再在单事务内删除 `sync_log` / `ignore_rules` / `share_exclusions` / `name_filters` / `sync_state` / `mappings` / `grants` / `trash_index` / `hash_cache` / `directories` / `devices` / `settings` 全部行并重置 `sqlite_sequence`；schema 与 `user_version` 不变，不触碰目录中的其他文件 |
 
 WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件位于 `<目录>/.localsync/tmp/<mapping_id>/`，不属于数据库；超过 30 天未更新的残留文件在下次拉取时清理。
 
@@ -274,7 +289,7 @@ WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃�
 - `hash_cache` 与 `sync_state` 可重建；`devices`、`directories`、`grants`、`mappings`、`trash_index` 必须保留；
 - 迁移只按路径原始字节归并；`engine` 启动后以 `platform::root_key` 做归一化查找，必要时合并大小写 / 尾随分隔符变体。
 
-当前 `user_version = 9`。v1 → v9 的逐版变更、升级脚本与升级测试都在 `crates/store/src/schema.rs` 与其测试中；本文档只维护当前 schema、迁移规则与必须保留的表，不维护版本日志。
+当前 `user_version = 10`。v1 → v10 的逐版变更、升级脚本与升级测试都在 `crates/store/src/schema.rs` 与其测试中；本文档只维护当前 schema、迁移规则与必须保留的表，不维护版本日志。
 
 ## 五、归属与边界
 

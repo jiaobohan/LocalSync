@@ -27,16 +27,18 @@ pub struct LocalSnapshot {
     pub directory_id: i64,
     /// 推进后的代数。
     pub generation: u64,
-    /// 规范摘要。
+    /// 对外发布清单的规范摘要（应用共享排除后）。
     pub digest: Digest,
-    /// 条目（按路径字节升序，已剔除碰撞键）。
+    /// 本机完整扫描条目（按路径字节升序，已剔除碰撞键）；本机镜像计划使用。
     pub entries: Arc<Vec<ManifestEntry>>,
-    /// 归一化键 → 条目下标，服务端按 `FileOpen.path` 定位用。
+    /// 对外发布的清单条目（应用共享范围排除后）；清单服务与 `FileOpen` 查找使用。
+    pub published_entries: Arc<Vec<ManifestEntry>>,
+    /// 发布清单的归一化键 → 条目下标，服务端按 `FileOpen.path` 定位用。
     pub(crate) index: HashMap<PathKey, usize>,
-    /// 折叠碰撞键：同一键下有多条路径。清单保留这些条目（对端据此判碰撞），
+    /// 发布清单的折叠碰撞键：同一键下有多条路径。清单保留这些条目（对端据此判碰撞），
     /// 但本机不能按歧义键提供文件：`FileOpen` 请求命中时直接拒绝。
     pub(crate) collision_keys: HashSet<PathKey>,
-    /// 文件总字节数。
+    /// 发布清单的文件总字节数。
     pub total_bytes: u64,
     /// 本机视图是否完整。
     pub complete: bool,
@@ -79,7 +81,7 @@ impl LocalSnapshot {
         ManifestHeader {
             generation: self.generation,
             digest: self.digest,
-            entry_count: u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
+            entry_count: u64::try_from(self.published_entries.len()).unwrap_or(u64::MAX),
             total_bytes: self.total_bytes,
         }
     }
@@ -146,7 +148,7 @@ impl ManifestSource for LocalManifestSource {
     fn stream(&self, mapping: &MappingRecord) -> Option<Box<dyn ManifestStream + Send>> {
         let snapshot = self.snapshot(mapping.local_directory_id?)?;
         Some(Box::new(SnapshotStream::new(
-            Arc::clone(&snapshot.entries),
+            Arc::clone(&snapshot.published_entries),
             snapshot.header(),
         )))
     }
@@ -212,11 +214,13 @@ mod tests {
             .enumerate()
             .map(|(position, entry)| (entry.path.key(PathStyle::Insensitive), position))
             .collect();
+        let entries = Arc::new(entries);
         LocalSnapshot {
             directory_id: 1,
             generation: 1,
             digest: Digest::from_bytes([0; 32]),
-            entries: Arc::new(entries),
+            entries: Arc::clone(&entries),
+            published_entries: entries,
             index,
             collision_keys,
             total_bytes: 0,

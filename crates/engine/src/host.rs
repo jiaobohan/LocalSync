@@ -25,7 +25,7 @@ use std::{
 
 use localsync_diff::{CompareMode, ConflictChoice};
 use localsync_discovery::Discovery;
-use localsync_fs::{restore_available, trash_exists};
+use localsync_fs::{ScanOptions, restore_available, scan, trash_exists};
 use localsync_identity::Identity;
 use localsync_pairing::{
     AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, ShortCode,
@@ -231,6 +231,20 @@ pub enum HostCommand {
         /// `true` 新增规则，`false` 删除同键规则。
         ignored: bool,
     },
+    /// 只读列举本机目录条目与共享排除规则，供「共享范围」选择器使用。
+    BrowseShareScope {
+        /// 本机目录。
+        directory_id: i64,
+    },
+    /// 为本机目录批量新增 / 取消共享范围排除。规则随对外清单发布而生效。
+    SetShareExclusions {
+        /// 本机目录。
+        directory_id: i64,
+        /// 相对目录根的路径（可混合文件与目录）。
+        paths: Vec<PathBuf>,
+        /// `true` 设为不共享，`false` 恢复共享。
+        excluded: bool,
+    },
     /// 新增全局名称过滤：同步时忽略名称相同的文件 / 目录，对所有映射生效。
     AddNameFilter {
         /// 文件名（单个路径段）。
@@ -371,6 +385,8 @@ pub struct DirectoryView {
     pub mirror_count: usize,
     /// 本目录待恢复的回收站条目数。
     pub pending_trash: usize,
+    /// 本目录的共享范围排除规则数。
+    pub excluded_count: usize,
 }
 
 /// 对方共享目录的一条清单条目（只读浏览）。
@@ -392,6 +408,30 @@ pub struct RemoteFilesView {
     /// 条目；按路径排列，展示层的树形结构由边界层组织。
     pub entries: Vec<RemoteFileView>,
     /// 读取失败原因；成功时为 `None`。
+    pub error: Option<String>,
+}
+
+/// 本机目录的一条条目（共享范围选择器）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareScopeEntryView {
+    /// 相对目录根的路径。
+    pub path: PathBuf,
+    /// 文件或目录。
+    pub kind: EntryKind,
+    /// 文件字节数；目录为 0。
+    pub size: u64,
+}
+
+/// 本机目录的共享范围视图：目录树与当前排除规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareScopeView {
+    /// 本机目录。
+    pub directory_id: i64,
+    /// 条目；按路径排列，展示层的树形结构由边界层组织。
+    pub entries: Vec<ShareScopeEntryView>,
+    /// 当前共享排除规则。
+    pub rules: Vec<IgnoredPathView>,
+    /// 读取失败 / 不完整原因；可读取条目仍可能返回。
     pub error: Option<String>,
 }
 
@@ -772,6 +812,15 @@ pub enum HostEvent {
     Directories(Vec<DirectoryView>),
     /// 本机全局名称过滤列表变化；只影响本机同步计划与校验。
     NameFilters(Vec<String>),
+    /// 本机目录共享范围（目录树与排除规则）。
+    ShareScope(ShareScopeView),
+    /// 本机目录共享排除规则变化（保存命令返回）。
+    ShareExclusions {
+        /// 本机目录。
+        directory_id: i64,
+        /// 当前规则。
+        rules: Vec<IgnoredPathView>,
+    },
     /// 对方共享目录的只读清单；失败时 `entries` 为空并带 `error`。
     RemoteFiles(RemoteFilesView),
     /// 预演完成。
@@ -1680,6 +1729,56 @@ impl Host {
                     self.error(&error);
                 }
             }
+            HostCommand::BrowseShareScope { directory_id } => {
+                let view = share_scope_view(&self.engine, directory_id);
+                self.emit(HostEvent::ShareScope(view));
+            }
+            HostCommand::SetShareExclusions {
+                directory_id,
+                paths,
+                excluded,
+            } => {
+                // 共享范围改变会改变对外清单；已预演的结果立即作废。
+                self.cancel_prepared_for_directory(directory_id);
+                let mut first_error = None;
+                let now = self.engine.now_ms();
+                for path in &paths {
+                    let result = (|| -> Result<()> {
+                        if path.as_os_str().is_empty() {
+                            return Err(EngineError::Protocol("共享范围路径不能为空".to_owned()));
+                        }
+                        let bytes = platform::encode_relative_path(path)?;
+                        let key = bytes.key(platform::path_style());
+                        if excluded {
+                            let encoded = platform::encode_path(path)?;
+                            self.engine.add_share_exclusion(
+                                directory_id,
+                                key.as_bytes(),
+                                &encoded,
+                                now,
+                            )?;
+                        } else {
+                            self.engine
+                                .remove_share_exclusion(directory_id, key.as_bytes())?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                }
+                self.emit_directories();
+                let rules = share_exclusions_views(&self.engine, directory_id);
+                self.emit(HostEvent::ShareExclusions {
+                    directory_id,
+                    rules,
+                });
+                if let Some(error) = first_error {
+                    self.error(&error);
+                }
+            }
             HostCommand::AddNameFilter { name } => match self.engine.add_name_filter(&name) {
                 Ok(_) => {
                     self.cancel_prepared_any();
@@ -1787,6 +1886,19 @@ impl Host {
             .ok()
             .flatten()
             .is_some_and(|record| record.share_id == Some(share_id))
+    }
+
+    fn cancel_prepared_for_directory(&mut self, directory_id: i64) {
+        let belongs = self.prepared.as_ref().is_some_and(|prepared| {
+            self.engine
+                .mapping(prepared.mapping_id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.local_directory_id == Some(directory_id))
+        });
+        if belongs && let Some(prepared) = self.prepared.take() {
+            self.engine.cancel_sync(&prepared);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3642,6 +3754,93 @@ fn ignored_path_views(engine: &Engine, mapping_id: MappingId) -> Vec<IgnoredPath
         .collect()
 }
 
+fn share_exclusions_views(engine: &Engine, directory_id: i64) -> Vec<IgnoredPathView> {
+    engine
+        .share_exclusions(directory_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|rule| {
+            let path = platform::decode_path(&rule.path).ok()?;
+            Some(IgnoredPathView {
+                path,
+                path_key: PathKey::from_bytes(rule.path_key),
+            })
+        })
+        .collect()
+}
+
+/// 本机目录的共享范围视图：枚举目录条目（只读元数据，不算哈希）并带当前规则。
+fn share_scope_view(engine: &Engine, directory_id: i64) -> ShareScopeView {
+    let rules = share_exclusions_views(engine, directory_id);
+    let directory = match engine.store().directory(directory_id) {
+        Ok(Some(directory)) => directory,
+        Ok(None) => {
+            return ShareScopeView {
+                directory_id,
+                entries: Vec::new(),
+                rules,
+                error: Some("目录不存在".to_owned()),
+            };
+        }
+        Err(error) => {
+            return ShareScopeView {
+                directory_id,
+                entries: Vec::new(),
+                rules,
+                error: Some(error.to_string()),
+            };
+        }
+    };
+    let Some(local_path) = directory.local_path else {
+        return ShareScopeView {
+            directory_id,
+            entries: Vec::new(),
+            rules,
+            error: Some("只能为「我的目录」设置共享范围".to_owned()),
+        };
+    };
+    let root = match platform::root_from_bytes(&local_path) {
+        Ok(root) => root,
+        Err(error) => {
+            return ShareScopeView {
+                directory_id,
+                entries: Vec::new(),
+                rules,
+                error: Some(error.to_string()),
+            };
+        }
+    };
+    let mut options = ScanOptions::new(platform::path_style());
+    options.metadata_only = true;
+    match scan(&root, &options, None) {
+        Ok(report) => ShareScopeView {
+            directory_id,
+            entries: report
+                .entries
+                .iter()
+                .map(|entry| ShareScopeEntryView {
+                    path: decode_or_label(&entry.path),
+                    kind: entry.kind,
+                    size: entry.size,
+                })
+                .collect(),
+            rules,
+            error: (!report.complete).then(|| {
+                format!(
+                    "部分目录或文件无法读取（{} 项），仅列出可读取条目",
+                    report.issues.len()
+                )
+            }),
+        },
+        Err(error) => ShareScopeView {
+            directory_id,
+            entries: Vec::new(),
+            rules,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
 fn mapping_name(record: &localsync_store::MappingRecord, shares: &HashMap<i64, String>) -> String {
     if !record.name.is_empty() {
         return record.name.clone();
@@ -3712,6 +3911,10 @@ fn directory_views(engine: &Engine) -> Vec<DirectoryView> {
                     .store()
                     .pending_trash_ids(Some(directory_id))
                     .map(|ids| ids.len())
+                    .unwrap_or(0),
+                excluded_count: engine
+                    .share_exclusions(directory_id)
+                    .map(|rules| rules.len())
                     .unwrap_or(0),
             }
         })

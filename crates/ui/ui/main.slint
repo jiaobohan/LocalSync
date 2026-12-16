@@ -52,6 +52,7 @@ export struct MappingRow {
     state: string,
     tech: string,
     selected: bool,
+    ignored-count: int,
 }
 
 export struct DirectoryRow {
@@ -68,6 +69,7 @@ export struct DirectoryRow {
     remove-hint: string,
     selectable: bool,
     select-hint: string,
+    scope-label: string,
 }
 
 export struct NameFilterRow {
@@ -734,6 +736,8 @@ export struct RemoteFileRow {
     // 当前过滤器下可被选择：已忽略视图只允许规则正好落在本行、
     // 且没有被祖先规则覆盖的行；其余行勾选框禁用。
     selectable: bool,
+    // 由已保存规则补出的失效条目（目录中已不存在或当前离线）。
+    rule-only: bool,
 }
 
 // 本机身份明细：固定标签宽度，保证桌面 / 移动端数值列对齐。
@@ -1652,6 +1656,31 @@ export component MainWindow inherits Window {
     in property <int> remote-selectable-count: 0;
     in property <bool> remote-all-selected: false;
     in property <bool> remote-truncated: false;
+    // 共享范围 / 不同步规则编辑面（源端与接收端共用一套树和操作栏）。
+    in property <[RemoteFileRow]> rule-editor-rows;
+    in property <[string]> rule-editor-filters;
+    in-out property <bool> rule-editor-open: false;
+    in property <int> rule-editor-mode: 0;
+    in property <string> rule-editor-title: "";
+    in property <string> rule-editor-subtitle: "";
+    in property <int> rule-editor-rules-count: 0;
+    in property <bool> rule-editor-loading: false;
+    in property <string> rule-editor-error: "";
+    in property <int> rule-editor-filter: 0;
+    in property <string> rule-editor-action-text: "不共享";
+    in property <string> rule-editor-action-hint: "";
+    in property <string> rule-editor-empty-text: "";
+    in property <bool> rule-editor-has-entries: false;
+    in property <int> rule-editor-selected-count: 0;
+    in property <int> rule-editor-selectable-count: 0;
+    in property <bool> rule-editor-all-selected: false;
+    in property <bool> rule-editor-truncated: false;
+    out property <length> rule-editor-list-height: 0px;
+    out property <length> rule-editor-toolbar-height: 0px;
+    in property <int> selected-ignored-count: 0;
+    in property <bool> share-scope-confirm-open: false;
+    in property <int> share-scope-confirm-count: 0;
+    in property <string> share-scope-confirm-name: "";
     in property <[string]> trusted-names;
     in property <string> selected-mapping: "";
     in property <string> selected-title: "";
@@ -1918,6 +1947,17 @@ export component MainWindow inherits Window {
     callback edit-directory(id: string);
     callback remove-directory(id: string);
     callback toggle-directory-shared(id: string, shared: bool);
+    callback open-share-scope(id: string);
+    callback open-rule-editor();
+    callback close-rule-editor();
+    callback rule-editor-toggle-row(id: int);
+    callback rule-editor-toggle-select(id: int);
+    callback rule-editor-select-all();
+    callback rule-editor-filter-changed(index: int);
+    callback rule-editor-apply-selected();
+    callback rule-editor-restore-selected();
+    callback share-scope-confirm();
+    callback share-scope-cancel();
     callback add-name-filter();
     callback remove-name-filter(name: string);
     callback toggle-name-filters();
@@ -1973,6 +2013,7 @@ export component MainWindow inherits Window {
         root.discovery-open || root.pairing || root.dialog != ""
         || root.conflict-dialog-open || root.delete-dialog-open
         || root.quit-confirm-open || root.picker-open
+        || root.rule-editor-open || root.share-scope-confirm-open
         || (root.mobile && root.trash-detail-id != "")
         || root.trash-delete-open || root.trash-filter-open || root.trash-confirm-open;
     changed overlay-open => {
@@ -2506,6 +2547,12 @@ export component MainWindow inherits Window {
                                                     }
                                                 }
                                             }
+                                            if mapping.ignored-count > 0 : Text {
+                                                text: "不同步 \{mapping.ignored-count} 项";
+                                                font-size: Theme.font-caption;
+                                                color: Theme.warning;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
                                 }
@@ -2935,6 +2982,49 @@ export component MainWindow inherits Window {
                                     }
                                 }
 
+                                // 每个获取的共享目录的本地不同步规则：只影响本机拉取与校验。
+                                // 入口独立于浏览树，规则编辑面与该共享目录一一对应。
+                                Card {
+                                    VerticalBox {
+                                        padding: Theme.space-2;
+                                        spacing: Theme.space-2;
+                                        alignment: start;
+
+                                        HorizontalBox {
+                                            spacing: Theme.space-2;
+                                            cross-axis-alignment: center;
+                                            Icon {
+                                                name: "filter";
+                                                size: 15px;
+                                                color: Theme.accent;
+                                            }
+                                            Text {
+                                                text: "不同步规则";
+                                                font-size: Theme.font-small;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+                                            Badge {
+                                                text: root.selected-ignored-count > 0
+                                                    ? "\{root.selected-ignored-count} 项"
+                                                    : "全部同步";
+                                                tone: root.selected-ignored-count > 0 ? 1 : 0;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            AppButton {
+                                                text: "管理";
+                                                small: true;
+                                                ghost: true;
+                                                enabled: root.mapping-actions-enabled;
+                                                tooltip: "只影响本机从该共享目录的拉取和校验，不改对方目录。";
+                                                accessible-label: "管理该共享目录的不同步规则";
+                                                clicked => { root.open-rule-editor(); }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // 对方共享目录的文件结构：卡片默认折叠，只留标题与汇总；
                                 // 点标题展开后再按目录行逐层展开。只读浏览，不要求已选择
                                 // 本机目录，也不触发扫描或写入。
@@ -3027,7 +3117,7 @@ export component MainWindow inherits Window {
                                                 Segmented {
                                                     height: Theme.control-height-sm;
                                                     horizontal-stretch: 1;
-                                                    options: ["全部", "已忽略"];
+                                                    options: ["全部", "已不同步"];
                                                     current-index: root.remote-filter;
                                                     changed(index) => { root.remote-filter-changed(index); }
                                                 }
@@ -3042,18 +3132,18 @@ export component MainWindow inherits Window {
                                                 }
                                                 // 固定动作位：按过滤器只显示当前语义的一个动作，避免空格和永久禁用按钮。
                                                 if root.remote-filter == 0 : AppButton {
-                                                    text: "忽略";
+                                                    text: "不同步";
                                                     small: true;
                                                     enabled: root.mapping-actions-enabled && root.remote-selected-count > 0;
-                                                    tooltip: "排除在本机同步之外；忽略目录会覆盖整棵子树，对方文件不会被修改。";
-                                                    accessible-label: "忽略选中的文件和文件夹";
+                                                    tooltip: "仅在本机不同步；选择目录会覆盖整棵子树，对方文件不会被修改。";
+                                                    accessible-label: "将选中的文件和文件夹设为不同步";
                                                     clicked => { root.remote-ignore-selected(); }
                                                 }
                                                 if root.remote-filter == 1 : AppButton {
                                                     text: "恢复";
                                                     small: true;
                                                     enabled: root.mapping-actions-enabled && root.remote-selected-count > 0;
-                                                    tooltip: "移除忽略规则并恢复同步；下次预演会重新包含这些条目。";
+                                                    tooltip: "移除不同步规则并恢复同步；下次预演会重新包含这些条目。";
                                                     accessible-label: "恢复选中条目的同步";
                                                     clicked => { root.remote-unignore-selected(); }
                                                 }
@@ -3152,7 +3242,7 @@ export component MainWindow inherits Window {
                                                             width: 64px;
                                                             // 已忽略视图不再重复“已忽略”；只有“全部”视图里
                                                             // 通向规则子树的父目录需要提示“含忽略项”。
-                                                            text: row.contains-ignored && !row.ignored ? "含忽略项" : "";
+                                                            text: row.contains-ignored && !row.ignored ? "含不同步项" : "";
                                                             font-size: Theme.font-caption;
                                                             color: Theme.text-muted;
                                                             horizontal-alignment: right;
@@ -3614,6 +3704,22 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
+                                    }
+
+                                    // 源端共享范围入口：不共享的内容不出现在对外清单中。
+                                    HorizontalBox {
+                                        padding: 0px;
+                                        spacing: Theme.space-2;
+                                        AppButton {
+                                            text: row.scope-label;
+                                            small: true;
+                                            ghost: true;
+                                            enabled: root.mapping-actions-enabled;
+                                            tooltip: "只影响本目录对外共享的内容；不删除本机文件。";
+                                            accessible-label: row.scope-label;
+                                            clicked => { root.open-share-scope(row.id); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
                                     }
 
                                     if root.mobile || root.compact : VerticalBox {
@@ -5266,7 +5372,7 @@ export component MainWindow inherits Window {
                 color: Theme.text;
             }
             Text {
-                text: "已配对设备、我的目录与共享、映射与授权、忽略规则、同步记录、回收站与缓存，并恢复默认设备名。";
+                text: "已配对设备、我的目录与共享、共享范围与不同步规则、映射与授权、名称过滤、同步记录、回收站与缓存，并恢复默认设备名。";
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
@@ -6366,6 +6472,309 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 共享范围 / 不同步规则编辑面：源端与接收端共用同一套树、过滤器与批量动作。
+    if root.rule-editor-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.scrim;
+        TouchArea { width: 100%; height: 100%; }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: root.mobile ? parent.width : min(parent.width - 32px, 600px);
+            height: root.mobile ? parent.height : min(parent.height - 40px, 620px);
+            background: Theme.surface;
+            border-width: root.mobile ? 0px : 1px;
+            border-color: Theme.border;
+            border-radius: root.mobile ? 0px : Theme.radius-lg;
+
+            rule-editor-focus := FocusScope {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape || event.text == Key.Back) {
+                        root.close-rule-editor();
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                VerticalBox {
+                    padding: Theme.dialog-padding;
+                    spacing: Theme.space-2;
+                    height: 100%;
+
+                    HorizontalBox {
+                        spacing: Theme.space-2;
+                        cross-axis-alignment: center;
+                        Icon {
+                            name: "filter";
+                            size: 17px;
+                            color: Theme.accent;
+                        }
+                        Text {
+                            text: root.rule-editor-title;
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Badge {
+                            text: "\{root.rule-editor-rules-count} 条规则";
+                            tone: root.rule-editor-rules-count > 0 ? 1 : 0;
+                        }
+                        IconButton {
+                            icon: "close";
+                            label: "关闭规则编辑";
+                            size: 32px;
+                            clicked => { root.close-rule-editor(); }
+                        }
+                    }
+
+                    Text {
+                        text: root.rule-editor-subtitle;
+                        font-size: Theme.font-small;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                        Tooltip {
+                            VerticalBox {
+                                Text {
+                                    text: root.rule-editor-subtitle;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.rule-editor-loading : Text {
+                        text: "正在读取目录…";
+                        font-size: Theme.font-small;
+                        color: Theme.text-muted;
+                    }
+
+                    if root.rule-editor-error != "" : Text {
+                        text: root.rule-editor-error;
+                        font-size: Theme.font-small;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+
+                    if root.rule-editor-has-entries && !root.rule-editor-loading : HorizontalBox {
+                        spacing: Theme.space-2;
+                        cross-axis-alignment: center;
+                        changed height => { root.rule-editor-toolbar-height = self.height; }
+                        Segmented {
+                            height: Theme.control-height-sm;
+                            horizontal-stretch: 1;
+                            options: root.rule-editor-filters;
+                            current-index: root.rule-editor-filter;
+                            changed(index) => { root.rule-editor-filter-changed(index); }
+                        }
+                        AppButton {
+                            text: root.rule-editor-all-selected ? "清除" : "全选";
+                            small: true;
+                            ghost: true;
+                            min-control-width: 56px;
+                            enabled: root.mapping-actions-enabled && root.rule-editor-selectable-count > 0;
+                            tooltip: root.rule-editor-all-selected ? "清除当前选择" : "全选当前可见且可操作的条目";
+                            accessible-label: root.rule-editor-all-selected ? "清除规则编辑选择" : "全选规则编辑条目";
+                            clicked => { root.rule-editor-select-all(); }
+                        }
+                        AppButton {
+                            text: root.rule-editor-action-text;
+                            small: true;
+                            min-control-width: 80px;
+                            enabled: root.mapping-actions-enabled && root.rule-editor-selected-count > 0;
+                            tooltip: root.rule-editor-action-hint;
+                            accessible-label: root.rule-editor-action-text;
+                            clicked => {
+                                if (root.rule-editor-filter == 0) {
+                                    root.rule-editor-apply-selected();
+                                } else {
+                                    root.rule-editor-restore-selected();
+                                }
+                            }
+                        }
+                    }
+
+                    // 树 / 空态共用唯一可伸展区域：切换过滤器时即使行数变化或为空，
+                    // 其余标题、工具栏与按钮也保持固定高度，不触发整块面板重排抖动。
+                    Rectangle {
+                        width: 100%;
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        background: transparent;
+                        changed height => { root.rule-editor-list-height = self.height; }
+
+                        if !root.rule-editor-loading && root.rule-editor-rows.length == 0
+                            && (root.rule-editor-error == "" || root.rule-editor-has-entries) : Text {
+                            x: 0;
+                            y: 0;
+                            width: 100%;
+                            text: root.rule-editor-empty-text;
+                            font-size: Theme.font-small;
+                            color: Theme.text-muted;
+                        }
+
+                        if !root.rule-editor-loading && root.rule-editor-rows.length > 0 : ListView {
+                            width: 100%;
+                            height: 100%;
+                            for row in root.rule-editor-rows : Rectangle {
+                                height: 30px;
+                                border-radius: Theme.radius-sm;
+                                background: row.selected ? Theme.surface-selected
+                                    : rule-touch.has-hover && row.is-dir ? Theme.surface-hover
+                                    : transparent;
+                                accessible-role: button;
+                                accessible-label: row.name;
+                                accessible-enabled: row.is-dir;
+                                accessible-action-default => {
+                                    if (row.is-dir) { root.rule-editor-toggle-row(row.id); }
+                                }
+
+                                rule-touch := TouchArea {
+                                    enabled: row.is-dir;
+                                    clicked => {
+                                        rule-focus.focus();
+                                        root.rule-editor-toggle-row(row.id);
+                                    }
+                                }
+                                rule-focus := FocusScope {
+                                    x: 0;
+                                    y: 0;
+                                    width: 0;
+                                    height: 0;
+                                    enabled: row.is-dir;
+                                    key-pressed(event) => {
+                                        if (row.is-dir && (event.text == Key.Space || event.text == Key.Return)) {
+                                            root.rule-editor-toggle-row(row.id);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+
+                                HorizontalBox {
+                                    padding-left: Theme.space-1 + row.depth * 14px;
+                                    padding-right: Theme.space-1;
+                                    spacing: Theme.space-1;
+                                    cross-axis-alignment: center;
+
+                                    SelectBox {
+                                        checked: row.selected;
+                                        enabled: root.mapping-actions-enabled && row.selectable;
+                                        label: row.name;
+                                        toggled => { root.rule-editor-toggle-select(row.id); }
+                                    }
+                                    Text {
+                                        width: 12px;
+                                        text: row.is-dir ? (row.expanded ? "▾" : "▸") : "";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    Icon {
+                                        name: row.is-dir ? "folder" : "file";
+                                        size: 14px;
+                                        color: row.ignored ? Theme.warning : row.is-dir ? Theme.text-secondary : Theme.text-muted;
+                                    }
+                                    Text {
+                                        text: row.name;
+                                        font-size: Theme.font-small;
+                                        color: row.ignored ? Theme.text-muted : row.is-dir ? Theme.text : Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        Tooltip {
+                                            VerticalBox {
+                                                Text {
+                                                    text: row.name;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        width: 84px;
+                                        text: row.contains-ignored && !row.ignored
+                                            ? (root.rule-editor-mode == 0 ? "含不共享项" : "含不同步项")
+                                            : "";
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        width: 96px;
+                                        text: row.detail;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.rule-editor-truncated : Text {
+                        text: "仅显示前 5000 项；收起部分目录后再查看。";
+                        font-size: Theme.font-caption;
+                        color: Theme.text-muted;
+                    }
+                }
+            }
+        }
+    }
+
+    // 已发布目录新增共享排除：说明对严格模式对端副本的影响，默认焦点在取消。
+    if root.share-scope-confirm-open : DialogShell {
+        open: true;
+        title: "不再共享选中的 \{root.share-scope-confirm-count} 项？";
+        title-icon: "alert";
+        cancel-default-focus: true;
+        confirm-text: "不共享";
+        cancel-text: "取消";
+        panel-height: 320px;
+        cancel => { root.share-scope-cancel(); }
+        confirm => { root.share-scope-confirm(); }
+
+        VerticalBox {
+            spacing: Theme.space-2;
+            if root.share-scope-confirm-name != "" : Text {
+                text: root.share-scope-confirm-name;
+                font-size: Theme.font-small;
+                font-weight: 600;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "这些项将从共享目录移除，本机文件不受影响。对端下次检查变化时不再看到它们。";
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "若对端使用严格同步，已同步的对应副本会在下次同步时移入回收站；宽松模式不会删除对端副本。";
+                font-size: Theme.font-small;
+                color: Theme.warning;
+                wrap: word-wrap;
             }
         }
     }

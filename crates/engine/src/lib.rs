@@ -42,8 +42,8 @@ pub use host::{
     ConnectionView, DeletePreviewView, DirectoryView, HostCommand, HostConfig, HostEvent,
     HostHandle, HostTarget, IgnoredPathView, KeyProtectionView, MappingView, PeerView,
     PreviewAction, PreviewClass, PreviewCounts, PreviewItemView, ProgressView, RemoteFileView,
-    RemoteFilesView, SyncPreviewView, SyncSummaryView, SyncTerminalView, TrashStateEntryView,
-    TrashStateView, TrashView, TrustedDeviceView,
+    RemoteFilesView, ShareScopeEntryView, ShareScopeView, SyncPreviewView, SyncSummaryView,
+    SyncTerminalView, TrashStateEntryView, TrashStateView, TrashView, TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use localsync_diff::{CompareMode, ConflictChoice, IgnoreRules, IgnoreScope};

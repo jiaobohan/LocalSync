@@ -118,6 +118,10 @@ pub struct ScanOptions {
     pub force_rehash: bool,
     /// 哈希线程数；`0` 表示按 CPU 自动（上限 8）。
     pub hash_threads: usize,
+    /// 只列条目、不读取文件内容计算哈希：仅供界面目录树（如共享范围选择器）使用。
+    ///
+    /// 产物没有可用哈希与摘要，**不得**作为清单发布或差异计划输入。
+    pub metadata_only: bool,
 }
 
 impl ScanOptions {
@@ -129,6 +133,7 @@ impl ScanOptions {
             exclude_root_dirs: vec![OsString::from(EXCLUDED_DIR)],
             force_rehash: false,
             hash_threads: 0,
+            metadata_only: false,
         }
     }
 }
@@ -426,7 +431,11 @@ pub fn scan(
         });
     }
 
-    let (hashed, stats) = fill_hashes(root, options, cache, &mut entries)?;
+    let (hashed, stats) = if options.metadata_only {
+        (Vec::new(), HashStats::default())
+    } else {
+        fill_hashes(root, options, cache, &mut entries)?
+    };
 
     entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
 

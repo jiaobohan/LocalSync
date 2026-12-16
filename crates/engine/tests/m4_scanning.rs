@@ -290,6 +290,70 @@ fn local_plan_uses_scan_snapshot_and_baselines() {
     assert_eq!(plan.summary.remote_only, 0);
 }
 
+#[test]
+fn share_exclusions_filter_only_published_manifest_not_local_plan() {
+    let dir = TempDir::new("share-scope");
+    dir.write("keep.txt", b"keep");
+    dir.write("secret.bin", b"secret");
+
+    let peer = DeviceId::from_bytes([2; 32]);
+    let mut engine = engine_for(peer);
+    let mapping = engine.create_mapping(peer, dir.encoded()).unwrap();
+    let directory_id = engine
+        .mapping(mapping.mapping_id)
+        .unwrap()
+        .unwrap()
+        .local_directory_id
+        .unwrap();
+    let key = localsync_proto::PathBytes::from_utf8("secret.bin")
+        .unwrap()
+        .key(platform::path_style());
+    let encoded = platform::encode_path(Path::new("secret.bin")).unwrap();
+    engine
+        .add_share_exclusion(directory_id, key.as_bytes(), &encoded, 1)
+        .unwrap();
+
+    let snapshot = engine.refresh_local(mapping.mapping_id).unwrap();
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.path.display_lossy() == "secret.bin"),
+        "本机完整扫描条目保留，供镜像目标计划与校验使用"
+    );
+    assert!(
+        snapshot
+            .published_entries
+            .iter()
+            .all(|entry| entry.path.display_lossy() != "secret.bin"),
+        "对外发布清单剔除共享排除条目"
+    );
+    assert_eq!(snapshot.header().entry_count, 1);
+    assert_eq!(snapshot.total_bytes, 4);
+    assert!(
+        snapshot.entry(&key).is_none(),
+        "排除条目不能被服务端按 FileOpen 提供"
+    );
+
+    // 同一目录作为镜像目标时，本机计划仍看到完整条目（严格模式正常判定本机独有）。
+    let remote = vec![localsync_proto::ManifestEntry::file(
+        localsync_proto::PathBytes::from_utf8("keep.txt").unwrap(),
+        4,
+        0,
+        localsync_proto::Digest::from_bytes(*blake3::hash(b"keep").as_bytes()),
+    )];
+    let plan = engine
+        .plan(
+            mapping.mapping_id,
+            &remote,
+            SyncMode::Strict,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+    assert_eq!(plan.summary.same, 1);
+    assert_eq!(plan.summary.trashes, 1, "本机计划不被源端共享排除影响");
+}
+
 /// 折叠碰撞必须保留在清单里并由计划整键跳过：严格模式不能把碰撞键当成
 /// "本机独有"删除（对端镜像同理，源端清单里能看到两条）。
 ///

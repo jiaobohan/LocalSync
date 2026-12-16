@@ -23,7 +23,7 @@ use std::{
 use localsync_diff::{
     Baseline, CompareMode, ConflictChoice, IgnoreRules, MappingPlan, plan_mapping_with_ignores,
 };
-use localsync_fs::{ScanOptions, ScanReport, check_reserved_area, scan};
+use localsync_fs::{ScanOptions, ScanReport, check_reserved_area, digest_entries, scan};
 use localsync_platform::{self as platform, Watcher};
 use localsync_proto::{
     Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
@@ -1041,34 +1041,61 @@ impl Engine {
             });
         }
 
-        let generation = if directory.manifest_digest == Some(report.digest) {
+        // 源端「共享范围」只影响对外发布的清单：本机完整扫描条目仍保留，
+        // 供同一目录作为镜像目标时的本机计划使用；发布清单按共享排除规则过滤。
+        let exclusions = self.share_exclusion_rules(directory_id)?;
+        let entries = Arc::new(report.entries);
+        let (published_entries, published_digest, published_total_bytes, collision_keys) =
+            if exclusions.is_empty() {
+                let collision_keys = report
+                    .collisions
+                    .iter()
+                    .map(|collision| collision.key.clone())
+                    .collect();
+                (
+                    Arc::clone(&entries),
+                    report.digest,
+                    report.total_bytes,
+                    collision_keys,
+                )
+            } else {
+                let filtered: Vec<ManifestEntry> = entries
+                    .iter()
+                    .filter(|entry| !exclusions.is_ignored(&entry.path.key(config.style)))
+                    .cloned()
+                    .collect();
+                let digest = digest_entries(filtered.iter());
+                let total_bytes = filtered
+                    .iter()
+                    .filter(|entry| !entry.is_dir())
+                    .map(|entry| entry.size)
+                    .sum();
+                let collision_keys = Self::duplicate_keys(&filtered, config.style);
+                (Arc::new(filtered), digest, total_bytes, collision_keys)
+            };
+        let generation = if directory.manifest_digest == Some(published_digest) {
             directory.generation
         } else {
             directory.generation.saturating_add(1)
         };
         self.store
-            .set_local_manifest(label, generation, report.digest, self.now_ms())?;
+            .set_local_manifest(label, generation, published_digest, self.now_ms())?;
         self.hit(HookPoint::ScanBeforePublish)?;
 
-        let index = report
-            .entries
+        let index = published_entries
             .iter()
             .enumerate()
             .map(|(position, entry)| (entry.path.key(config.style), position))
             .collect();
-        let collision_keys = report
-            .collisions
-            .iter()
-            .map(|collision| collision.key.clone())
-            .collect();
         let snapshot = LocalSnapshot {
             directory_id,
             generation,
-            digest: report.digest,
-            entries: Arc::new(report.entries),
+            digest: published_digest,
+            entries,
+            published_entries,
             index,
             collision_keys,
-            total_bytes: report.total_bytes,
+            total_bytes: published_total_bytes,
             complete: report.complete,
             collisions: report.collisions.len(),
             hashed: report.hashed.len(),
@@ -1246,6 +1273,46 @@ impl Engine {
         Ok(self.store.ignore_rules(mapping_id)?)
     }
 
+    /// 读取一个本机目录的共享排除规则。
+    pub fn share_exclusions(
+        &self,
+        directory_id: i64,
+    ) -> Result<Vec<localsync_store::ShareExclusionRecord>> {
+        Ok(self.store.share_exclusions(directory_id)?)
+    }
+
+    /// 新增一条共享排除规则；返回是否插入了新行。
+    pub fn add_share_exclusion(
+        &mut self,
+        directory_id: i64,
+        path_key: &[u8],
+        path: &[u8],
+        now_ms: i64,
+    ) -> Result<bool> {
+        let inserted = self
+            .store
+            .add_share_exclusion(directory_id, path_key, path, now_ms)?;
+        self.note_listing_dirty();
+        Ok(inserted)
+    }
+
+    /// 删除一条共享排除规则；返回是否删除了行。
+    pub fn remove_share_exclusion(&mut self, directory_id: i64, path_key: &[u8]) -> Result<bool> {
+        let removed = self.store.remove_share_exclusion(directory_id, path_key)?;
+        self.note_listing_dirty();
+        Ok(removed)
+    }
+
+    /// 共享排除键集（`diff::IgnoreRules` 统一负责分段前缀匹配）。
+    fn share_exclusion_rules(&self, directory_id: i64) -> Result<IgnoreRules> {
+        let rules = self.store.share_exclusions(directory_id)?;
+        Ok(IgnoreRules::new(
+            rules
+                .into_iter()
+                .map(|rule| PathKey::from_bytes(rule.path_key)),
+        ))
+    }
+
     /// 读取本机全局名称过滤规则（所有映射共用）。
     pub fn name_filters(&self) -> Result<Vec<localsync_store::NameFilterRecord>> {
         Ok(self.store.name_filters()?)
@@ -1403,6 +1470,19 @@ impl Engine {
             &ignores,
             |key| choices.get(key).copied().or(default_choice),
         ))
+    }
+
+    /// 发布清单中的折叠碰撞键（同一归一化键出现多条不同路径）。
+    fn duplicate_keys(entries: &[ManifestEntry], style: PathStyle) -> HashSet<PathKey> {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for entry in entries {
+            let key = entry.path.key(style);
+            if !seen.insert(key.clone()) {
+                duplicates.insert(key);
+            }
+        }
+        duplicates
     }
 
     /// 用调用方提供的本机条目生成计划（预演 / 执行使用同一份快照）。

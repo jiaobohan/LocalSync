@@ -261,6 +261,29 @@ fn collision_is_reported_and_entries_are_kept() {
 }
 
 #[test]
+fn metadata_only_lists_entries_without_hashing() {
+    let dir = TempDir::new("metadata-only");
+    dir.write("a.txt", b"alpha");
+    dir.write("docs/b.txt", b"beta");
+
+    let mut list_options = options();
+    list_options.metadata_only = true;
+    let report = scan(dir.path(), &list_options, Some(&MemoryCache::default())).unwrap();
+    assert!(report.complete);
+    assert_eq!(names(&report), ["a.txt", "docs", "docs/b.txt"]);
+    assert!(
+        report
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_dir())
+            .all(|entry| entry.hash.is_none()),
+        "只列目录的扫描不得读取内容哈希"
+    );
+    assert_eq!(report.hashed.len(), 0);
+    assert_eq!(report.stats.computed, 0);
+}
+
+#[test]
 fn empty_file_has_content_hash() {
     let dir = TempDir::new("empty-file");
     dir.write("empty.bin", b"");
