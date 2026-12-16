@@ -231,6 +231,16 @@ pub enum HostCommand {
         /// `true` 新增规则，`false` 删除同键规则。
         ignored: bool,
     },
+    /// 新增全局名称过滤：同步时忽略名称相同的文件 / 目录，对所有映射生效。
+    AddNameFilter {
+        /// 文件名（单个路径段）。
+        name: String,
+    },
+    /// 删除全局名称过滤。
+    RemoveNameFilter {
+        /// 已存在的过滤名称（与 `NameFilters` 下发的一致）。
+        name: String,
+    },
     /// 预演：全扫 + 取清单 + 计划，零用户数据写入。
     SyncPreview {
         /// 映射。
@@ -760,6 +770,8 @@ pub enum HostEvent {
     Mappings(Vec<MappingView>),
     /// 「我的目录」变化；不依赖任何设备或连接。
     Directories(Vec<DirectoryView>),
+    /// 本机全局名称过滤列表变化；只影响本机同步计划与校验。
+    NameFilters(Vec<String>),
     /// 对方共享目录的只读清单；失败时 `entries` 为空并带 `error`。
     RemoteFiles(RemoteFilesView),
     /// 预演完成。
@@ -1181,6 +1193,7 @@ impl Host {
         host.emit_mappings();
         host.emit_trusted();
         host.emit_directories();
+        host.emit_name_filters();
         if let Some(error) = ensure_error {
             host.error(&error);
         }
@@ -1432,6 +1445,7 @@ impl Host {
         self.emit_trusted();
         self.emit_mappings();
         self.emit_directories();
+        self.emit_name_filters();
         self.emit_trash(None);
         self.emit_trash_count();
         self.emit(HostEvent::AppDataCleared {
@@ -1666,6 +1680,20 @@ impl Host {
                     self.error(&error);
                 }
             }
+            HostCommand::AddNameFilter { name } => match self.engine.add_name_filter(&name) {
+                Ok(_) => {
+                    self.cancel_prepared_any();
+                    self.emit_name_filters();
+                }
+                Err(error) => self.error(&error),
+            },
+            HostCommand::RemoveNameFilter { name } => match self.engine.remove_name_filter(&name) {
+                Ok(_) => {
+                    self.cancel_prepared_any();
+                    self.emit_name_filters();
+                }
+                Err(error) => self.error(&error),
+            },
             HostCommand::TrashList { mapping_id } => {
                 // 进入回收站即清理已到期条目：沿用“先删文件、后删索引行”的规则。
                 match self.engine.cleanup_expired_trash_all() {
@@ -1735,6 +1763,12 @@ impl Host {
             failed: summary.failed,
             detail: summary.first_error.as_ref().map(ToString::to_string),
         });
+    }
+
+    fn cancel_prepared_any(&mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            self.engine.cancel_sync(&prepared);
+        }
     }
 
     fn cancel_prepared_for_share(&mut self, share_id: i64) {
@@ -3177,6 +3211,15 @@ impl Host {
 
     fn emit_directories(&self) {
         self.emit(HostEvent::Directories(directory_views(&self.engine)));
+    }
+
+    fn emit_name_filters(&self) {
+        match self.engine.name_filters() {
+            Ok(filters) => self.emit(HostEvent::NameFilters(
+                filters.into_iter().map(|filter| filter.name).collect(),
+            )),
+            Err(error) => self.error(&error),
+        }
     }
 
     /// 本地目录 / 映射变化后同时刷新两个列表。

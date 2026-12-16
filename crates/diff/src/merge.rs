@@ -169,6 +169,7 @@ pub fn plan_mapping_with_ignores(
     let mut keys = BTreeSet::new();
     keys.extend(local_index.keys().cloned());
     keys.extend(remote_index.keys().cloned());
+    let scopes = ignores.scopes(keys.iter());
 
     let mut mapping_plan = MappingPlan::default();
     for key in keys {
@@ -182,7 +183,7 @@ pub fn plan_mapping_with_ignores(
             .iter()
             .chain(remotes.iter())
             .any(|entry| entry.kind == EntryKind::Dir);
-        match ignores.scope(&key) {
+        match scopes.get(&key).copied().unwrap_or(IgnoreScope::None) {
             IgnoreScope::Ignored => continue,
             IgnoreScope::AncestorOfIgnored if contains_dir => continue,
             IgnoreScope::AncestorOfIgnored | IgnoreScope::None => {}
@@ -679,6 +680,64 @@ mod tests {
             plan.items[0].remote.as_ref().unwrap().path.display_lossy(),
             "cache2.bin"
         );
+    }
+
+    #[test]
+    fn global_name_filter_skips_matching_entries_and_keeps_parent_dirs() {
+        let local = [
+            dir("docs"),
+            file("docs/Thumbs.db", 1, 1),
+            file("docs/keep.txt", 2, 2),
+            file("local-only/Thumbs.db", 3, 3),
+        ];
+        let remote = [
+            dir("docs"),
+            file("docs/Thumbs.db", 9, 9),
+            file("docs/keep.txt", 2, 2),
+            file("other/Thumbs.db", 8, 8),
+            file("keep.txt", 4, 4),
+        ];
+        let ignores = IgnoreRules::with_names(
+            [],
+            [PathBytes::from_utf8("Thumbs.db")
+                .unwrap()
+                .key(PathStyle::Insensitive)],
+        );
+        let plan = plan_mapping_with_ignores(
+            &local,
+            &remote,
+            |_| None,
+            PathStyle::Insensitive,
+            SyncMode::Strict,
+            CompareMode::Hash,
+            &ignores,
+            |_| None,
+        );
+        let keys: Vec<String> = plan
+            .items
+            .iter()
+            .map(|item| String::from_utf8_lossy(item.key.as_bytes()).into_owned())
+            .collect();
+        assert!(
+            keys.iter().all(|key| !key.ends_with("thumbs.db")),
+            "同名文件不得进入计划：{keys:?}"
+        );
+        assert!(
+            keys.iter()
+                .all(|key| key != "docs" && key != "local-only" && key != "other"),
+            "包含忽略内容的目录不得整体进入计划：{keys:?}"
+        );
+        assert!(keys.contains(&"docs/keep.txt".to_owned()));
+        assert!(keys.contains(&"keep.txt".to_owned()));
+
+        let effects: Vec<String> = plan
+            .effects()
+            .map(|item| {
+                let entry = item.local.as_ref().or(item.remote.as_ref()).unwrap();
+                entry.path.display_lossy()
+            })
+            .collect();
+        assert_eq!(effects, ["keep.txt"], "只拉取未过滤的源端文件");
     }
 
     #[test]

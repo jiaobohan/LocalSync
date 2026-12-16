@@ -29,7 +29,8 @@ use localsync_proto::{
     Capabilities, ChunkLimits, DeviceId, Digest, Fault, FaultCode, MAX_DETAIL_BYTES, MAX_MAPPINGS,
     MAX_SHARE_NAME_BYTES, ManifestBegin, ManifestChunk, ManifestChunker, ManifestEnd,
     ManifestEntry, ManifestNotModified, ManifestOpen, MappingId, MappingInfo, MappingState,
-    MappingsGet, MappingsListing, Msg, PathKey, PathStyle, PeerName, ShareName, SyncMode,
+    MappingsGet, MappingsListing, Msg, PathBytes, PathKey, PathStyle, PeerName, ShareName,
+    SyncMode,
 };
 use localsync_store::{DirectoryRecord, HashCacheEntry, MappingRecord, ShareRecord, Store};
 use localsync_transport::Session;
@@ -1245,6 +1246,48 @@ impl Engine {
         Ok(self.store.ignore_rules(mapping_id)?)
     }
 
+    /// 读取本机全局名称过滤规则（所有映射共用）。
+    pub fn name_filters(&self) -> Result<Vec<localsync_store::NameFilterRecord>> {
+        Ok(self.store.name_filters()?)
+    }
+
+    /// 新增一条全局名称过滤规则；按平台风格归一化名称并保持重复添加幂等。
+    pub fn add_name_filter(&mut self, name: &str) -> Result<bool> {
+        let key = self.name_filter_key(name)?;
+        let now = self.now_ms();
+        Ok(self.store.add_name_filter(key.as_bytes(), name, now)?)
+    }
+
+    /// 删除一条全局名称过滤规则；返回是否真的删除了行。
+    pub fn remove_name_filter(&mut self, name: &str) -> Result<bool> {
+        let key = self.name_filter_key(name)?;
+        Ok(self.store.remove_name_filter(key.as_bytes())?)
+    }
+
+    fn name_filter_key(&self, name: &str) -> Result<PathKey> {
+        if name.trim().is_empty() {
+            return Err(EngineError::Protocol("过滤名称不能为空".to_owned()));
+        }
+        let bytes = PathBytes::from_utf8(name).map_err(|_| {
+            EngineError::Protocol(
+                "过滤名称只能是单个文件名，不能包含路径分隔符或控制字符".to_owned(),
+            )
+        })?;
+        if bytes.segments().count() != 1 {
+            return Err(EngineError::Protocol(
+                "过滤名称只能是单个文件名，不能包含路径分隔符或控制字符".to_owned(),
+            ));
+        }
+        let style = self.scanning_style().unwrap_or_else(platform::path_style);
+        let key = bytes.key(style);
+        if key.is_empty() {
+            return Err(EngineError::Protocol(
+                "过滤名称规范化后为空，请换一个文件名".to_owned(),
+            ));
+        }
+        Ok(key)
+    }
+
     /// 新增一条忽略规则。路径键与展示路径由边界层派生后传入。
     pub fn add_ignore(
         &mut self,
@@ -1264,13 +1307,17 @@ impl Engine {
         Ok(())
     }
 
-    /// 把持久化规则转成 `diff` 的比较集合。
+    /// 把持久化规则转成 `diff` 的比较集合（关系路径规则 + 本机全局名称过滤）。
     pub(crate) fn ignore_set(&self, mapping_id: MappingId) -> Result<IgnoreRules> {
         let rules = self.store.ignore_rules(mapping_id)?;
-        Ok(IgnoreRules::new(
+        let names = self.store.name_filters()?;
+        Ok(IgnoreRules::with_names(
             rules
                 .into_iter()
                 .map(|rule| PathKey::from_bytes(rule.path_key)),
+            names
+                .into_iter()
+                .map(|filter| PathKey::from_bytes(filter.name_key)),
         ))
     }
 

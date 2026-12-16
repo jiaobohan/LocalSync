@@ -41,8 +41,9 @@ mod generated {
 }
 
 use generated::{
-    ConflictRow, DeleteRow, DirRow, DirectoryRow, MainWindow, MappingRow, PairRequestRow, PeerRow,
-    PreviewRow, RemoteFileRow, SummaryStat, TrashGroupRow, TrashRestoreRow, TrashRow, TrustedRow,
+    ConflictRow, DeleteRow, DirRow, DirectoryRow, MainWindow, MappingRow, NameFilterRow,
+    PairRequestRow, PeerRow, PreviewRow, RemoteFileRow, SummaryStat, TrashGroupRow,
+    TrashRestoreRow, TrashRow, TrustedRow,
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
@@ -152,6 +153,8 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
     window.set_directories(ModelRc::from(Rc::clone(&models.directories)));
     window.set_directory_options(ModelRc::from(Rc::clone(&models.directory_options)));
+    window.set_name_filters(ModelRc::from(Rc::clone(&models.name_filters)));
+    window.set_name_filter_chips(ModelRc::from(Rc::clone(&models.name_filter_chips)));
     window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
     window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
     window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
@@ -208,6 +211,14 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 window.window().size().height as f32 / scale,
             );
             apply_layout_flags(&window, logical_width, logical_height);
+            {
+                let width = name_filter_effective_width(&window);
+                let mut st = state.borrow_mut();
+                if (st.last_name_filter_width - width).abs() > 0.5 {
+                    st.last_name_filter_width = width;
+                    refresh_name_filter_chips(&window, &st, &models);
+                }
+            }
             // Windows 任务栏最小化 / 恢复后，软件渲染器偶尔不会主动重绘；
             // 在可见性或最小化状态切回时显式请求一次，避免恢复后窗口空白。
             let visible = window.window().is_visible();
@@ -384,6 +395,12 @@ struct UiState {
     mappings: Vec<MappingView>,
     /// 我的目录；与连接和映射列表分开，没有配对设备也存在。
     directories: Vec<DirectoryView>,
+    /// 全局名称过滤（同步时忽略同名文件 / 目录）；只影响本机计划与校验。
+    name_filters: Vec<String>,
+    /// 名称过滤标签流是否已展开（展开后显示全部标签，不再限制 3 行）。
+    name_filters_expanded: bool,
+    /// 上次名称过滤卡片的计算宽度；窗口缩放后据此重算标签折叠数。
+    last_name_filter_width: f32,
     connected_peer: Option<DeviceId>,
     /// 当前会话的对端展示名 / 地址，用于对话框关闭后恢复状态行。
     connected_name: Option<String>,
@@ -689,6 +706,8 @@ struct Models {
     mappings: Rc<VecModel<MappingRow>>,
     directories: Rc<VecModel<DirectoryRow>>,
     directory_options: Rc<VecModel<DirectoryRow>>,
+    name_filters: Rc<VecModel<NameFilterRow>>,
+    name_filter_chips: Rc<VecModel<NameFilterRow>>,
     remote_files: Rc<VecModel<RemoteFileRow>>,
     preview: Rc<VecModel<PreviewRow>>,
     trusted_names: Rc<VecModel<SharedString>>,
@@ -711,6 +730,8 @@ impl Models {
             mappings: Rc::new(VecModel::default()),
             directories: Rc::new(VecModel::default()),
             directory_options: Rc::new(VecModel::default()),
+            name_filters: Rc::new(VecModel::default()),
+            name_filter_chips: Rc::new(VecModel::default()),
             remote_files: Rc::new(VecModel::default()),
             preview: Rc::new(VecModel::default()),
             trusted_names: Rc::new(VecModel::default()),
@@ -1360,6 +1381,122 @@ fn wire_callbacks(
             window.set_status("宿主已停止，无法更新共享设置".into());
             window.set_status_error(true);
         }
+    });
+
+    // 同步过滤：全局名称过滤，修改后作废已预演结果并立即刷新列表。
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let filter_models = models.clone();
+    window.on_add_name_filter(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let input = window.get_name_filter_input();
+        let name = input.trim();
+        if name.is_empty() {
+            window.set_status_error(true);
+            window.set_status_kind(3);
+            window.set_status("请输入要过滤的文件名".into());
+            return;
+        }
+        if !prepare_name_filter_edit(&window, &handle, &shared, &filter_models) {
+            return;
+        }
+        if handle.borrow().send(HostCommand::AddNameFilter {
+            name: name.to_owned(),
+        }) {
+            window.set_name_filter_input("".into());
+            window.set_name_filter_editing(false);
+            refresh_name_filter_chips(&window, &shared.borrow(), &filter_models);
+            window.set_status_error(false);
+            window.set_status_kind(0);
+            window.set_status("正在更新过滤名称……".into());
+        } else {
+            window.set_status_error(true);
+            window.set_status_kind(3);
+            window.set_status("宿主已停止，无法更新过滤名称".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let remove_filter_models = models.clone();
+    window.on_remove_name_filter(move |name| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let name = name.as_str().trim();
+        if name.is_empty() {
+            return;
+        }
+        if !prepare_name_filter_edit(&window, &handle, &shared, &remove_filter_models) {
+            return;
+        }
+        if handle.borrow().send(HostCommand::RemoveNameFilter {
+            name: name.to_owned(),
+        }) {
+            window.set_status_error(false);
+            window.set_status_kind(0);
+            window.set_status("正在更新过滤名称……".into());
+        } else {
+            window.set_status_error(true);
+            window.set_status_kind(3);
+            window.set_status("宿主已停止，无法更新过滤名称".into());
+        }
+    });
+
+    // 标签流展开 / 收起只改变本机显示，不发送宿主命令。
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let toggle_filter_models = models.clone();
+    window.on_toggle_name_filters(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        toggle_name_filters(&window, &mut shared.borrow_mut(), &toggle_filter_models);
+    });
+
+    // 幽灵标签点开后才进入输入态；Esc 取消，编辑时实时按内容伸缩宽度。
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let start_models = models.clone();
+    window.on_start_name_filter_edit(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !window.get_mapping_actions_enabled() {
+            return;
+        }
+        window.set_name_filter_input("".into());
+        window.set_name_filter_editing(true);
+        refresh_name_filter_chips(&window, &shared.borrow(), &start_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let cancel_models = models.clone();
+    window.on_cancel_name_filter_edit(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        window.set_name_filter_input("".into());
+        window.set_name_filter_editing(false);
+        refresh_name_filter_chips(&window, &shared.borrow(), &cancel_models);
+    });
+
+    let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let edit_models = models.clone();
+    window.on_name_filter_input_edited(move |text| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if window.get_name_filter_input() != text {
+            window.set_name_filter_input(text);
+        }
+        refresh_name_filter_chips(&window, &shared.borrow(), &edit_models);
     });
 
     // 设备详情首次选择本机目录：从「我的目录」选择，不再输入任意路径。
@@ -2462,6 +2599,29 @@ fn display_path(path: &std::path::Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
+/// 名称过滤修改前检查忙碌并作废旧预演；过滤对所有映射生效，任一旧结果都需释放。
+fn prepare_name_filter_edit(
+    window: &MainWindow,
+    host: &Rc<RefCell<HostHandle>>,
+    state: &Rc<RefCell<UiState>>,
+    models: &Models,
+) -> bool {
+    let busy = {
+        let st = state.borrow();
+        st.syncing || st.previewing
+    };
+    if busy {
+        return false;
+    }
+    let has_preview = state.borrow().preview.is_some();
+    if has_preview {
+        let _ = host.borrow().send(HostCommand::SyncCancel);
+        let mut st = state.borrow_mut();
+        clear_preview(window, &mut st, models);
+    }
+    true
+}
+
 #[cfg_attr(all(not(test), not(target_os = "android")), allow(dead_code))]
 fn open_directory_picker(window: &MainWindow, state: &mut UiState, models: &Models) {
     let start = default_picker_start(window);
@@ -2663,6 +2823,16 @@ fn reset_initial_views(window: &MainWindow, state: &mut UiState, models: &Models
     models.mappings.set_vec(Vec::new());
     models.directories.set_vec(Vec::new());
     models.directory_options.set_vec(Vec::new());
+    models.name_filters.set_vec(Vec::new());
+    models.name_filter_chips.set_vec(Vec::new());
+    window.set_name_filter_input("".into());
+    window.set_name_filter_editing(false);
+    window.set_name_filter_input_width(NAME_FILTER_INPUT_MIN_WIDTH);
+    window.set_name_filters_expanded(false);
+    window.set_name_filters_overflow(0);
+    window.set_name_filters_flow_height(0.0);
+    state.name_filters.clear();
+    state.name_filters_expanded = false;
     window.set_mapping_count(0);
     window.set_syncing(false);
     window.set_stopping(false);
@@ -3059,6 +3229,20 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_status("已关闭共享；映射保留，设备将看到授权已撤销".into());
             }
             refresh_views(window, state, models);
+        }
+        HostEvent::NameFilters(list) => {
+            // 编辑列表保持当前展开态（清空时回到默认折叠），避免移除一项就收起全部。
+            state.name_filters_expanded = state.name_filters_expanded && !list.is_empty();
+            state.name_filters = list;
+            if let Some(remote) = state.remote.as_mut() {
+                remote.selection.clear();
+            }
+            if window.get_status() == "正在更新过滤名称……" {
+                window.set_status_kind(1);
+                window.set_status("过滤名称已更新；下次同步时生效".into());
+            }
+            refresh_views(window, state, models);
+            refresh_remote_view(window, state, models);
         }
         HostEvent::RemoteFiles(view) => {
             if state.selected != Some(view.mapping_id) {
@@ -4953,6 +5137,220 @@ fn create_preview_placeholder(window: &MainWindow, state: &mut UiState, models: 
     window.set_previewing(true);
 }
 
+/// 标签尺寸与 `main.slint` 的 `FilterChip` 保持一致：高 28px、间距 6px，
+/// 两段式结构（内容 + ×）固定占位 39px；每个 chip 按名称内容自适应宽度。
+const NAME_FILTER_CHIP_HEIGHT: f32 = 28.0;
+const NAME_FILTER_CHIP_GAP: f32 = 6.0;
+const NAME_FILTER_CHIP_CHROME: f32 = 39.0;
+const NAME_FILTER_CHIP_MIN_WIDTH: f32 = 52.0;
+const NAME_FILTER_CHIP_MAX_WIDTH: f32 = 220.0;
+/// 末尾虚线幽灵 chip 的固定宽度（与 `main.slint` 的 `AddFilterChip` 一致）。
+const NAME_FILTER_ADD_WIDTH: f32 = 80.0;
+const NAME_FILTER_INPUT_MIN_WIDTH: f32 = 96.0;
+const NAME_FILTER_INPUT_MAX_WIDTH: f32 = 240.0;
+const NAME_FILTER_INPUT_CHROME: f32 = 28.0;
+/// 折叠时默认最多显示的行数。
+const NAME_FILTER_MAX_LINES: usize = 3;
+
+/// 估算标签文本宽度（12px 字体，略偏保守，避免正常名称被提前截断）。
+fn name_filter_text_width(name: &str) -> f32 {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                if matches!(ch, 'M' | 'W') {
+                    11.2
+                } else if matches!(ch, 'm' | 'w' | '@' | '%') {
+                    9.6
+                } else if ch.is_ascii_uppercase() {
+                    8.2
+                } else if matches!(
+                    ch,
+                    'i' | 'l' | 'I' | '1' | 't' | 'f' | 'j' | 'r' | '.' | ',' | ':' | ';' | '!'
+                ) {
+                    3.8
+                } else if ch.is_ascii_whitespace() {
+                    3.6
+                } else if ch.is_ascii_digit() {
+                    6.8
+                } else if ch.is_ascii_lowercase() {
+                    6.2
+                } else {
+                    6.0
+                }
+            } else {
+                14.0
+            }
+        })
+        .sum()
+}
+
+fn name_filter_chip_width(name: &str) -> f32 {
+    (name_filter_text_width(name) + NAME_FILTER_CHIP_CHROME)
+        .clamp(NAME_FILTER_CHIP_MIN_WIDTH, NAME_FILTER_CHIP_MAX_WIDTH)
+}
+
+fn name_filter_input_width(text: &str) -> f32 {
+    (name_filter_text_width(text) + NAME_FILTER_INPUT_CHROME)
+        .clamp(NAME_FILTER_INPUT_MIN_WIDTH, NAME_FILTER_INPUT_MAX_WIDTH)
+}
+
+fn sanitize_filter_width(available_width: f32) -> f32 {
+    if available_width.is_finite() && available_width > 1.0 {
+        available_width
+    } else {
+        720.0
+    }
+}
+
+fn name_filter_wrapped_lines(widths: impl IntoIterator<Item = f32>, available: f32) -> usize {
+    let available = sanitize_filter_width(available);
+    let mut lines = 0_usize;
+    let mut used = 0.0_f32;
+    for width in widths {
+        let width = width.min(available);
+        if lines == 0 {
+            lines = 1;
+            used = width;
+            continue;
+        }
+        if used + NAME_FILTER_CHIP_GAP + width > available {
+            lines += 1;
+            used = width;
+        } else {
+            used += NAME_FILTER_CHIP_GAP + width;
+        }
+    }
+    lines.max(1)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct NameFilterMetrics {
+    widths: Vec<f32>,
+    visible: usize,
+    overflow: usize,
+    total_lines: usize,
+    collapsed_lines: usize,
+}
+
+/// 按内容宽度把名称与末尾添加/输入 chip 排成流；折叠最多 3 行并保留末尾槽位。
+fn name_filter_metrics(
+    names: &[String],
+    add_width: f32,
+    available_width: f32,
+) -> NameFilterMetrics {
+    let available = sanitize_filter_width(available_width);
+    let widths: Vec<f32> = names
+        .iter()
+        .map(|name| name_filter_chip_width(name))
+        .collect();
+    let total_lines = name_filter_wrapped_lines(
+        widths.iter().copied().chain(std::iter::once(add_width)),
+        available,
+    );
+    let mut visible = names.len();
+    let mut overflow = 0_usize;
+    let mut collapsed_lines = total_lines;
+    if total_lines > NAME_FILTER_MAX_LINES {
+        visible = 0;
+        collapsed_lines = 0;
+        for count in 0..=names.len() {
+            let lines = name_filter_wrapped_lines(
+                widths[..count]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(add_width)),
+                available,
+            );
+            if lines <= NAME_FILTER_MAX_LINES {
+                visible = count;
+                collapsed_lines = lines;
+            } else {
+                break;
+            }
+        }
+        overflow = names.len() - visible;
+    }
+    NameFilterMetrics {
+        widths,
+        visible,
+        overflow,
+        total_lines,
+        collapsed_lines,
+    }
+}
+
+fn name_filter_flow_height(lines: usize) -> f32 {
+    if lines == 0 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let lines = lines as f32;
+    lines * NAME_FILTER_CHIP_HEIGHT + (lines - 1.0) * NAME_FILTER_CHIP_GAP
+}
+
+fn name_filter_effective_width(window: &MainWindow) -> f32 {
+    let measured = window.get_name_filter_width();
+    if measured.is_finite() && measured > 1.0 {
+        return measured;
+    }
+    // 未切到本机页或尚未完成布局时给稳定回退值；卡片宽度上报后由定时器重算。
+    if window.get_mobile() {
+        304.0
+    } else if window.get_narrow() {
+        520.0
+    } else {
+        720.0
+    }
+}
+
+/// 在默认 3 行折叠与全量展开之间切换；不发送宿主命令。
+fn toggle_name_filters(window: &MainWindow, state: &mut UiState, models: &Models) {
+    if state.name_filters.is_empty() {
+        return;
+    }
+    state.name_filters_expanded = !state.name_filters_expanded;
+    refresh_name_filter_chips(window, state, models);
+}
+
+/// 按当前卡片宽度与展开状态刷新可见标签模型、溢出数与展开标记。
+fn refresh_name_filter_chips(window: &MainWindow, state: &UiState, models: &Models) {
+    let width = name_filter_effective_width(window);
+    let editing = window.get_name_filter_editing();
+    let input_width = name_filter_input_width(window.get_name_filter_input().as_str());
+    window.set_name_filter_input_width(input_width);
+    let add_width = if editing {
+        input_width
+    } else {
+        NAME_FILTER_ADD_WIDTH
+    };
+    let metrics = name_filter_metrics(&state.name_filters, add_width, width);
+    let shown = if state.name_filters_expanded {
+        state.name_filters.len()
+    } else {
+        metrics.visible
+    };
+    let lines = if state.name_filters_expanded {
+        metrics.total_lines
+    } else {
+        metrics.collapsed_lines
+    };
+    models.name_filter_chips.set_vec(
+        state
+            .name_filters
+            .iter()
+            .zip(&metrics.widths)
+            .take(shown)
+            .map(|(name, width)| NameFilterRow {
+                name: name.clone().into(),
+                width: *width,
+            })
+            .collect::<Vec<_>>(),
+    );
+    window.set_name_filters_expanded(state.name_filters_expanded);
+    window.set_name_filters_overflow(i32::try_from(metrics.overflow).unwrap_or(i32::MAX));
+    window.set_name_filters_flow_height(name_filter_flow_height(lines));
+}
+
 /// 刷新所有由宿主事件派生的视图：设备列表、设备详情、公开目录、映射与回收站。
 fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
     models.trusted.set_vec(trusted_rows(state, now_ms()));
@@ -4980,6 +5378,17 @@ fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
     refresh_mapping_models(window, state, models);
     refresh_directories(window, state, models);
     refresh_directory_options(window, state, models);
+    models.name_filters.set_vec(
+        state
+            .name_filters
+            .iter()
+            .map(|name| NameFilterRow {
+                name: name.clone().into(),
+                width: name_filter_chip_width(name),
+            })
+            .collect::<Vec<_>>(),
+    );
+    refresh_name_filter_chips(window, state, models);
     refresh_trash_view(window, state, models);
     window.set_mapping_count(
         i32::try_from(
@@ -5637,21 +6046,20 @@ fn remote_entry_key(path: &Path) -> Option<PathKey> {
         .map(|bytes| bytes.key(localsync_platform::path_style()))
 }
 
-/// 当前映射的忽略规则集；选中映射缺失时返回空集。
+/// 当前映射的忽略规则集 + 全局名称过滤；选中映射缺失时路径规则为空，名称过滤仍生效。
 fn remote_ignore_sets(state: &UiState) -> (IgnoreRules, HashSet<PathKey>) {
-    state
+    let (rules, exact) = state
         .selected
         .and_then(|mapping_id| state.mappings.iter().find(|m| m.mapping_id == mapping_id))
         .map_or_else(
-            || (IgnoreRules::default(), HashSet::new()),
+            || (Vec::new(), HashSet::new()),
             |mapping| {
                 (
-                    IgnoreRules::new(
-                        mapping
-                            .ignored_paths
-                            .iter()
-                            .map(|rule| rule.path_key.clone()),
-                    ),
+                    mapping
+                        .ignored_paths
+                        .iter()
+                        .map(|rule| rule.path_key.clone())
+                        .collect::<Vec<_>>(),
                     mapping
                         .ignored_paths
                         .iter()
@@ -5659,7 +6067,13 @@ fn remote_ignore_sets(state: &UiState) -> (IgnoreRules, HashSet<PathKey>) {
                         .collect(),
                 )
             },
-        )
+        );
+    let names = state.name_filters.iter().filter_map(|name| {
+        localsync_proto::PathBytes::from_utf8(name)
+            .ok()
+            .map(|path| path.key(localsync_platform::path_style()))
+    });
+    (IgnoreRules::with_names(rules, names), exact)
 }
 
 /// 当前过滤器下某行能否进入多选：
@@ -5736,11 +6150,14 @@ fn remote_tree_rows(
         .iter()
         .map(|entry| remote_entry_key(&entry.path))
         .collect();
+    let scope_map = ignores.scopes(keys.iter().filter_map(Option::as_ref));
     let scopes: Vec<IgnoreScope> = keys
         .iter()
         .map(|key| {
             key.as_ref()
-                .map_or(IgnoreScope::None, |key| ignores.scope(key))
+                .and_then(|key| scope_map.get(key))
+                .copied()
+                .unwrap_or(IgnoreScope::None)
         })
         .collect();
 
@@ -7054,6 +7471,8 @@ mod tests {
             window.set_mappings(ModelRc::from(Rc::clone(&models.mappings)));
             window.set_directories(ModelRc::from(Rc::clone(&models.directories)));
             window.set_directory_options(ModelRc::from(Rc::clone(&models.directory_options)));
+            window.set_name_filters(ModelRc::from(Rc::clone(&models.name_filters)));
+            window.set_name_filter_chips(ModelRc::from(Rc::clone(&models.name_filter_chips)));
             window.set_remote_files(ModelRc::from(Rc::clone(&models.remote_files)));
             window.set_preview_items(ModelRc::from(Rc::clone(&models.preview)));
             window.set_trusted_names(ModelRc::from(Rc::clone(&models.trusted_names)));
@@ -9372,6 +9791,206 @@ mod tests {
         assert_eq!(tree.file_count, 3);
         assert_eq!(tree.total_bytes, 6);
         assert_eq!(tree.ignored_count, 1);
+    }
+
+    #[test]
+    fn global_name_filters_are_marked_ignored_in_the_remote_tree() {
+        fn dir(path: &str) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::Dir,
+                size: 0,
+            }
+        }
+        fn file(path: &str, size: u64) -> RemoteFileView {
+            RemoteFileView {
+                path: PathBuf::from(path),
+                kind: EntryKind::File,
+                size,
+            }
+        }
+
+        let entries = vec![
+            dir("docs"),
+            file("docs/keep.txt", 1),
+            file("docs/Thumbs.db", 2),
+        ];
+        let mut state = UiState {
+            name_filters: vec!["thumbs.db".to_owned()],
+            ..UiState::default()
+        };
+        let (ignores, exact) = remote_ignore_sets(&state);
+        assert!(exact.is_empty(), "名称过滤不是关系路径规则");
+        let mut expanded = HashSet::new();
+        expanded.insert(PathBuf::from("docs"));
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
+        assert!(
+            !tree.rows.iter().any(|row| row.name == "Thumbs.db"),
+            "实际大小写变体也应按平台归一化名被过滤"
+        );
+        let docs = tree.rows.iter().find(|row| row.name == "docs").unwrap();
+        assert!(docs.contains_ignored, "父目录提示含被过滤内容");
+        assert!(tree.rows.iter().any(|row| row.name == "keep.txt"));
+
+        let ignored = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::Ignored,
+        );
+        let row = ignored
+            .rows
+            .iter()
+            .find(|row| row.name == "Thumbs.db")
+            .expect("已忽略视图应显示按名称过滤的文件");
+        assert!(row.ignored);
+        assert!(
+            !row.selectable,
+            "名称过滤只能在过滤卡片移除，不能在对方目录里单独恢复"
+        );
+
+        state.name_filters.clear();
+        let (ignores, _) = remote_ignore_sets(&state);
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &HashSet::new(),
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
+        assert!(tree.rows.iter().any(|row| row.name == "Thumbs.db"));
+    }
+
+    #[test]
+    fn local_name_filter_card_updates_from_events_and_clears_with_app_data() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::NameFilters(vec![
+            "Thumbs.db".to_owned(),
+            "desktop.ini".to_owned(),
+        ]));
+        assert_eq!(h.state.name_filters.len(), 2);
+        assert_eq!(h.models.name_filters.row_count(), 2);
+        assert_eq!(
+            h.models.name_filters.row_data(0).unwrap().name.as_str(),
+            "Thumbs.db"
+        );
+        h.window.set_tab(1);
+        show_sized(&h.window, 900.0, 600.0);
+        let _ = h.window.window().take_snapshot();
+        assert!(
+            h.window.get_local_content_height() > 0.0,
+            "过滤卡片应参与本机页布局"
+        );
+
+        // 操作中的状态提示在列表事件到达后收敛为可读结果。
+        h.window.set_status("正在更新过滤名称……".into());
+        h.apply(HostEvent::NameFilters(vec!["Thumbs.db".to_owned()]));
+        assert_eq!(h.models.name_filters.row_count(), 1);
+        assert_eq!(h.window.get_status(), "过滤名称已更新；下次同步时生效");
+        assert_eq!(h.models.name_filter_chips.row_count(), 1);
+        assert_eq!(h.window.get_name_filters_overflow(), 0);
+        assert!(!h.window.get_name_filters_expanded());
+
+        h.apply(HostEvent::AppDataCleared {
+            peer_name: PeerName::new("laptop").unwrap(),
+            trash_failed: 0,
+            trash_error: None,
+        });
+        assert!(h.state.name_filters.is_empty());
+        assert_eq!(h.models.name_filters.row_count(), 0);
+    }
+
+    #[test]
+    fn name_filters_wrap_into_three_lines_with_expand_more_and_collapse() {
+        let names: Vec<String> = (0..20)
+            .map(|index| format!("long-file-name-{index:02}.tmp"))
+            .collect();
+
+        // 纯布局：移动端卡宽 304 下按内容宽度换行，并把末尾幽灵 chip 算入 3 行。
+        let metrics = name_filter_metrics(&names, NAME_FILTER_ADD_WIDTH, 304.0);
+        assert!(
+            metrics.visible > 0 && metrics.visible < names.len(),
+            "移动端卡宽应折叠并保留可见标签：visible={}",
+            metrics.visible
+        );
+        assert_eq!(metrics.visible + metrics.overflow, names.len());
+        assert!(
+            metrics.total_lines > NAME_FILTER_MAX_LINES,
+            "长列表必然溢出 3 行"
+        );
+        assert!(metrics.collapsed_lines <= NAME_FILTER_MAX_LINES);
+        assert_eq!(name_filter_flow_height(1), 28.0);
+        assert_eq!(
+            name_filter_flow_height(NAME_FILTER_MAX_LINES),
+            96.0,
+            "3 行 = 3 × 28px + 2 × 6px，不额外留白"
+        );
+        // 名称按内容自适应宽度，长名称到上限截断并由 Tooltip 显示全名。
+        assert!(name_filter_chip_width("a.tmp") < name_filter_chip_width("a-longer-name.tmp"));
+        assert_eq!(
+            name_filter_chip_width(&"x".repeat(500)),
+            NAME_FILTER_CHIP_MAX_WIDTH
+        );
+        assert_eq!(name_filter_input_width("a"), NAME_FILTER_INPUT_MIN_WIDTH);
+        assert!(name_filter_input_width("long-filter-name.tmp") > name_filter_input_width("a.tmp"));
+        let wide = name_filter_metrics(&names[..2], NAME_FILTER_ADD_WIDTH, 1200.0);
+        assert_eq!((wide.visible, wide.overflow, wide.total_lines), (2, 0, 1));
+
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_tab(1);
+        show_sized(&h.window, 900.0, 700.0);
+        let _ = h.window.window().take_snapshot();
+        h.apply(HostEvent::NameFilters(names.clone()));
+        let _ = h.window.window().take_snapshot();
+        let visible_count = h.models.name_filter_chips.row_count();
+        let first_width = h.models.name_filter_chips.row_data(0).unwrap().width;
+        assert!(first_width > 0.0);
+        let overflow_count = h.window.get_name_filters_overflow();
+        assert!(
+            visible_count > 0 && visible_count < 20,
+            "默认应折叠并保留可见标签：visible={visible_count}"
+        );
+        assert_eq!(visible_count + usize::try_from(overflow_count).unwrap(), 20);
+        assert!(!h.window.get_name_filters_expanded());
+        assert_eq!(
+            h.window.get_name_filters_flow_height(),
+            96.0,
+            "折叠时标签流高度固定在 3 行"
+        );
+        let collapsed_height = h.window.get_local_content_height();
+
+        // 展开后全部标签参与流式换行，页面内容高度随之增加；仍可收起。
+        toggle_name_filters(&h.window, &mut h.state, &h.models);
+        let _ = h.window.window().take_snapshot();
+        assert_eq!(h.models.name_filter_chips.row_count(), 20);
+        assert!(h.window.get_name_filters_expanded());
+        assert!(
+            h.window.get_name_filters_flow_height() > 96.0,
+            "展开后标签流按全量行数增高"
+        );
+        let expanded_height = h.window.get_local_content_height();
+        assert!(
+            expanded_height > collapsed_height,
+            "展开更多后应显示更多标签行：collapsed={collapsed_height} expanded={expanded_height}"
+        );
+        toggle_name_filters(&h.window, &mut h.state, &h.models);
+        let _ = h.window.window().take_snapshot();
+        assert!(!h.window.get_name_filters_expanded());
+        assert_eq!(h.window.get_local_content_height(), collapsed_height);
     }
 
     #[test]

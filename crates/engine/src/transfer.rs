@@ -24,8 +24,8 @@ use std::{
 };
 
 use localsync_diff::{
-    Action, ChangeSide, CompareMode, ConflictChoice, DiffClass, MappingPlan, PlanSummary,
-    PlannedItem,
+    Action, ChangeSide, CompareMode, ConflictChoice, DiffClass, IgnoreScope, MappingPlan,
+    PlanSummary, PlannedItem,
 };
 use localsync_fs::{
     FileSink, FsError, MAX_FILE_BYTES, PullTarget, archive_conflict, cleanup_stale_temps,
@@ -754,10 +754,23 @@ impl Engine {
         // 也不应抬高分母稀释删除比例。
         let style = self.path_style()?;
         let ignores = self.ignore_set(mapping_id)?;
+        let keys: Vec<PathKey> = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.path.key(style))
+            .collect();
+        let scopes = ignores.scopes(keys.iter());
         let total_entries = snapshot
             .entries
             .iter()
-            .filter(|entry| !ignores.scope(&entry.path.key(style)).matches())
+            .zip(&keys)
+            .filter(
+                |(entry, key)| match scopes.get(*key).copied().unwrap_or(IgnoreScope::None) {
+                    IgnoreScope::Ignored => false,
+                    IgnoreScope::AncestorOfIgnored => !entry.is_dir(),
+                    IgnoreScope::None => true,
+                },
+            )
             .count();
         Ok(PreparedSync {
             mapping_id,

@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::{Result, StoreError};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// 建表 DDL。与 `doc/Database.md` 第二节逐表对应。
 const DDL: &str = r#"
@@ -151,6 +151,12 @@ CREATE TABLE ignore_rules (
     path       BLOB    NOT NULL CHECK (length(path) > 0),
     created_at INTEGER NOT NULL,
     PRIMARY KEY (mapping_id, path_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE name_filters (
+    name_key   BLOB    NOT NULL PRIMARY KEY CHECK (length(name_key) > 0),
+    name       TEXT    NOT NULL CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 255),
+    created_at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 "#;
 
@@ -412,21 +418,29 @@ pub(crate) fn migrate(conn: &Connection) -> Result<u32> {
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
             migrate_v7_to_v8(conn)?;
+            migrate_v8_to_v9(conn)?;
             Ok(SCHEMA_VERSION)
         }
         5 => {
             migrate_v5_to_v6(conn)?;
             migrate_v6_to_v7(conn)?;
             migrate_v7_to_v8(conn)?;
+            migrate_v8_to_v9(conn)?;
             Ok(SCHEMA_VERSION)
         }
         6 => {
             migrate_v6_to_v7(conn)?;
             migrate_v7_to_v8(conn)?;
+            migrate_v8_to_v9(conn)?;
             Ok(SCHEMA_VERSION)
         }
         7 => {
             migrate_v7_to_v8(conn)?;
+            migrate_v8_to_v9(conn)?;
+            Ok(SCHEMA_VERSION)
+        }
+        8 => {
+            migrate_v8_to_v9(conn)?;
             Ok(SCHEMA_VERSION)
         }
         version if version > SCHEMA_VERSION => Err(StoreError::SchemaTooNew {
@@ -513,6 +527,23 @@ fn migrate_v7_to_v8(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v8 → v9：新增全局名称过滤表；只增表，不动已有行。
+const V8_TO_V9: &str = r#"
+CREATE TABLE name_filters (
+    name_key   BLOB    NOT NULL PRIMARY KEY CHECK (length(name_key) > 0),
+    name       TEXT    NOT NULL CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 255),
+    created_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+"#;
+
+fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(V8_TO_V9)?;
+    tx.pragma_update(None, "user_version", 9_u32)?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -554,6 +585,7 @@ mod tests {
                 "hash_cache",
                 "ignore_rules",
                 "mappings",
+                "name_filters",
                 "settings",
                 "sync_log",
                 "sync_state",
@@ -704,7 +736,7 @@ mod tests {
         migrate(&conn).unwrap();
         // 模拟 v6 库：没有 settings 表，user_version = 6。
         conn.execute_batch(
-            "DROP TABLE ignore_rules; DROP TABLE settings; PRAGMA user_version = 6;",
+            "DROP TABLE ignore_rules; DROP TABLE name_filters; DROP TABLE settings; PRAGMA user_version = 6;",
         )
         .unwrap();
 
@@ -734,14 +766,39 @@ mod tests {
         let conn = connection();
         migrate(&conn).unwrap();
         // 模拟 v7 库：没有忽略规则表，user_version = 7。
-        conn.execute_batch("DROP TABLE ignore_rules; PRAGMA user_version = 7;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE ignore_rules; DROP TABLE name_filters; PRAGMA user_version = 7;",
+        )
+        .unwrap();
 
         assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM ignore_rules", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0, "v8 只建表，不写入默认规则");
+    }
+
+    #[test]
+    fn v8_database_gains_the_name_filters_table() {
+        let conn = connection();
+        migrate(&conn).unwrap();
+        // 模拟 v8 库：没有名称过滤表，user_version = 8。
+        conn.execute_batch("DROP TABLE name_filters; PRAGMA user_version = 8;")
+            .unwrap();
+
+        assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM name_filters", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "v9 只建表，不写入默认过滤");
+        assert!(
+            conn.execute(
+                "INSERT INTO name_filters (name_key, name, created_at) VALUES (?1, ?2, 0)",
+                rusqlite::params![b"a", "a".repeat(256)],
+            )
+            .is_err(),
+            "名称长度受 255 字节 CHECK 约束"
+        );
     }
 
     #[test]

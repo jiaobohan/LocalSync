@@ -1,18 +1,23 @@
-//! 关系级忽略规则：把指定文件 / 目录及其子树排除在计划之外。
+//! 忽略规则：关系级路径规则与全局名称过滤，把指定文件 / 目录及其子树排除在计划之外。
 //!
-//! 规则只在本机生效，不进入清单、不跨设备同步（协议无变化）。匹配按平台归一化键
+//! 规则只在本机生效，不进入清单、不跨设备同步（协议无变化）。路径规则按平台归一化键
 //! （[`PathKey`]）做**分段前缀**判断：忽略 `cache` 只命中 `cache` / `cache/a.bin`，
-//! 不会命中同级的 `cache2`。
+//! 不会命中同级的 `cache2`。名称过滤按**任一名称段**匹配：过滤 `thumbs.db` 命中任意
+//! 层级的同名文件或目录，目录命中时连带其子树。
 //!
 //! 两种命中必须区分：
 //!
 //! - [`IgnoreScope::Ignored`]：键本身或位于规则子树内，整条条目不参与计划；
 //! - [`IgnoreScope::AncestorOfIgnored`]：键是某条规则的祖先（例如规则是 `build/tmp`，
-//!   键是 `build`）。目录本身仍可能包含未忽略的兄弟项，因此**不能**把这类目录移入
-//!   回收站；计划跳过该键，由子项各自决定动作。
+//!   键是 `build`；或 `build/a.tmp` 命中名称过滤而 `build` 本身未命中）。目录本身
+//!   仍可能包含未忽略的兄弟项，因此**不能**把这类目录移入回收站；计划跳过该键，
+//!   由子项各自决定动作。
 //!
-//! 两个计划用例共用这一份实现（预演与执行都经 `engine` 重新加载规则）；UI 只负责
-//! 展示规则，不自行判定哪些条目会被跳过。
+//! [`IgnoreRules::scopes`] 是同时考虑条目集合与名称祖先的唯一实现。两个计划用例共用
+//! 这一份实现（预演与执行都经 `engine` 重新加载规则）；UI 只负责展示规则，不自行
+//! 判定哪些条目会被跳过。
+
+use std::collections::BTreeMap;
 
 use localsync_proto::PathKey;
 
@@ -48,12 +53,25 @@ impl IgnoreScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoreRules {
     rules: Vec<PathKey>,
+    /// 单段名称键（已按平台风格归一化、排序去重）。
+    names: Vec<PathKey>,
 }
 
 impl IgnoreRules {
-    /// 从规则键构造。空键（非法路径）直接忽略。
+    /// 从路径规则键构造。空键（非法路径）直接忽略。
     #[must_use]
     pub fn new(rules: impl IntoIterator<Item = PathKey>) -> Self {
+        Self::with_names(rules, std::iter::empty())
+    }
+
+    /// 从路径规则与全局名称过滤键构造。
+    ///
+    /// 名称键是单段文件名按平台风格归一化后的键；空键与重复键直接忽略。
+    #[must_use]
+    pub fn with_names(
+        rules: impl IntoIterator<Item = PathKey>,
+        names: impl IntoIterator<Item = PathKey>,
+    ) -> Self {
         let mut keys: Vec<PathKey> = rules.into_iter().filter(|key| !key.is_empty()).collect();
         keys.sort();
         keys.dedup();
@@ -67,24 +85,53 @@ impl IgnoreRules {
             }
             normalized.push(key);
         }
-        Self { rules: normalized }
+        let mut name_keys: Vec<PathKey> = names.into_iter().filter(|key| !key.is_empty()).collect();
+        name_keys.sort();
+        name_keys.dedup();
+        Self {
+            rules: normalized,
+            names: name_keys,
+        }
     }
 
-    /// 规则条数（已去掉被祖先覆盖的冗余项）。
+    /// 规则条数（路径规则已去掉被祖先覆盖的冗余项；名称过滤按名称键计数）。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.rules.len()
+        self.rules.len() + self.names.len()
     }
 
     /// 是否没有规则。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.names.is_empty()
     }
 
-    /// 键与规则集的关系。
+    /// 是否有全局名称过滤。
+    #[must_use]
+    pub fn has_name_rules(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// 键的任一段是否命中名称过滤；目录命中时其后代也随之命中。
+    #[must_use]
+    pub fn name_matches(&self, key: &PathKey) -> bool {
+        if self.names.is_empty() {
+            return false;
+        }
+        key.as_bytes().split(|byte| *byte == b'/').any(|segment| {
+            self.names
+                .binary_search_by(|name| name.as_bytes().cmp(segment))
+                .is_ok()
+        })
+    }
+
+    /// 键与规则集的关系（不检查名称规则对后代目录的祖先影响；需要条目集合时用
+    /// [`Self::scopes`]）。
     #[must_use]
     pub fn scope(&self, key: &PathKey) -> IgnoreScope {
+        if self.name_matches(key) {
+            return IgnoreScope::Ignored;
+        }
         let bytes = key.as_bytes();
         let mut scope = IgnoreScope::None;
         for rule in &self.rules {
@@ -98,6 +145,43 @@ impl IgnoreRules {
             }
         }
         scope
+    }
+
+    /// 一次判定条目集合中每个键的忽略范围。
+    ///
+    /// 除路径规则与名称本身命中外，还把“包含名称过滤后代的祖先目录”标为
+    /// [`IgnoreScope::AncestorOfIgnored`]，避免严格模式移走父目录时连带删掉被
+    /// 过滤内容。调用方对目录类型的 `AncestorOfIgnored` 跳过条目即可。
+    #[must_use]
+    pub fn scopes<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a PathKey>,
+    ) -> BTreeMap<PathKey, IgnoreScope> {
+        let mut scopes = BTreeMap::new();
+        for key in keys {
+            scopes.insert(key.clone(), self.scope(key));
+        }
+        if self.names.is_empty() {
+            return scopes;
+        }
+        let matched: Vec<PathKey> = scopes
+            .iter()
+            .filter(|(key, _)| self.name_matches(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in matched {
+            let mut bytes = key.as_bytes();
+            while let Some(index) = bytes.iter().rposition(|byte| *byte == b'/') {
+                bytes = &bytes[..index];
+                let ancestor = PathKey::from_bytes(bytes.to_vec());
+                if let Some(scope) = scopes.get_mut(&ancestor)
+                    && *scope == IgnoreScope::None
+                {
+                    *scope = IgnoreScope::AncestorOfIgnored;
+                }
+            }
+        }
+        scopes
     }
 
     /// 便利判定：条目是否会被整条跳过。
@@ -175,6 +259,24 @@ mod tests {
         let rules = IgnoreRules::new([key("a"), key("a/b")]);
         assert!(!rules.has_covering_ancestor(&key("a")));
         assert!(rules.has_covering_ancestor(&key("a/b")));
+    }
+
+    #[test]
+    fn name_filter_matches_same_basename_at_any_depth() {
+        let rules = IgnoreRules::with_names([], [key("thumbs.db"), key("cache")]);
+        assert!(rules.is_ignored(&key("thumbs.db")));
+        assert!(rules.is_ignored(&key("nested/thumbs.db")));
+        assert!(
+            rules.is_ignored(&key("a/cache/b.bin")),
+            "同名目录命中整棵子树"
+        );
+        assert!(!rules.is_ignored(&key("thumbs.db2")));
+        assert!(!rules.is_ignored(&key("cache2/a.bin")));
+
+        let scopes = rules.scopes([&key("nested"), &key("nested/thumbs.db"), &key("keep.txt")]);
+        assert_eq!(scopes[&key("nested")], IgnoreScope::AncestorOfIgnored);
+        assert_eq!(scopes[&key("nested/thumbs.db")], IgnoreScope::Ignored);
+        assert_eq!(scopes[&key("keep.txt")], IgnoreScope::None);
     }
 
     #[test]

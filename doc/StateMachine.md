@@ -13,7 +13,7 @@
 | `baseline` | `sync_state`（`doc/Database.md`「基线」） | `Option<Baseline>`：`None` 表示无基线 |
 | `mode` | 映射默认值 / 单次覆盖 | `Loose`（默认）/ `Strict` |
 | `compare` | 本次检查的判等口径 | `Hash`（默认）/ `NameOnly`（界面临时开关，进程内保持、不写基线） |
-| `ignore` | 关系级忽略规则（`ignore_rules`） | 本机关系上的规则集；在分类前按归一化键过滤，不进入清单 |
+| `ignore` | 忽略规则（`ignore_rules` + 全局 `name_filters`） | 本机关系路径规则与本机全局名称过滤；在分类前按归一化键过滤，不进入清单 |
 | `choice` | 用户选择 | 仅冲突时存在：`KeepRemote` / `KeepBoth` / `KeepLocal` |
 
 `Entry` 的比较字段：`kind`、`size`、`hash`、`mtime_ns`。
@@ -65,11 +65,12 @@ same(l, r, NameOnly) = l.kind == r.kind            // 只看路径键与类型�
 
 碰撞条目**保留在清单里**：本机扫描不把同键条目剔除，对端才能在清单交换后把该键判为 `PathCollision`；`FileOpen` 命中碰撞键时直接 `FileAbort`（`PathRejected`），不做“按 key 任取一条”的猜测。
 
-**忽略规则**（`diff::IgnoreRules`，`plan_mapping_with_ignores`）：在碰撞与分类之前按归一化键判断。
+**忽略规则**（`diff::IgnoreRules`，`plan_mapping_with_ignores`）：在碰撞与分类之前按归一化键判断，包含关系级路径前缀规则与全局名称过滤（`IgnoreRules::with_names`）。
 
 - 键等于规则或位于规则子树内（`IgnoreScope::Ignored`）→ 整条跳过，不拉取、不删除、不计入差异；
-- 键是某条规则的严格祖先（`IgnoreScope::AncestorOfIgnored`）且本键是目录 → 也跳过，避免严格模式移走父目录时连带删掉被忽略内容；
-- 前缀必须落在 `/` 分段边界上：规则 `cache` 不命中 `cache2`；
+- 全局名称过滤按平台归一化的单段名称键匹配**任一路径段**：同名文件在任意层级命中，同名目录命中其整棵子树；匹配 `cache` 不命中 `cache2`；
+- 键是某条规则的严格祖先，或包含命中名称过滤的后代（`IgnoreScope::AncestorOfIgnored`），且本键是目录 → 也跳过，避免严格模式移走父目录时连带删掉被忽略内容；该判定由 `IgnoreRules::scopes` 结合当前条目集合一次算出；
+- 前缀必须落在 `/` 分段边界上：路径规则 `cache` 不命中 `cache2`；
 - 规则不改变清单：被忽略的本机条目仍发布给对端，防止对端严格模式误删；规则也不进入协议。
 
 ## 三、动作矩阵（`diff::plan`）
@@ -173,7 +174,7 @@ Idle
 
 **会话内列表刷新**：`MappingsChanged` 是事件，可出现在任何等待响应的位置，接收方不得把它当成响应，只置“对端列表过期”，在自身空闲点（没有未完成请求 / 服务，不在预演或传输中）重新对账并应用完整列表；等待列表期间照常服务对端在途的 `ManifestOpen` / `FileOpen`。刷新不属于同步状态机：不改变 `Prepared`、不写基线、不进 `Execute`；若刷新的列表使当前映射消失，界面发 `SyncCancel` 释放预演与方向租约。细节见 `doc/Protocol.md`「会话内变更通知」。
 
-**一致性校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。忽略规则在读基线 / 分类前应用，命中条目不计入校验差异。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
+**一致性校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。忽略规则（路径规则与全局名称过滤）在读基线 / 分类前应用，命中条目及其被跳过的祖先目录不计入校验差异。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
 
 失败与中断：
 

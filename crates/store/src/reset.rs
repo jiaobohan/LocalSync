@@ -24,6 +24,7 @@ fn clear_tables(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "DELETE FROM sync_log;
          DELETE FROM ignore_rules;
+         DELETE FROM name_filters;
          DELETE FROM sync_state;
          DELETE FROM mappings;
          DELETE FROM grants;
@@ -123,6 +124,7 @@ mod tests {
             )
             .unwrap();
         store.add_ignore_rule(mapping, b"a", b"a", 1).unwrap();
+        store.add_name_filter(b"thumbs.db", "Thumbs.db", 1).unwrap();
         store
             .connection
             .execute(

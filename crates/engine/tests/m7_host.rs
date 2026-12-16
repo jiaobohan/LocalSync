@@ -608,6 +608,182 @@ async fn ignore_rules_skip_a_subtree_and_survive_preview_execute() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn name_filters_skip_same_name_entries_across_all_mappings() {
+    let a_data = temp_dir("name-filter-a");
+    let b_data = temp_dir("name-filter-b");
+    let a_root = temp_dir("name-filter-root-a");
+    let b_root = temp_dir("name-filter-root-b");
+    fs::create_dir_all(a_root.join("nested")).unwrap();
+    fs::create_dir_all(b_root.join("local-only")).unwrap();
+    fs::write(a_root.join("keep.txt"), b"keep").unwrap();
+    fs::write(a_root.join("nested/drop.tmp"), b"remote skip").unwrap();
+    fs::write(b_root.join("local-only/drop.tmp"), b"local skip").unwrap();
+
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    ready(&mut a).await;
+    ready(&mut b).await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Strict,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    // 名称必须是单个文件名：带路径分隔符的输入直接报可读错误，不落库。
+    b.send(HostCommand::AddNameFilter {
+        name: "nested/drop.tmp".to_owned(),
+    });
+    let event = loop {
+        let event = tokio::time::timeout(Duration::from_secs(15), b.next_event())
+            .await
+            .expect("等待非法过滤名称错误超时")
+            .expect("宿主已停止");
+        if matches!(event, HostEvent::Error { .. }) {
+            break event;
+        }
+    };
+    let HostEvent::Error { detail } = event else {
+        unreachable!();
+    };
+    assert!(
+        detail.contains("单个文件名"),
+        "错误应说明过滤名称限制：{detail}"
+    );
+
+    // 过滤只落本机；对所有目录 / 映射生效，重复添加幂等。
+    b.send(HostCommand::AddNameFilter {
+        name: "drop.tmp".to_owned(),
+    });
+    let event = wait_for(&mut b, "添加名称过滤", |event| {
+        matches!(event, HostEvent::NameFilters(list) if list == &vec!["drop.tmp".to_owned()])
+    })
+    .await;
+    let HostEvent::NameFilters(list) = event else {
+        unreachable!();
+    };
+    assert_eq!(list, vec!["drop.tmp".to_owned()]);
+
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Strict,
+        compare: CompareMode::Hash,
+    });
+    let event = wait_for(&mut b, "过滤后的严格预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    let paths: Vec<String> = preview
+        .items
+        .iter()
+        .map(|item| item.path.display().to_string())
+        .collect();
+    assert_eq!(paths, ["keep.txt"], "同名文件与仅含它的父目录都不进入计划");
+    assert_eq!(preview.counts.trashes, 0);
+
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "过滤后的严格执行", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(fs::read(b_root.join("keep.txt")).unwrap(), b"keep");
+    assert!(
+        !b_root.join("nested").exists(),
+        "只含被过滤文件的源端目录不应被创建"
+    );
+    assert_eq!(
+        fs::read(b_root.join("local-only/drop.tmp")).unwrap(),
+        b"local skip",
+        "严格模式不得删除本机同名文件或其父目录"
+    );
+
+    // 删除过滤后恢复为正常差异；重启仍保留/清理由 store 测试覆盖。
+    b.send(HostCommand::RemoveNameFilter {
+        name: "drop.tmp".to_owned(),
+    });
+    wait_for(
+        &mut b,
+        "移除名称过滤",
+        |event| matches!(event, HostEvent::NameFilters(list) if list.is_empty()),
+    )
+    .await;
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Strict,
+        compare: CompareMode::Hash,
+    });
+    let event = wait_for(&mut b, "移除过滤后的预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    let paths: Vec<String> = preview
+        .items
+        .iter()
+        .map(|item| item.path.display().to_string())
+        .collect();
+    assert!(
+        paths.iter().any(|path| path == "nested/drop.tmp"),
+        "移除过滤后源端同名文件应重新进入预演：{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|path| path == "local-only/drop.tmp"),
+        "移除过滤后本机同名文件应重新进入预演：{paths:?}"
+    );
+
+    b.send(HostCommand::Disconnect);
+    let _ = wait_for(&mut b, "B 断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+    let _ = fs::remove_dir_all(&a_root);
+    let _ = fs::remove_dir_all(&b_root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn inbound_side_can_preview_and_execute_over_the_same_session() {
     let a_data = temp_dir("duplex-a");
     let b_data = temp_dir("duplex-b");

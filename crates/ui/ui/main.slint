@@ -70,6 +70,12 @@ export struct DirectoryRow {
     select-hint: string,
 }
 
+export struct NameFilterRow {
+    name: string,
+    // 边界层按名称估算的固定 tag 宽度；显式宽度保证 Flexbox 换行与行数计算一致。
+    width: length,
+}
+
 export struct PreviewRow {
     path: string,
     detail: string,
@@ -1275,6 +1281,270 @@ component PairRequestBar inherits Rectangle {
     }
 }
 
+// 同步过滤标签：小圆角矩形 tag，固定为「内容 + ×」两段式；内容单行截断，
+// 全名走 Tooltip，右侧 × 独立成段且始终可见。
+component FilterChip inherits Rectangle {
+    in property <string> name;
+    in property <bool> enabled: true;
+    callback removed();
+
+    height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: root.hovered ? Theme.border-strong : Theme.border;
+    background: Theme.surface-muted;
+    clip: true;
+    opacity: root.enabled ? 1.0 : 0.72;
+    property <bool> hovered: content-hover.has-hover || close-touch.has-hover;
+
+    HorizontalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        // 左段：名称内容。
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 100%;
+            background: transparent;
+
+            content-hover := TouchArea {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 5px;
+                cross-axis-alignment: center;
+
+                Text {
+                    text: root.name;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    font-size: Theme.font-caption;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+
+                    Tooltip {
+                        Text {
+                            text: root.name;
+                            font-size: Theme.font-small;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                            max-width: 320px;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 右段：× 移除区，与内容之间由细竖线分隔。
+        close := Rectangle {
+            width: 22px;
+            height: 100%;
+            background: close-touch.has-hover ? Theme.surface-hover : transparent;
+
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 14px) / 2;
+                width: 1px;
+                height: 14px;
+                background: Theme.border;
+            }
+
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: "close";
+                size: 10px;
+                stroke-width: 2px;
+                color: close-touch.has-hover ? Theme.text : Theme.text-secondary;
+            }
+
+            close-touch := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    close-focus.focus();
+                    root.removed();
+                }
+            }
+
+            close-focus := FocusScope {
+                x: 0;
+                y: 0;
+                width: 0;
+                height: 0;
+                enabled: root.enabled;
+                key-pressed(event) => {
+                    if (event.text == Key.Space || event.text == Key.Return) {
+                        root.removed();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            accessible-role: button;
+            accessible-label: "移除过滤名称 " + root.name;
+            accessible-enabled: root.enabled;
+            accessible-action-default => { if (root.enabled) { root.removed(); } }
+
+            if close-focus.has-focus && root.enabled : Rectangle {
+                x: 2px;
+                y: 2px;
+                width: root.width - 4px;
+                height: root.height - 4px;
+                border-width: 2px;
+                border-color: Theme.accent;
+                border-radius: root.border-radius;
+                background: transparent;
+            }
+        }
+    }
+}
+
+// 虚线幽灵标签：追加在标签流末尾，点击后切换为输入态。
+component AddFilterChip inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 80px;
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    background: touch.has-hover && root.enabled ? Theme.surface-muted : transparent;
+    opacity: root.enabled ? 1.0 : 0.5;
+    forward-focus: focus;
+
+    accessible-role: button;
+    accessible-label: "添加过滤名称";
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    // 顶部 / 底部虚线（固定 80px 幽灵 chip 的等距短划）
+    Rectangle { x: 2px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 12px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 22px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 32px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 42px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 52px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 62px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 72px; y: 0px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 2px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 12px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 22px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 32px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 42px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 52px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 62px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    Rectangle { x: 72px; y: 27px; width: 6px; height: 1px; background: Theme.border-strong; }
+    // 左 / 右虚线
+    Rectangle { x: 0px; y: 4px; width: 1px; height: 6px; background: Theme.border-strong; }
+    Rectangle { x: 0px; y: 16px; width: 1px; height: 6px; background: Theme.border-strong; }
+    Rectangle { x: 79px; y: 4px; width: 1px; height: 6px; background: Theme.border-strong; }
+    Rectangle { x: 79px; y: 16px; width: 1px; height: 6px; background: Theme.border-strong; }
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+        spacing: 4px;
+        cross-axis-alignment: center;
+
+        Icon {
+            name: "plus";
+            size: 11px;
+            color: touch.has-hover && root.enabled ? Theme.accent : Theme.text-secondary;
+        }
+        Text {
+            text: "添加";
+            font-size: Theme.font-caption;
+            color: touch.has-hover && root.enabled ? Theme.accent : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if focus.has-focus && root.enabled : Rectangle {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: root.border-radius;
+        background: transparent;
+    }
+}
+
+// 标签流末尾的输入态：宽度随输入内容伸缩，Enter 添加，Esc 取消。
+component FilterInputChip inherits Rectangle {
+    in-out property <string> text;
+    in property <length> chip-width: 96px;
+    in property <bool> enabled: true;
+    callback edited(text: string);
+    callback accepted();
+    callback cancelled();
+
+    width: root.chip-width;
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    background: transparent;
+
+    LineEdit {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        text <=> root.text;
+        placeholder-text: "文件名";
+        accessible-label: "要忽略的文件名";
+        enabled: root.enabled;
+        font-size: Theme.font-caption;
+        init => {
+            self.focus();
+            self.select-all();
+        }
+        edited(text) => { root.edited(text); }
+        accepted => { root.accepted(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "LocalSync";
     preferred-width: root.mobile ? 360px : 960px;
@@ -1352,6 +1622,21 @@ export component MainWindow inherits Window {
     in property <[MappingRow]> mappings;
     in property <[DirectoryRow]> directories;
     in property <[DirectoryRow]> directory-options;
+    // 全局名称过滤：同步时忽略名称相同的文件 / 目录。
+    in property <[NameFilterRow]> name-filters;
+    // 当前实际渲染的标签：默认只含前 3 行内可容纳的名称，展开后为全量。
+    in property <[NameFilterRow]> name-filter-chips;
+    in-out property <string> name-filter-input: "";
+    // 输入态只在点开虚线幽灵标签后出现；输入 chip 宽度随内容伸缩。
+    in-out property <bool> name-filter-editing: false;
+    in property <length> name-filter-input-width: 96px;
+    // 标签流默认最多显示 3 行；溢出时显示「展开更多（n）」，展开后可以收起。
+    in property <bool> name-filters-expanded: false;
+    in property <int> name-filters-overflow: 0;
+    // 由边界层按可见标签行数算出的流高度，避免 Flexbox 高度-for-width 留白。
+    in property <length> name-filters-flow-height: 0px;
+    // 过滤卡片内容宽度（逻辑像素），供边界层计算标签换行与折叠数。
+    out property <length> name-filter-width: 0px;
     // 对方共享目录的只读树；卡片默认折叠，点标题展开 / 收起，目录行再按层展开。
     in property <[RemoteFileRow]> remote-files;
     in-out property <bool> remote-open: false;
@@ -1633,6 +1918,12 @@ export component MainWindow inherits Window {
     callback edit-directory(id: string);
     callback remove-directory(id: string);
     callback toggle-directory-shared(id: string, shared: bool);
+    callback add-name-filter();
+    callback remove-name-filter(name: string);
+    callback toggle-name-filters();
+    callback start-name-filter-edit();
+    callback cancel-name-filter-edit();
+    callback name-filter-input-edited(text: string);
     callback open-root-picker();
     callback pick-directory(id: string);
     callback mapping-dialog-confirm();
@@ -3099,6 +3390,115 @@ export component MainWindow inherits Window {
                                     root.mapping-name = "";
                                     root.dialog-error = "";
                                     root.dialog-busy = false;
+                                }
+                            }
+                        }
+                    }
+
+                    // 同步过滤卡片：位于「我的目录」上方，全局按名称忽略，
+                    // 不依赖设备或连接，也不进入协议。标题 / 计数与输入框同一行，
+                    // 标签流使用显式计算高度，避免卡片底部留白。
+                    Card {
+                        vertical-stretch: 0;
+                        filter-card-content := VerticalBox {
+                            padding: Theme.space-3;
+                            spacing: Theme.space-2;
+                            alignment: start;
+                            init => { root.name-filter-width = max(0px, self.width - Theme.space-3 * 2); }
+                            changed width => { root.name-filter-width = max(0px, self.width - Theme.space-3 * 2); }
+
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: Theme.space-2;
+                                cross-axis-alignment: center;
+
+                                Icon {
+                                    name: "filter";
+                                    size: 16px;
+                                    color: Theme.accent;
+                                }
+                                Text {
+                                    text: "同步过滤";
+                                    font-size: Theme.font-body;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                }
+                                Badge {
+                                    text: "\{root.name-filters.length}";
+                                    tone: root.name-filters.length > 0 ? 1 : 0;
+                                }
+                                Text {
+                                    text: "同步时忽略名称相同的文件或文件夹（所有目录生效，仅本机）。";
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+
+                                    Tooltip {
+                                        Text {
+                                            text: "同步时忽略名称相同的文件或文件夹（所有目录生效，仅本机）。";
+                                            font-size: Theme.font-small;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                            max-width: 320px;
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalBox {
+                                padding: 0px;
+                                spacing: Theme.space-2;
+                                alignment: start;
+                                FlexboxLayout {
+                                    width: 100%;
+                                    height: root.name-filters-flow-height;
+                                    spacing-horizontal: 6px;
+                                    spacing-vertical: 6px;
+                                    cross-axis-alignment: center;
+                                    alignment: start;
+                                    for row in root.name-filter-chips : FilterChip {
+                                        width: row.width;
+                                        name: row.name;
+                                        enabled: root.mapping-actions-enabled;
+                                        removed => { root.remove-name-filter(row.name); }
+                                    }
+                                    if root.name-filter-editing : FilterInputChip {
+                                        text <=> root.name-filter-input;
+                                        chip-width: root.name-filter-input-width;
+                                        enabled: root.mapping-actions-enabled;
+                                        edited(text) => { root.name-filter-input-edited(text); }
+                                        accepted => {
+                                            if (root.name-filter-input != "") {
+                                                root.add-name-filter();
+                                            }
+                                        }
+                                        cancelled => { root.cancel-name-filter-edit(); }
+                                    }
+                                    if !root.name-filter-editing : AddFilterChip {
+                                        enabled: root.mapping-actions-enabled;
+                                        clicked => { root.start-name-filter-edit(); }
+                                    }
+                                }
+                                if root.name-filters-overflow > 0 : HorizontalBox {
+                                    padding: 0px;
+                                    spacing: Theme.space-2;
+                                    cross-axis-alignment: center;
+                                    if root.name-filters-expanded : AppButton {
+                                        text: "收起";
+                                        small: true;
+                                        ghost: true;
+                                        clicked => { root.toggle-name-filters(); }
+                                    }
+                                    if !root.name-filters-expanded : AppButton {
+                                        text: "展开更多（\{root.name-filters-overflow}）";
+                                        small: true;
+                                        ghost: true;
+                                        clicked => { root.toggle-name-filters(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
                             }
                         }
