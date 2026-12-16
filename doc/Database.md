@@ -249,6 +249,7 @@ CREATE TABLE ignore_rules (
 | 修改镜像本机目录 | 旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
 | 修改本机设置 | 单条 `settings` upsert；握手广播在事务提交成功后进行 |
 | 新增 / 取消忽略规则 | 同一命令按路径逐条 insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废 |
+| 清理应用数据 | 先按清空回收站规则删除全部待恢复副本及其索引行（单条失败不回滚其余），再在单事务内删除 `sync_log` / `ignore_rules` / `sync_state` / `mappings` / `grants` / `trash_index` / `hash_cache` / `directories` / `devices` / `settings` 全部行并重置 `sqlite_sequence`；schema 与 `user_version` 不变，不触碰目录中的其他文件 |
 
 WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件位于 `<目录>/.localsync/tmp/<mapping_id>/`，不属于数据库；超过 30 天未更新的残留文件在下次拉取时清理。
 

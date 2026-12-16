@@ -1388,6 +1388,29 @@ impl Engine {
         ))
     }
 
+    /// 清理应用数据：清空持久化状态与进程内缓存，保留引擎配置（扫描 / 能力 / 时钟）。
+    ///
+    /// 磁盘目录与回收站副本不在这里处理；调用方负责在清空数据库前按回收站
+    /// 清空规则移除副本，避免目录内容被误删或索引残留。
+    ///
+    /// # Errors
+    ///
+    /// 持久化清理失败时返回错误；内存缓存保持不变，便于调用方报错。
+    pub fn clear_app_data(&mut self) -> Result<()> {
+        self.store.clear_app_data()?;
+        self.peer_manifests.clear();
+        self.watchers.clear();
+        self.sync_leases.clear();
+        self.pipeline_watermark = 0;
+        self.temp_cleanup.clear();
+        if let Some(local) = &self.local {
+            local.clear();
+        }
+        self.clear_listing_flags();
+        self.peer_name_update = None;
+        Ok(())
+    }
+
     /// 为全部已接受映射启动文件监听，返回启动成功的条数。
     ///
     /// 失败（平台不支持 / 不可用）不报错：正确性地板是全扫，监听只是触发器。
@@ -1668,6 +1691,13 @@ impl Engine {
                 }
                 // 流水线拉取的水位事件：不占请求槽，也不是本轮列表的响应。
                 Msg::FileDone(_) | Msg::FileAbort(_) => {}
+                // 对端在已信任会话里要求重新配对（例如本机清空数据后对端仍信任本机）：
+                // 交给宿主比对短码并回确认，不能当成协议错误。
+                Msg::PairConfirm(confirm) => {
+                    return Err(EngineError::PeerPairConfirm {
+                        code_hash: confirm.code_hash,
+                    });
+                }
                 Msg::Fault(fault) => {
                     return Err(EngineError::PeerFault {
                         code: fault.code,
@@ -1740,6 +1770,9 @@ impl Engine {
                 Ok(ServeControl::Continue)
             }
             Msg::Bye(_) => Ok(ServeControl::Closed),
+            Msg::PairConfirm(confirm) => Err(EngineError::PeerPairConfirm {
+                code_hash: confirm.code_hash,
+            }),
             Msg::Fault(fault) => Err(EngineError::PeerFault {
                 code: fault.code,
                 detail: fault.detail,
@@ -1906,6 +1939,11 @@ impl Engine {
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
                 }
+                Msg::PairConfirm(confirm) => {
+                    return Err(EngineError::PeerPairConfirm {
+                        code_hash: confirm.code_hash,
+                    });
+                }
                 Msg::Bye(bye) => {
                     return Err(EngineError::PeerBye { reason: bye.reason });
                 }
@@ -1976,6 +2014,11 @@ impl Engine {
                 }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
+                }
+                Msg::PairConfirm(confirm) => {
+                    return Err(EngineError::PeerPairConfirm {
+                        code_hash: confirm.code_hash,
+                    });
                 }
                 Msg::Bye(bye) => {
                     return Err(EngineError::PeerBye { reason: bye.reason });

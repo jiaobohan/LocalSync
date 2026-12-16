@@ -444,6 +444,11 @@ impl Engine {
                 Msg::Bye(bye) => {
                     return Err(EngineError::PeerBye { reason: bye.reason });
                 }
+                Msg::PairConfirm(confirm) => {
+                    return Err(EngineError::PeerPairConfirm {
+                        code_hash: confirm.code_hash,
+                    });
+                }
                 other => {
                     return Err(EngineError::Protocol(format!(
                         "等待 FileAccept 时收到 {}",
@@ -1542,6 +1547,8 @@ impl Engine {
                         let _ = session.send_message(&Msg::MappingsListing(listing)).await;
                     }
                 }
+                // 配对确认是事件，不在预取清理里处理；留给宿主重新配对流程。
+                Ok(Ok(Msg::PairConfirm(_))) => break,
                 _ => break,
             }
         }

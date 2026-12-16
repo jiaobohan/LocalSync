@@ -276,6 +276,9 @@ pub enum HostCommand {
     },
     /// 导出最近的会话日志（诊断用），结果通过 `LogsExported` 返回。
     ExportLogs,
+    /// 清理应用数据：清空设备、目录、映射、缓存、回收站记录与设置；
+    /// 保留本机设备身份，不删除目录内容。
+    ClearAppData,
     /// 关闭宿主。
     Shutdown,
 }
@@ -810,6 +813,15 @@ pub enum HostEvent {
         /// 说明。
         detail: String,
     },
+    /// 应用数据已清理；设备身份与目录内容保持不变。
+    AppDataCleared {
+        /// 恢复后的默认本机展示名。
+        peer_name: PeerName,
+        /// 未能删除的回收站副本数。
+        trash_failed: usize,
+        /// 第一个回收站副本清理失败原因。
+        trash_error: Option<String>,
+    },
     /// 宿主已停止。
     Shutdown,
 }
@@ -1033,7 +1045,9 @@ struct Host {
     device_id: DeviceId,
     listen: SocketAddr,
     data_dir: PathBuf,
-    // mDNS 由常驻泵消费：宿主忙时也不会积压到 mdns-sd 的 10 槽通道。
+    /// `HostConfig.peer_name`：清理应用数据后恢复的默认设备名。
+    default_peer_name: PeerName,
+    /// mDNS 由常驻泵消费：宿主忙时也不会积压到 mdns-sd 的 10 槽通道。
     discovery: Option<DiscoveryPump>,
     engine: Engine,
     events: mpsc::UnboundedSender<HostEvent>,
@@ -1065,6 +1079,8 @@ struct Host {
     /// 已处理 `Shutdown` 命令；等发现泵停稳后再补发 `Shutdown` 事件。
     /// 命令可能在会话、对账或配对等待中被消费，集中到 `run` 收尾处理。
     announce_shutdown: bool,
+    /// 会话 / 配对结束后需要执行一次应用数据清理。
+    pending_clear: bool,
     stop: bool,
 }
 
@@ -1097,6 +1113,7 @@ impl Host {
         commands: mpsc::UnboundedReceiver<HostCommand>,
         events: mpsc::UnboundedSender<HostEvent>,
     ) -> Result<Self> {
+        let default_peer_name = config.peer_name.clone();
         let local_name = saved_name.unwrap_or(config.peer_name);
         // 先完成 Android 的 Wi-Fi 绑定与多播锁，再创建 QUIC / mDNS / 广播套接字，
         // 保证在热点无默认上网网络时这些套接字都使用该 Wi-Fi 网络；
@@ -1126,6 +1143,7 @@ impl Host {
             device_id,
             listen,
             data_dir: config.data_dir,
+            default_peer_name,
             discovery: None,
             engine,
             events,
@@ -1146,6 +1164,7 @@ impl Host {
             deferred: VecDeque::new(),
             last_peer: None,
             announce_shutdown: false,
+            pending_clear: false,
             stop: false,
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
@@ -1179,6 +1198,11 @@ impl Host {
         loop {
             if self.stop {
                 break;
+            }
+            if self.pending_clear {
+                self.pending_clear = false;
+                self.clear_app_data().await;
+                continue;
             }
             let wake = if let Some(command) = self.deferred.pop_front() {
                 Wake::Command(command)
@@ -1281,6 +1305,7 @@ impl Host {
                 self.error_detail("当前没有与对端的会话；请先连接");
             }
             HostCommand::SetDetailPeer { peer } => self.set_detail_peer(peer, None),
+            HostCommand::ClearAppData => self.clear_app_data().await,
             other => {
                 self.handle_local(other);
                 self.flush_pending_name_notice().await;
@@ -1357,6 +1382,62 @@ impl Host {
         self.emit(HostEvent::PairRequestClosed {
             peer,
             detail: detail.to_owned(),
+        });
+    }
+
+    /// 清理应用数据：结束待处理配对 / 会话相关状态，按回收站清空规则移除副本，
+    /// 再清空数据库、进程内缓存与设置，恢复默认设备名。目录内容与设备身份不动。
+    async fn clear_app_data(&mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            self.engine.cancel_sync(&prepared);
+        }
+        if let Some(pending) = self.pending_pair.take() {
+            let peer = pending.info.peer_device_id;
+            close_with(&pending.session, FaultCode::Aborted, "本机清理应用数据").await;
+            pending.session.close();
+            self.emit(HostEvent::PairRequestClosed {
+                peer,
+                detail: "应用数据已清理".to_owned(),
+            });
+        }
+        if let Some((session, _)) = self.deferred_pair.take() {
+            close_with(&session, FaultCode::Busy, "本机清理应用数据").await;
+            session.close();
+        }
+
+        // 复用现有「清空回收站」路径：先删本机副本，成功后才删索引行。
+        let (trash_failed, trash_error) = match purge_all_trash(self.engine.store_mut(), None) {
+            Ok(summary) => (
+                summary.failed,
+                summary.first_error.as_ref().map(ToString::to_string),
+            ),
+            Err(error) => (1, Some(error.to_string())),
+        };
+        if let Err(error) = self.engine.clear_app_data() {
+            self.error(&error);
+            return;
+        }
+
+        self.gate = AttemptGate::default();
+        self.detail_peer = None;
+        self.session_caps = Capabilities::NONE;
+        self.listing_notice_at = None;
+        self.refresh_requested = false;
+        self.pending_name_notice = None;
+        self.last_peer = None;
+        self.pending_clear = false;
+        let name = self.default_peer_name.clone();
+        self.endpoint.set_display_name(name.clone());
+        self.emit(HostEvent::DeviceName(name.clone()));
+        self.emit_trusted();
+        self.emit_mappings();
+        self.emit_directories();
+        self.emit_trash(None);
+        self.emit_trash_count();
+        self.emit(HostEvent::AppDataCleared {
+            peer_name: name,
+            trash_failed,
+            trash_error,
         });
     }
 
@@ -1640,7 +1721,8 @@ impl Host {
             | HostCommand::BrowseMapping { .. }
             | HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
-            | HostCommand::SyncCancel => {}
+            | HostCommand::SyncCancel
+            | HostCommand::ClearAppData => {}
         }
     }
 
@@ -1738,14 +1820,10 @@ impl Host {
         let detail = match self.reconcile(&session).await {
             ReconcileOutcome::Ready => {
                 self.emit_mappings();
-                self.session_loop(&session).await
+                self.session_loop(&session, &info).await
             }
             ReconcileOutcome::Failed(error) => {
-                // 对端正常结束 / 连接断开不弹错误：它们已经由 Disconnected 表达。
-                if !is_expected_session_end(&error) {
-                    self.error(&error);
-                }
-                Some(session_end_detail(&error))
+                self.finish_connected_error(&session, &info, error).await
             }
             ReconcileOutcome::Stop(stop) => self.finish_stop(&session, stop).await,
         };
@@ -1762,6 +1840,78 @@ impl Host {
         if let Some(detail) = detail {
             self.emit(HostEvent::Disconnected { peer, detail });
         }
+    }
+
+    /// 已信任会话收到 `PairConfirm`：对端清空数据后仍信任本机、本机已不信任对端时，
+    /// 对端发起的连接会走到这里。本机已信任对端，校验短码后回 `PairConfirm` 补全
+    /// 双向信任并按配对成功结束连接；界面收到 `Paired` 后自动重连进入正常会话。
+    async fn finish_connected_error(
+        &mut self,
+        session: &Session,
+        info: &SessionInfo,
+        error: EngineError,
+    ) -> Option<String> {
+        if let EngineError::PeerPairConfirm { code_hash } = error {
+            return match self
+                .complete_trusted_re_pair(session, info, code_hash)
+                .await
+            {
+                Ok(()) => Some("配对完成，正在重新连接".to_owned()),
+                Err(detail) => {
+                    self.error_detail(&detail);
+                    Some(detail)
+                }
+            };
+        }
+        // 对端正常结束 / 连接断开不弹错误：它们已经由 Disconnected 表达。
+        if !is_expected_session_end(&error) {
+            self.error(&error);
+        }
+        Some(session_end_detail(&error))
+    }
+
+    /// 已信任侧回应重新配对：校验对端 `PairConfirm` 与本端派生短码，回确认并落库。
+    async fn complete_trusted_re_pair(
+        &mut self,
+        session: &Session,
+        info: &SessionInfo,
+        peer_confirm: Digest,
+    ) -> std::result::Result<(), String> {
+        let peer = info.peer_device_id;
+        let code = derive_session_code(session)?;
+        let local_hash = code.to_digest();
+        if peer_confirm != local_hash {
+            let state = self.gate.record_failure(peer, Instant::now());
+            let detail = mismatch_detail(state);
+            reject_unauthorized(session, &detail).await;
+            return Err(detail);
+        }
+        session
+            .send_message(&Msg::PairConfirm(PairConfirm {
+                code_hash: local_hash,
+            }))
+            .await
+            .map_err(|error| format!("发送配对确认失败：{error}"))?;
+        let addr = session.remote_address().to_string();
+        let now = self.engine.now_ms();
+        self.engine
+            .store_mut()
+            .pair_device(&new_device_named(info, &info.peer_name, now), &addr, now)
+            .map_err(|error| format!("写入信任库失败：{error}"))?;
+        self.gate.record_success(peer);
+        if let Err(error) = self.engine.ensure_share_mappings() {
+            self.error(&error);
+        }
+        self.emit(HostEvent::Paired {
+            peer,
+            name: info.peer_name.to_string(),
+            initiator: session.local_side() == Side::Client,
+        });
+        self.emit_trusted();
+        finish_session(session).await;
+        self.emit_mappings();
+        self.emit_directories();
+        Ok(())
     }
 
     /// 对账期间仍响应断开：大目录扫描与等待对端列表可能耗时很久，不能让
@@ -1781,7 +1931,7 @@ impl Host {
         }
     }
 
-    async fn session_loop(&mut self, session: &Session) -> Option<String> {
+    async fn session_loop(&mut self, session: &Session, info: &SessionInfo) -> Option<String> {
         enum Wake {
             Command(Option<HostCommand>),
             Message(std::result::Result<Msg, TransportError>),
@@ -1842,6 +1992,9 @@ impl Host {
                 Wake::Command(Some(HostCommand::Disconnect)) => {
                     // 主动断开方的文案要能和对端结束区分开（UI 会拼成「已断开：{detail}」）。
                     return self.finish_stop(session, SessionStop::Disconnect).await;
+                }
+                Wake::Command(Some(HostCommand::ClearAppData)) => {
+                    return self.finish_stop(session, SessionStop::ClearAppData).await;
                 }
                 Wake::Command(Some(HostCommand::SetDetailPeer { peer })) => {
                     self.set_detail_peer(peer, Some(session));
@@ -1936,8 +2089,7 @@ impl Host {
                             return Some("连接断开".to_owned());
                         }
                         Err(error) => {
-                            self.error(&error);
-                            return Some(error.to_string());
+                            return self.finish_connected_error(session, info, error).await;
                         }
                     }
                 }
@@ -1971,6 +2123,10 @@ impl Host {
             SessionStop::Closed => Some("宿主已停止".to_owned()),
             SessionStop::PeerEnded => Some("对端结束会话".to_owned()),
             SessionStop::ConnectionLost => Some("连接断开".to_owned()),
+            SessionStop::ClearAppData => {
+                self.pending_clear = true;
+                Some("清理应用数据".to_owned())
+            }
         }
     }
 
@@ -2411,6 +2567,12 @@ impl Host {
             }
             return;
         }
+        if self.pending_clear {
+            if let Some((session, _)) = self.deferred_pair.take() {
+                session.close();
+            }
+            return;
+        }
         if let Some((session, info)) = self.deferred_pair.take() {
             self.begin_inbound_pair(session, info).await;
         }
@@ -2574,6 +2736,13 @@ impl Host {
                         self.stop = true;
                         return;
                     }
+                    Some(HostCommand::ClearAppData) => {
+                        close_pair(inbound.take());
+                        close_pair(outbound.take());
+                        self.pending_clear = true;
+                        self.pair_error("配对已取消");
+                        return;
+                    }
                     Some(HostCommand::Connect { .. } | HostCommand::Pair { .. }) => {
                         self.error_detail("正在配对；请先完成或取消");
                     }
@@ -2667,6 +2836,10 @@ impl Host {
                         self.stop = true;
                         break false;
                     }
+                    Some(HostCommand::ClearAppData) => {
+                        self.pending_clear = true;
+                        break false;
+                    }
                     Some(HostCommand::Connect { .. } | HostCommand::Pair { .. }) => {
                         self.error_detail("正在配对；请先完成或取消");
                     }
@@ -2724,6 +2897,11 @@ impl Host {
             }
         };
         if !accept {
+            if self.pending_clear {
+                close_with(session, FaultCode::Aborted, "本机清理应用数据").await;
+                session.close();
+                return false;
+            }
             close_with(session, FaultCode::Aborted, "用户在配对确认时取消").await;
             self.pair_error("配对已取消");
             return false;
@@ -2774,6 +2952,15 @@ impl Host {
                                 self.apply_peer_name_update(peer, change.device_name);
                             }
                         }
+                        // 对端仍信任本机时可能把这条连接当普通会话，先发来对账 /
+                        // 变更 / 流水线水位消息；等待配对确认期间忽略，不当成错误。
+                        Ok(Ok(
+                            Msg::MappingsGet(_)
+                            | Msg::MappingsChanged(_)
+                            | Msg::ChangesHint(_)
+                            | Msg::FileDone(_)
+                            | Msg::FileAbort(_),
+                        )) => {}
                         Ok(Ok(message)) => break message,
                         Ok(Err(error)) => {
                             session.close();
@@ -2836,21 +3023,10 @@ impl Host {
 
     /// 从当前连接派生短码；失败时直接发 `PairFailed`，调用方负责关闭连接。
     fn derive_pair_code(&mut self, session: &Session) -> Option<ShortCode> {
-        let mut exporter = [0_u8; EXPORTER_BYTES];
-        if let Err(error) =
-            session.export_keying_material(EXPORTER_LABEL, EXPORTER_CONTEXT, &mut exporter)
-        {
-            self.pair_error(format!("导出配对短码失败：{error}"));
-            return None;
-        }
-        match derive_short_code(
-            &exporter,
-            session.local_public_key(),
-            session.peer_public_key(),
-        ) {
+        match derive_session_code(session) {
             Ok(code) => Some(code),
-            Err(error) => {
-                self.pair_error(format!("派生配对短码失败：{error}"));
+            Err(detail) => {
+                self.pair_error(detail);
                 None
             }
         }
@@ -3297,6 +3473,20 @@ impl Host {
     }
 }
 
+/// 从当前 TLS 会话派生 6 位配对短码；失败返回用户可读原因。
+fn derive_session_code(session: &Session) -> std::result::Result<ShortCode, String> {
+    let mut exporter = [0_u8; EXPORTER_BYTES];
+    session
+        .export_keying_material(EXPORTER_LABEL, EXPORTER_CONTEXT, &mut exporter)
+        .map_err(|error| format!("导出配对短码失败：{error}"))?;
+    derive_short_code(
+        &exporter,
+        session.local_public_key(),
+        session.peer_public_key(),
+    )
+    .map_err(|error| format!("派生配对短码失败：{error}"))
+}
+
 /// 主动配对的一端：拨号 + 对称握手 + 目标校验。
 async fn dial_for_pair(
     endpoint: Arc<PeerEndpoint>,
@@ -3715,6 +3905,8 @@ enum ReconcileOutcome {
 enum SessionStop {
     /// 本机主动断开。
     Disconnect,
+    /// 清理应用数据（先结束会话，再清空本机状态）。
+    ClearAppData,
     /// 宿主关闭。
     Shutdown,
     /// 命令通道关闭（宿主线程已退出）。

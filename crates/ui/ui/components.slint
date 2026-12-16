@@ -110,6 +110,13 @@ export component AppButton inherits Rectangle {
         : root.checked ? Theme.accent-soft
         : Theme.surface;
     forward-focus: focus;
+    // 确认框在程序里切换内容时不会重建按钮；初始焦点变为 true 时补一次聚焦，
+    // 让默认焦点落在「取消」而不是留在对话框外的根层。
+    changed initial-focus => {
+        if (root.initial-focus && root.enabled) {
+            focus.focus();
+        }
+    }
 
     accessible-role: button;
     accessible-label: root.text;

@@ -11,6 +11,7 @@ mod devices;
 mod ignore;
 mod log;
 mod mappings;
+mod reset;
 mod schema;
 mod settings;
 mod stage;

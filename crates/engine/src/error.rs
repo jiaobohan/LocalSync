@@ -1,6 +1,6 @@
 //! 引擎错误。生产路径禁止无条件 `unwrap` / `expect`。
 
-use localsync_proto::{ByeReason, FaultCode, MappingId};
+use localsync_proto::{ByeReason, Digest, FaultCode, MappingId};
 use localsync_store::{StageError, StoreError};
 use localsync_transport::TransportError;
 
@@ -105,6 +105,12 @@ pub enum EngineError {
 
     #[error("用户取消了严格模式的删除")]
     SyncCancelled,
+
+    #[error("对端请求重新配对")]
+    PeerPairConfirm {
+        /// 对端 `PairConfirm` 携带的短码哈希。
+        code_hash: Digest,
+    },
 
     #[error("系统随机源不可用")]
     Random,

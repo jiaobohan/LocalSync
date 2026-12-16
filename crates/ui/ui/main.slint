@@ -737,6 +737,9 @@ component SelfDetails inherits VerticalBox {
     in property <string> device-id-full;
     in property <string> listen;
     in property <string> protection;
+    // 紧凑布局把设备名操作拆成两行，避免 360 宽时挤压名称与按钮。
+    in property <bool> compact;
+    in property <bool> clear-enabled: true;
     // Android 全文件权限与通知权限：桌面恒为 false，不渲染这两行。
     in property <bool> show-storage;
     in property <string> storage-permission;
@@ -747,10 +750,11 @@ component SelfDetails inherits VerticalBox {
     callback grant-storage();
     callback grant-notifications();
     callback export-logs();
+    callback clear-data();
 
     spacing: Theme.space-2xs;
 
-    HorizontalBox {
+    if !root.compact : HorizontalBox {
         spacing: Theme.space-2;
         FieldLabel { text: "设备名"; width: 76px; vertical-alignment: center; }
         Text {
@@ -774,6 +778,61 @@ component SelfDetails inherits VerticalBox {
             min-control-width: 80px;
             accessible-label: "导出最近的会话日志";
             clicked => { root.export-logs(); }
+        }
+        AppButton {
+            text: "清除数据";
+            small: true;
+            danger: true;
+            min-control-width: 76px;
+            enabled: root.clear-enabled;
+            accessible-label: "清除应用数据";
+            tooltip: "清空设备、目录与回收站记录；不会删除目录内容";
+            clicked => { root.clear-data(); }
+        }
+    }
+
+    if root.compact : VerticalBox {
+        spacing: Theme.space-2xs;
+        HorizontalBox {
+            spacing: Theme.space-2;
+            FieldLabel { text: "设备名"; width: 76px; vertical-alignment: center; }
+            Text {
+                text: root.name;
+                font-size: Theme.font-small;
+                color: Theme.text;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            AppButton {
+                text: "修改";
+                small: true;
+                min-control-width: 64px;
+                accessible-label: "修改本机设备名";
+                clicked => { root.edit-name(); }
+            }
+        }
+        HorizontalBox {
+            spacing: Theme.space-2;
+            Rectangle { width: 76px; }
+            Rectangle { horizontal-stretch: 1; }
+            AppButton {
+                text: "导出日志";
+                small: true;
+                min-control-width: 80px;
+                accessible-label: "导出最近的会话日志";
+                clicked => { root.export-logs(); }
+            }
+            AppButton {
+                text: "清除数据";
+                small: true;
+                danger: true;
+                min-control-width: 76px;
+                enabled: root.clear-enabled;
+                accessible-label: "清除应用数据";
+                tooltip: "清空设备、目录与回收站记录；不会删除目录内容";
+                clicked => { root.clear-data(); }
+            }
         }
     }
 
@@ -1504,6 +1563,7 @@ export component MainWindow inherits Window {
         : root.dialog == "rename-device" ? "保存"
         : root.dialog == "delete" ? "删除"
         : root.dialog == "revoke" ? "撤销授权"
+        : root.dialog == "clear-data" ? "清理"
         : "确定";
     property <bool> dialog-confirm-enabled: !root.dialog-busy
         && (root.dialog == "rename-device"
@@ -3021,6 +3081,8 @@ export component MainWindow inherits Window {
                                 device-id-full: root.device-id-full;
                                 listen: root.listen;
                                 protection: root.protection;
+                                compact: root.compact;
+                                clear-enabled: !root.syncing && !root.previewing;
                                 show-storage: root.show-storage-permission;
                                 storage-permission: root.storage-permission;
                                 show-notifications: root.show-notification-permission;
@@ -3029,6 +3091,15 @@ export component MainWindow inherits Window {
                                 grant-storage => { root.request-storage-permission(); }
                                 export-logs => { root.export-logs(); }
                                 grant-notifications => { root.request-notification-permission(); }
+                                clear-data => {
+                                    root.dialog = "clear-data";
+                                    root.dialog-title = "清除应用数据？";
+                                    root.dialog-hint = "";
+                                    root.mapping-root = "";
+                                    root.mapping-name = "";
+                                    root.dialog-error = "";
+                                    root.dialog-busy = false;
+                                }
                             }
                         }
                     }
@@ -4596,11 +4667,15 @@ export component MainWindow inherits Window {
         subtitle: root.dialog-hint;
         error: root.dialog-error;
         busy: root.dialog-busy;
-        danger: root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke";
+        title-icon: root.dialog == "clear-data" ? "alert" : "";
+        danger: root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke" || root.dialog == "clear-data";
+        danger-outline: root.dialog != "clear-data";
+        cancel-default-focus: root.dialog == "clear-data";
         tall: root.dialog == "create" || root.dialog == "change-share"
             || root.dialog == "change-root" || root.dialog == "pick-root";
         panel-height: root.dialog == "create" || root.dialog == "change-share" ? 480px
             : root.dialog == "rename-device" ? 280px
+            : root.dialog == "clear-data" ? 380px
             : (root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke") ? 360px
             : 460px;
         confirm-text: root.dialog-confirm-label;
@@ -4779,6 +4854,41 @@ export component MainWindow inherits Window {
                     color: root.dialog == "delete" || root.dialog == "remove-directory" ? Theme.danger : Theme.text-secondary;
                     wrap: word-wrap;
                 }
+            }
+        }
+
+        if root.dialog == "clear-data" : VerticalBox {
+            spacing: Theme.space-2;
+            Text {
+                text: "将清空";
+                font-size: Theme.font-small;
+                font-weight: 600;
+                color: Theme.text;
+            }
+            Text {
+                text: "已配对设备、我的目录与共享、映射与授权、忽略规则、同步记录、回收站与缓存，并恢复默认设备名。";
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "不会删除";
+                font-size: Theme.font-small;
+                font-weight: 600;
+                color: Theme.text;
+            }
+            Text {
+                text: "目录中的普通文件；除随回收站一并清理的回收站副本外，目录内容保持不变。";
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "设备身份保留；清理后需要重新配对设备。此操作不可撤销。";
+                font-size: Theme.font-caption;
+                font-weight: 600;
+                color: Theme.danger;
+                wrap: word-wrap;
             }
         }
     }

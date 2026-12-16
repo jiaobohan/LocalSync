@@ -126,6 +126,15 @@ impl LocalManifestSource {
         };
         snapshots.remove(&directory_id);
     }
+
+    /// 丢弃全部快照（清理应用数据）。
+    pub fn clear(&self) {
+        let mut snapshots = match self.snapshots.write() {
+            Ok(snapshots) => snapshots,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        snapshots.clear();
+    }
 }
 
 impl ManifestSource for LocalManifestSource {

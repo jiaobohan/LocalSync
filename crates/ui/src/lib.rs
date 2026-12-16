@@ -2153,14 +2153,20 @@ fn wire_callbacks(
             }
         };
         if handle.borrow().send(command) {
-            shared.borrow_mut().dialog_pending = true;
+            let clearing = window.get_dialog() == "clear-data";
+            if !clearing {
+                shared.borrow_mut().dialog_pending = true;
+            }
             window.set_dialog_error("".into());
             window.set_dialog_busy(true);
-            let status = if window.get_dialog() == "rename-device" {
+            let status = if clearing {
+                "正在清理应用数据……"
+            } else if window.get_dialog() == "rename-device" {
                 "正在保存设备名……"
             } else {
                 "正在保存目录设置……"
             };
+            window.set_status_kind(0);
             window.set_status(status.into());
         } else {
             window.set_dialog_error("宿主已停止".into());
@@ -2587,6 +2593,7 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
                 Err(_) => Err("设备名最多 64 字节，且不能包含控制字符"),
             }
         }
+        "clear-data" => Ok(HostCommand::ClearAppData),
         _ => Err("未知操作"),
     }
 }
@@ -2616,6 +2623,72 @@ fn dismiss_notice(window: &MainWindow, state: &UiState) {
     window.set_status(default_status(state).into());
 }
 
+/// 回到刚启动 / 清理应用数据后的初始界面：清空设备、映射、目录、回收站与预演，
+/// 关闭所有对话框并回到设备页；发现到的附近设备列表保留，由宿主继续刷新。
+fn reset_initial_views(window: &MainWindow, state: &mut UiState, models: &Models) {
+    window.set_status_error(false);
+    window.set_connected(false);
+    window.set_connecting(false);
+    window.set_pairing(false);
+    window.set_pair_busy(false);
+    window.set_pair_cancelling(false);
+    window.set_pair_code("".into());
+    window.set_pair_hint("".into());
+    window.set_discovery_open(false);
+    window.set_pair_request_busy(false);
+    clear_pair_requests(window, state);
+    window.set_tab(0);
+    window.set_outbound(false);
+    state.connected_peer = None;
+    state.connected_name = None;
+    state.connected_addr = None;
+    state.outbound = false;
+    state.trusted.clear();
+    state.selected = None;
+    state.selected_device = None;
+    state.selected_directory = None;
+    state.mappings.clear();
+    state.directories.clear();
+    state.previewing = false;
+    state.syncing = false;
+    state.dialog_pending = false;
+    state.pair_connect_after = None;
+    state.auto_connect_peer = None;
+    state.pending_auto_connect = None;
+    state.trash_refresh_toast = false;
+    clear_preview(window, state, models);
+    clear_remote(window, state, models);
+    clear_selected(window);
+    reset_trash_state(window, state, models);
+    models.mappings.set_vec(Vec::new());
+    models.directories.set_vec(Vec::new());
+    models.directory_options.set_vec(Vec::new());
+    window.set_mapping_count(0);
+    window.set_syncing(false);
+    window.set_stopping(false);
+    window.set_previewing(false);
+    window.set_dialog("".into());
+    window.set_dialog_busy(false);
+    window.set_dialog_error("".into());
+    window.set_conflict_dialog_open(false);
+    window.set_delete_dialog_open(false);
+    window.set_connected_addr("".into());
+    window.set_session_direction("".into());
+    window.set_status_kind(0);
+    window.set_toast("".into());
+    window.set_preview_filter(0);
+    window.set_remote_filter(0);
+    window.set_tech_open(false);
+    window.set_picker_open(false);
+    window.set_quit_confirm_open(false);
+    state.toast_until = None;
+    state.preview_filter = 0;
+    state.remote_filter = RemoteFilter::All;
+    state.picker_path = None;
+    state.progress_started_at = None;
+    refresh_views(window, state, models);
+}
+
 fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event: HostEvent) {
     match &event {
         HostEvent::Error { detail } => eprintln!("[localsync-ui] 错误：{detail}"),
@@ -2642,61 +2715,28 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_device_id(short_hex(&full_id).into());
             window.set_listen(listen.to_string().into());
             window.set_protection(protection_label(key_protection).into());
-            window.set_connected(false);
-            window.set_connecting(false);
-            window.set_pairing(false);
-            window.set_discovery_open(false);
-            window.set_pair_cancelling(false);
-            window.set_pair_request_busy(false);
-            clear_pair_requests(window, state);
-            window.set_tab(0);
-            window.set_outbound(false);
-            state.connected_peer = None;
-            state.connected_name = None;
-            state.connected_addr = None;
-            state.outbound = false;
-            state.selected = None;
-            state.selected_device = None;
-            state.selected_directory = None;
-            state.mappings.clear();
-            state.directories.clear();
-            state.previewing = false;
-            state.syncing = false;
-            state.dialog_pending = false;
-            state.pair_connect_after = None;
-            state.auto_connect_peer = None;
-            state.pending_auto_connect = None;
-            clear_preview(window, state, models);
-            clear_remote(window, state, models);
-            clear_selected(window);
-            reset_trash_state(window, state, models);
-            models.mappings.set_vec(Vec::new());
-            models.directories.set_vec(Vec::new());
-            models.directory_options.set_vec(Vec::new());
-            window.set_mapping_count(0);
-            window.set_syncing(false);
-            window.set_previewing(false);
-            window.set_dialog("".into());
-            window.set_dialog_busy(false);
-            window.set_dialog_error("".into());
-            window.set_conflict_dialog_open(false);
-            window.set_delete_dialog_open(false);
-            window.set_connected_addr("".into());
-            window.set_session_direction("".into());
-            window.set_status_kind(0);
-            window.set_toast("".into());
-            window.set_preview_filter(0);
-            window.set_remote_filter(0);
-            window.set_tech_open(false);
-            window.set_picker_open(false);
-            window.set_quit_confirm_open(false);
-            state.toast_until = None;
-            state.preview_filter = 0;
-            state.remote_filter = RemoteFilter::All;
-            state.picker_path = None;
-            state.progress_started_at = None;
+            reset_initial_views(window, state, models);
             window.set_status("正在搜索同一网络下的设备…".into());
-            refresh_views(window, state, models);
+        }
+        HostEvent::AppDataCleared {
+            peer_name,
+            trash_failed,
+            trash_error,
+        } => {
+            window.set_device_name(peer_name.to_string().into());
+            window.set_device_name_input(peer_name.to_string().into());
+            reset_initial_views(window, state, models);
+            if trash_failed > 0 {
+                let detail = trash_error.unwrap_or_else(|| "回收站副本清理失败".to_owned());
+                window.set_status_kind(2);
+                window.set_status(
+                    format!("应用数据已清理，但有 {trash_failed} 项回收站副本未删除：{detail}")
+                        .into(),
+                );
+            } else {
+                window.set_status_kind(1);
+                window.set_status("应用数据已清理；目录内容未删除".into());
+            }
         }
         HostEvent::DeviceName(name) => {
             window.set_device_name(name.to_string().into());
@@ -2896,12 +2936,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             initiator,
         } => {
             let paired_prefix = hex_bytes(&peer.as_bytes()[..8]);
-            if initiator
-                && state
-                    .pair_connect_after
-                    .as_ref()
-                    .is_some_and(|(prefix, _)| *prefix == paired_prefix)
-            {
+            // 正常情况下只有本次发起配对的设备自动回连；对端清空数据后仍信任本机、
+            // 由本机补回 PairConfirm 的场景没有用户配对目标，也要在配对结束后重连。
+            let matches_pairing = state
+                .pair_connect_after
+                .as_ref()
+                .is_none_or(|(prefix, _)| *prefix == paired_prefix);
+            if initiator && matches_pairing {
                 state.auto_connect_peer = Some(peer);
             }
             window.set_pairing(false);
@@ -7729,6 +7770,13 @@ mod tests {
         assert!(delete_cancels.get(), "删除确认应响应 {label}");
         h.window.set_delete_dialog_open(false);
 
+        // 清理应用数据确认同样只关闭当前浮层。
+        h.window.set_dialog("clear-data".into());
+        let _ = h.window.window().take_snapshot();
+        press_key(&h.window, key);
+        assert_eq!(mapping_cancels.get(), 2, "清理确认应响应 {label}");
+        h.window.set_dialog("".into());
+
         let pair_cancels = Rc::new(Cell::new(0));
         {
             let flag = Rc::clone(&pair_cancels);
@@ -8754,6 +8802,46 @@ mod tests {
         );
         assert!(harness.state.pair_connect_after.is_none());
         assert!(harness.state.auto_connect_peer.is_none());
+    }
+
+    /// 对端清空数据后仍信任本机：本机在普通连接里补完配对没有用户配对目标，
+    /// 同样要在配对成功并断开旧连接后自动回连。
+    #[test]
+    fn re_pair_completion_without_pair_target_auto_connects_after_disconnect() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xab; 32]);
+        let addr = "192.168.1.20:47001".parse().unwrap();
+        assert!(harness.state.pair_connect_after.is_none());
+
+        harness.apply(HostEvent::Paired {
+            peer,
+            name: "laptop".to_owned(),
+            initiator: true,
+        });
+        assert_eq!(harness.state.auto_connect_peer, Some(peer));
+        harness.apply(HostEvent::Trusted(vec![TrustedDeviceView {
+            device_id: peer,
+            name: "laptop".to_owned(),
+            paired_at: Some(now_ms()),
+            last_seen_at: None,
+            last_addr: Some("192.168.1.20:47001".to_owned()),
+        }]));
+        assert_eq!(
+            harness.state.pending_auto_connect,
+            Some(HostTarget::Direct(addr)),
+        );
+
+        harness.apply(HostEvent::Disconnected {
+            peer,
+            detail: "配对完成，正在重新连接".to_owned(),
+        });
+        assert_eq!(
+            harness.state.pending_auto_connect,
+            Some(HostTarget::Direct("192.168.1.20:47001".parse().unwrap())),
+            "配对成功后的旧连接断开不得清掉自动回连"
+        );
     }
 
     #[test]
@@ -11934,6 +12022,134 @@ mod tests {
             command,
             HostCommand::RemoveDirectory { directory_id } if directory_id == 9
         ));
+
+        // 一键清理应用数据不需要选中任何目录 / 映射，确认后直接下发命令。
+        harness.state.selected = None;
+        harness.state.selected_directory = None;
+        harness.window.set_dialog("clear-data".into());
+        assert!(matches!(
+            dialog_command(&harness.window, &harness.state).unwrap(),
+            HostCommand::ClearAppData
+        ));
+    }
+
+    /// 本机页「清理应用数据」入口打开二次确认，确认后清理事件清空设备 / 目录 /
+    /// 映射 / 回收站并回到初始界面，同时保留附近的发现列表。
+    #[test]
+    fn clear_app_data_button_opens_confirm_and_event_resets_views() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Peers(vec![displayed_peer(
+            0xab,
+            "laptop",
+            "192.168.1.20:47001",
+        )]));
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        let ready = mapping(0x02, 0xab, false, true, false, SyncMode::Loose);
+        harness.apply(HostEvent::Mappings(vec![ready.clone()]));
+        harness.apply(HostEvent::Directories(vec![share(
+            7,
+            "docs",
+            "D:/sync/docs",
+            false,
+            1,
+            1,
+        )]));
+        harness.apply(trash_event(vec![trash_entry(
+            1,
+            7,
+            "old.txt",
+            10,
+            now_ms() - 1_000,
+            TrashStateView::Restorable,
+        )]));
+        harness.apply(connected_event(0xab, "laptop"));
+        harness.window.set_tab(1);
+        show_sized(&harness.window, 900.0, 600.0);
+
+        // 点击本机页的危险按钮（唯一红底主按钮）应打开确认框，而不是直接清理。
+        let image = harness.render(900.0, 600.0);
+        let hits = (192..image.width())
+            .flat_map(|x| (40..image.height()).map(move |y| (x, y)))
+            .filter(|(x, y)| is_danger_ink(image.get_pixel(*x, *y)))
+            .collect::<Vec<_>>();
+        assert!(!hits.is_empty(), "本机页没有渲染「清理应用数据」按钮");
+        let center_x = hits.iter().map(|(x, _)| *x).sum::<u32>() as f32 / hits.len() as f32;
+        let center_y = hits.iter().map(|(_, y)| *y).sum::<u32>() as f32 / hits.len() as f32;
+        click_at(&harness.window, center_x, center_y);
+        assert_eq!(harness.window.get_dialog(), "clear-data");
+
+        harness.window.set_dialog_busy(true);
+        harness.state.selected = Some(ready.mapping_id);
+        harness.state.selected_device = Some(ready.peer);
+        harness.state.previewing = true;
+        harness.apply(HostEvent::AppDataCleared {
+            peer_name: PeerName::new("laptop").unwrap(),
+            trash_failed: 0,
+            trash_error: None,
+        });
+
+        assert_eq!(harness.window.get_dialog(), "");
+        assert!(!harness.window.get_dialog_busy());
+        assert_eq!(harness.window.get_tab(), 0);
+        assert_eq!(harness.window.get_device_name(), "laptop");
+        assert!(!harness.window.get_connected());
+        assert!(!harness.window.get_previewing());
+        assert_eq!(harness.models.trusted.row_count(), 0);
+        assert_eq!(harness.models.mappings.row_count(), 0);
+        assert_eq!(harness.models.directories.row_count(), 0);
+        assert_eq!(harness.models.trash.row_count(), 0);
+        assert_eq!(harness.window.get_trash_pending_count(), 0);
+        assert!(harness.state.trusted.is_empty());
+        assert!(harness.state.mappings.is_empty());
+        assert!(harness.state.directories.is_empty());
+        assert!(harness.state.trash.is_empty());
+        assert!(harness.state.selected.is_none());
+        assert!(harness.state.selected_device.is_none());
+        assert_eq!(harness.models.peers.row_count(), 1, "附近发现列表保留");
+        assert_eq!(harness.window.get_status_kind(), 1);
+        assert_eq!(
+            harness.window.get_status(),
+            "应用数据已清理；目录内容未删除"
+        );
+        assert!(!harness.window.get_status_error());
+
+        // 回收站副本删除失败不能静默成功，状态行要显示数量与原因。
+        harness.apply(HostEvent::AppDataCleared {
+            peer_name: PeerName::new("laptop").unwrap(),
+            trash_failed: 1,
+            trash_error: Some("拒绝访问".to_owned()),
+        });
+        assert_eq!(harness.window.get_status_kind(), 2);
+        assert_eq!(
+            harness.window.get_status(),
+            "应用数据已清理，但有 1 项回收站副本未删除：拒绝访问"
+        );
+    }
+
+    /// 紧凑布局不增加新卡片：「清除数据」仍在身份卡片内、紧跟在「导出日志」之后，
+    /// 且 360 宽下留在内容区内可点。
+    #[test]
+    fn clear_data_button_stays_inside_identity_card_on_phone() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.window.set_mobile(true);
+        harness.apply(ready_event());
+        harness.window.set_tab(1);
+        show_sized(&harness.window, 360.0, 760.0);
+        let image = harness.render(360.0, 760.0);
+        let hits = (0..image.width())
+            .flat_map(|x| (0..image.height()).map(move |y| (x, y)))
+            .filter(|(x, y)| is_danger_ink(image.get_pixel(*x, *y)))
+            .collect::<Vec<_>>();
+        assert!(!hits.is_empty(), "360 宽下没有渲染「清除数据」按钮");
+        let right = hits.iter().map(|(x, _)| *x).max().unwrap();
+        assert!(right < 344, "「清除数据」按钮超出内容区：x={right}");
+        let center_x = hits.iter().map(|(x, _)| *x).sum::<u32>() as f32 / hits.len() as f32;
+        let center_y = hits.iter().map(|(_, y)| *y).sum::<u32>() as f32 / hits.len() as f32;
+        click_at(&harness.window, center_x, center_y);
+        assert_eq!(harness.window.get_dialog(), "clear-data");
     }
 
     #[test]

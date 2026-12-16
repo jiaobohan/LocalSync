@@ -3235,3 +3235,279 @@ async fn add_directory_can_start_shared_or_unshared() {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+/// 递归判断目录下是否存在指定文件名（测试清理回收站副本用）。
+fn contains_file_named(dir: &Path, name: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .is_some_and(|file_name| file_name.to_string_lossy() == name)
+        {
+            return true;
+        }
+        if path.is_dir() && contains_file_named(&path, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 一键清理应用数据：清空设备、目录、映射、回收站与设置，保留设备身份与目录文件。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn clear_app_data_empties_state_but_keeps_directory_contents() {
+    let a_data = temp_dir("clear-app-a");
+    let b_data = temp_dir("clear-app-b");
+    let a_root = temp_dir("clear-root-a");
+    let b_root = temp_dir("clear-root-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    ready(&mut a).await;
+    ready(&mut b).await;
+    pair(&mut a, &mut b).await;
+
+    let b_id = b.device_id();
+    a.send(HostCommand::CreateMapping {
+        peer: b_id,
+        root: a_root.clone(),
+    });
+    let event = wait_for(&mut a, "A 的映射", |event| {
+        mappings(event).is_some_and(|list| !list.is_empty())
+    })
+    .await;
+    let mapping_id = mappings(&event).unwrap()[0].mapping_id;
+    connect(&mut b, a.listen_addr()).await;
+    wait_for(&mut b, "B 的待接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.pending_accept)
+        })
+    })
+    .await;
+    b.send(HostCommand::AcceptMapping {
+        mapping_id,
+        root: b_root.clone(),
+        mode: SyncMode::Loose,
+    });
+    wait_for(&mut b, "B 接受映射", |event| {
+        mappings(event).is_some_and(|list| {
+            list.iter()
+                .any(|mapping| mapping.mapping_id == mapping_id && mapping.accepted)
+        })
+    })
+    .await;
+
+    // 严格同步把本机独有文件移入回收站，同时保留目录里的另一份文件。
+    fs::write(a_root.join("remote.txt"), b"from source").unwrap();
+    fs::write(b_root.join("local.txt"), b"local only").unwrap();
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Strict,
+        compare: CompareMode::Hash,
+    });
+    wait_for(&mut b, "B 的严格预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "B 的严格同步结束", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.deleted_files, 1);
+    assert!(!b_root.join("local.txt").exists());
+    fs::write(b_root.join("keep.txt"), b"keep me").unwrap();
+    assert!(
+        contains_file_named(&b_root.join(".localsync/trash"), "local.txt"),
+        "测试准备：回收站副本应已落盘"
+    );
+    b.send(HostCommand::TrashList {
+        mapping_id: Some(mapping_id),
+    });
+    wait_for(
+        &mut b,
+        "B 的回收站列表",
+        |event| matches!(event, HostEvent::Trash { entries, .. } if !entries.is_empty()),
+    )
+    .await;
+
+    // 改过设备名，清理后应恢复配置默认值。
+    b.send(HostCommand::SetDeviceName {
+        name: PeerName::new("工作机").unwrap(),
+    });
+    wait_for(
+        &mut b,
+        "B 改名",
+        |event| matches!(event, HostEvent::DeviceName(name) if name.as_str() == "工作机"),
+    )
+    .await;
+
+    let device_id = b.device_id();
+    b.send(HostCommand::ClearAppData);
+    wait_for(
+        &mut b,
+        "设备名重置",
+        |event| matches!(event, HostEvent::DeviceName(name) if name.as_str() == "beta"),
+    )
+    .await;
+    wait_for(
+        &mut b,
+        "信任库清空",
+        |event| matches!(event, HostEvent::Trusted(list) if list.is_empty()),
+    )
+    .await;
+    wait_for(
+        &mut b,
+        "映射清空",
+        |event| matches!(event, HostEvent::Mappings(list) if list.is_empty()),
+    )
+    .await;
+    wait_for(
+        &mut b,
+        "目录清空",
+        |event| matches!(event, HostEvent::Directories(list) if list.is_empty()),
+    )
+    .await;
+    wait_for(&mut b, "回收站计数清零", |event| {
+        matches!(event, HostEvent::TrashCounts { pending: 0 })
+    })
+    .await;
+    let event = wait_for(&mut b, "应用数据清理完成", |event| {
+        matches!(event, HostEvent::AppDataCleared { .. })
+    })
+    .await;
+    let HostEvent::AppDataCleared {
+        peer_name,
+        trash_failed,
+        trash_error,
+    } = event
+    else {
+        unreachable!();
+    };
+    assert_eq!(peer_name.as_str(), "beta");
+    assert_eq!(trash_failed, 0);
+    assert!(trash_error.is_none());
+    assert_eq!(b.device_id(), device_id, "清理应用数据保留本机设备身份");
+    assert_eq!(
+        fs::read(b_root.join("keep.txt")).unwrap(),
+        b"keep me",
+        "目录内容不得被删除"
+    );
+    assert_eq!(fs::read(a_root.join("remote.txt")).unwrap(), b"from source");
+    assert!(
+        !contains_file_named(&b_root.join(".localsync/trash"), "local.txt"),
+        "回收站副本应随回收站一起清理"
+    );
+
+    // 对端会收到会话结束；重启后清理结果仍保持（数据库与设置已落盘清空）。
+    wait_for(&mut a, "A 感知会话断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+    b.shutdown();
+    let mut restarted = host(&b_data, "beta");
+    let event = wait_for(&mut restarted, "重启就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    let HostEvent::Ready { peer_name, .. } = event else {
+        unreachable!();
+    };
+    assert_eq!(peer_name.as_str(), "beta");
+    wait_for(
+        &mut restarted,
+        "重启后信任库为空",
+        |event| matches!(event, HostEvent::Trusted(list) if list.is_empty()),
+    )
+    .await;
+    restarted.shutdown();
+
+    drop(a);
+    for dir in [&a_data, &b_data, &a_root, &b_root] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// 对端清空数据后仍保留本机信任：本机连接被当作配对请求，确认后应自动回
+/// PairConfirm 完成双向信任并允许重新连接，而不是双方都报错。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn trusted_peer_reconnects_after_clear_data_and_repairs_pairing() {
+    let a_data = temp_dir("repair-a");
+    let b_data = temp_dir("repair-b");
+    let mut a = host(&a_data, "alpha");
+    let mut b = host(&b_data, "beta");
+    ready(&mut a).await;
+    ready(&mut b).await;
+    pair(&mut a, &mut b).await;
+
+    // 模拟清空时处于会话中：B 清空后断开，A 仍保留对 B 的信任。
+    connect(&mut b, a.listen_addr()).await;
+    b.send(HostCommand::ClearAppData);
+    let event = wait_for(&mut b, "B 清理完成", |event| {
+        matches!(event, HostEvent::AppDataCleared { .. })
+    })
+    .await;
+    assert!(matches!(event, HostEvent::AppDataCleared { .. }));
+    wait_for(&mut a, "A 感知断开", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    // A 仍把 B 当已配对设备，发起普通连接；B 把它登记为配对请求。
+    let a_id = a.device_id();
+    a.send(HostCommand::Connect {
+        target: HostTarget::Direct(b.listen_addr()),
+    });
+    let request = wait_for(
+        &mut b,
+        "B 收到重新配对请求",
+        |event| matches!(event, HostEvent::PairRequest { peer, .. } if *peer == a_id),
+    )
+    .await;
+    let HostEvent::PairRequest { code: code_b, .. } = request else {
+        unreachable!();
+    };
+    // A 已信任 B，等待期间停在重连对齐；B 确认后 A 应自动回 PairConfirm。
+    b.send(HostCommand::PairRespond { accept: true });
+    let paired_a = wait_for(&mut a, "A 补全配对", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    let HostEvent::Paired { name, .. } = paired_a else {
+        unreachable!();
+    };
+    assert_eq!(name, "beta");
+    let paired_b = wait_for(&mut b, "B 配对成功", |event| {
+        matches!(event, HostEvent::Paired { .. })
+    })
+    .await;
+    assert!(matches!(paired_b, HostEvent::Paired { .. }));
+    assert!(!code_b.is_empty());
+    wait_for(&mut a, "A 配对后断开旧连接", |event| {
+        matches!(event, HostEvent::Disconnected { .. })
+    })
+    .await;
+
+    // 双方都已恢复信任：再次连接应直接进入正常会话。
+    connect(&mut a, b.listen_addr()).await;
+    wait_for(
+        &mut b,
+        "B 接受已恢复信任的连接",
+        |event| matches!(event, HostEvent::Connected(connection) if connection.peer == a_id),
+    )
+    .await;
+
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
