@@ -15,6 +15,31 @@
 | cargo-ndk / cargo-apk | 4.1.2 / 0.10.0 |
 | JDK | 17（AGP 8.x 要求） |
 
+### 构建与打包脚本
+
+`scripts/` 提供统一入口：Linux / Git Bash 走 `*.sh`，Windows 原生走 `*.bat` + `*.ps1`（PowerShell 5.1，系统自带，不依赖 bash）；底层调用 Cargo 与 Android 组装脚本：
+
+```bash
+# Linux / Git Bash
+scripts/check.sh
+scripts/build.sh --offline
+scripts/build.sh --target android --release
+scripts/package.sh --offline
+scripts/package.sh --target android --offline
+
+# Windows cmd / PowerShell
+scripts\check.bat
+scripts\build.bat --offline
+scripts\build.bat --target android --release
+scripts\package.bat --offline
+scripts\package.bat --target android --offline
+```
+
+- 桌面包只打当前主机：Windows 为 zip，Linux 为 tar.gz，内含 `localsync-ui`、`localsync` 与 `LICENSE`；
+- 产物统一写 `dist/`（不入库），桌面包暂存目录在 `target/package/`；`--debug` 产物文件名带 `-debug`，`--no-build` 跳过重新构建，`DIST_DIR` 可覆盖输出目录；
+- Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
+- Windows 的 `*.bat` 只调用系统自带的 `powershell.exe` 执行同目录 `*.ps1`，不查找或依赖 bash。
+
 ### Android 交叉构建
 
 ```bash
@@ -53,6 +78,8 @@ cargo test --workspace --offline
 cargo build --workspace --all-targets --offline
 ```
 
+以上四条也可用 `scripts/check.sh` 顺序执行（Windows 为 `scripts\check.bat` / `check.ps1`；默认带 `--offline`，`--online` 去掉离线参数；可只传要跑的阶段）。
+
 平台专属代码（`platform` 的 DPAPI / `ReadDirectoryChangesW` / inotify）在其它主机上默认被 `cfg` 剪掉，修改后额外跑交叉检查，避免只在一边编译通过：
 
 ```bash
@@ -85,7 +112,7 @@ cargo test --release -p localsync-engine --test perf_transfer --offline perf_man
 
 ### Android 构建
 
-APK 由 `tools/android/build-apk.sh` 组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 出清单，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
+APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 出清单，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
 
 ```bash
 export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
@@ -98,6 +125,8 @@ export RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
 cargo ndk -t arm64-v8a --platform 30 check -p localsync-ui --offline   # 定向检查，不进四条门禁
 tools/android/build-apk.sh            # → target/apk/localsync.apk（加 --release 出 release 包）
 ```
+
+Windows 下使用 `scripts\build.bat --target android --release`（或 `scripts\package.bat --target android --release`），底层调用 `tools/android/build-apk.ps1`；环境变量用 `set` 或 `$env:` 设置，不需要 Git Bash。
 
 - 不走 Gradle：`cargo-apk` 不编译 Java、清单里也没有 `<service>`，而本机 Gradle 8.2 / AGP 组合对 SDK 35 不友好；脚本沿用 T1 已验过的 build-tools 流程；
 - Java 胶水源码在 `crates/platform/android/java`，Rust 入口是 `crates/platform/src/{jni,glue,foreground,network}.rs`（方法名与 JNI 签名一一对应）；

@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Android 清单的唯一来源（M8c）：APK 由 tools/android/build-apk.sh 组装，
-  Rust 侧 .so 名与 android.app.lib_name 必须一致。权限改动只改这里。
+  Android 清单的唯一来源（M8c）：APK 由 tools/android/build-apk.sh /
+  tools/android/build-apk.ps1 组装，Rust 侧 .so 名与 android.app.lib_name 必须一致。
+  权限改动只改这里。
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.localsync"
