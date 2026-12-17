@@ -141,7 +141,7 @@
 
 ## 四、平台要点
 
-**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；发现前先绑定 Wi-Fi 网络（优先活动网络，否则枚举任意 Wi-Fi 网络，覆盖热点没有默认上网网络的情况）并持有 `MulticastLock`，热点主机没有 Wi-Fi 客户端网络时依靠通配套接字与 UDP 5354 广播发现兜底；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新；会话日志导出到系统「下载/LocalSync」；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
+**Android**：存储模型为 `MANAGE_EXTERNAL_STORAGE`（全文件权限），分发自签名 APK / F-Droid；发布门槛只要求 APK。同步期前台服务，结束即停；发现前先绑定 Wi-Fi 网络（优先活动网络，否则枚举任意 Wi-Fi 网络，覆盖热点没有默认上网网络的情况）并持有 `MulticastLock`，热点主机没有 Wi-Fi 客户端网络时依靠通配套接字与 UDP 5354 广播发现兜底；共享存储扫描慢、inotify watch 受限（降级为全扫兜底）；删除后触发媒体库刷新（系统扫描登记的旧媒体行受 Android 11+ 权限模型限制不能由应用删除，由系统扫描兜底）；会话日志导出到系统「下载/LocalSync」；构建链满足 16 KB 对齐（NDK r27+）；最低 API 30。中文 IME 与通知交互是平台验收项。
 
 **Windows**：安装器预置防火墙规则（含 UDP 5354 广播发现）；保留名、ADS、大小写不敏感、长路径；原子替换用 `ReplaceFileW` / `MoveFileExW(REPLACE_EXISTING)`（`fs::rename` 在目标存在时失败）；二期接 USN。
 
