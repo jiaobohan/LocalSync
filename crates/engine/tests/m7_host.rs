@@ -3828,6 +3828,40 @@ async fn share_exclusions_filter_published_manifest_and_keep_local_files() {
         "排除不删除本机文件"
     );
 
+    // 排除项排在前时，服务端按发布清单下标取 FileOpen 条目，不能发错文件。
+    b.send(HostCommand::SyncPreview {
+        mapping_id,
+        mode: SyncMode::Loose,
+        compare: CompareMode::Hash,
+    });
+    let event = wait_for(&mut b, "B 的排除清单预演", |event| {
+        matches!(event, HostEvent::Preview(_))
+    })
+    .await;
+    let HostEvent::Preview(preview) = event else {
+        unreachable!();
+    };
+    assert_eq!(preview.counts.remote_only, 2);
+    b.send(HostCommand::SyncExecute {
+        choices: Vec::new(),
+        default_choice: None,
+    });
+    let event = wait_for(&mut b, "B 的排除清单同步", |event| {
+        matches!(event, HostEvent::Finished(_))
+    })
+    .await;
+    let HostEvent::Finished(summary) = event else {
+        unreachable!();
+    };
+    assert_eq!(summary.terminal, SyncTerminalView::Consistent);
+    assert_eq!(summary.pulled_files, 2);
+    assert_eq!(fs::read(b_root.join("keep.txt")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(b_root.join("cache2.txt")).unwrap(),
+        b"prefix sibling"
+    );
+    assert!(!b_root.join("cache").exists(), "排除子树不得下发");
+
     // 移除排除后清单恢复包含子树。
     a.send(HostCommand::SetShareExclusions {
         directory_id,

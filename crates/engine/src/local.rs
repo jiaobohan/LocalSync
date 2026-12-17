@@ -64,9 +64,11 @@ impl LocalSnapshot {
         if self.is_collided(key) {
             return None;
         }
+        // `index` 是发布清单的位次：共享排除会改变条目数量与下标，
+        // 必须回查 `published_entries`，否则会取到错位后的本机条目。
         self.index
             .get(key)
-            .and_then(|position| self.entries.get(*position))
+            .and_then(|position| self.published_entries.get(*position))
     }
 
     /// 该归一化键是否存在折叠碰撞。
@@ -245,6 +247,48 @@ mod tests {
         assert!(
             snapshot.entry(&key).is_none(),
             "碰撞键不能按 key 取条目：无法确定该发哪一条"
+        );
+    }
+
+    #[test]
+    fn published_entry_lookup_skips_excluded_entries() {
+        let excluded = file("a-secret.bin", 1);
+        let keep = file("keep.txt", 2);
+        let keep_key = keep.path.key(PathStyle::Insensitive);
+        let excluded_key = excluded.path.key(PathStyle::Insensitive);
+        let entries = vec![excluded, keep.clone()];
+        let published = vec![keep];
+        let index = published
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.path.key(PathStyle::Insensitive), position))
+            .collect();
+        let snapshot = LocalSnapshot {
+            directory_id: 1,
+            generation: 1,
+            digest: Digest::from_bytes([0; 32]),
+            entries: Arc::new(entries),
+            published_entries: Arc::new(published),
+            index,
+            collision_keys: HashSet::new(),
+            total_bytes: 1,
+            complete: true,
+            collisions: 0,
+            hashed: 0,
+            reused: 0,
+            computed: 0,
+            issues: 0,
+        };
+        assert!(
+            snapshot.entry(&excluded_key).is_none(),
+            "排除条目不在发布清单中"
+        );
+        assert_eq!(
+            snapshot
+                .entry(&keep_key)
+                .map(|entry| entry.path.display_lossy()),
+            Some("keep.txt".to_owned()),
+            "发布清单下标只能定位发布条目，不能用同一序号回查完整条目"
         );
     }
 

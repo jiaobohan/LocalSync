@@ -2896,6 +2896,8 @@ fn select_picker_directory(window: &MainWindow, state: &mut UiState, models: &Mo
     window.set_mapping_root(display_path(&path).into());
     window.set_picker_open(false);
     window.set_picker_error("".into());
+    // 选择有效目录后旧的路径校验提示不再成立，随选择一起清掉。
+    window.set_dialog_error("".into());
     models.picker_entries.set_vec(Vec::new());
     state.picker_path = None;
 }
@@ -14056,9 +14058,15 @@ mod tests {
 
         load_picker_directory(&h.window, &mut h.state, &h.models, &alpha);
         assert!(h.window.get_picker_path().ends_with("alpha"));
+        h.window.set_dialog_error("旧的路径错误".into());
         select_picker_directory(&h.window, &mut h.state, &h.models);
         assert!(!h.window.get_picker_open());
         assert!(h.window.get_mapping_root().ends_with("alpha"));
+        assert_eq!(
+            h.window.get_dialog_error(),
+            "",
+            "选择目录后应清掉旧的校验提示"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
