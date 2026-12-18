@@ -121,11 +121,16 @@ $env:ANDROID_PLATFORM = 'android-35'
 $env:ANDROID_JAR = $jar
 $env:ANDROID_D8_JAR = $d8Jar
 $pageFlag = '-C link-arg=-Wl,-z,max-page-size=16384'
-if (-not [string]::IsNullOrEmpty($env:RUSTFLAGS)) {
+if ([string]::IsNullOrEmpty($env:RUSTFLAGS)) {
+    $env:RUSTFLAGS = $pageFlag
+}
+elseif ($env:RUSTFLAGS -notmatch 'max-page-size=16384') {
     $env:RUSTFLAGS = "$($env:RUSTFLAGS.TrimEnd()) $pageFlag"
 }
-else {
-    $env:RUSTFLAGS = $pageFlag
+
+if ([string]::IsNullOrEmpty($env:SKIA_BINARIES_URL) -and -not [string]::IsNullOrEmpty($env:LOCALSYNC_SKIA_CACHE_DIR)) {
+    $cacheDir = $env:LOCALSYNC_SKIA_CACHE_DIR.TrimEnd([char[]]@('\', '/'))
+    $env:SKIA_BINARIES_URL = "file://$cacheDir/{tag}/skia-binaries-{key}.tar.gz"
 }
 
 Write-Log 'cargo ndk build'
@@ -160,12 +165,21 @@ $classFiles = @(Get-ChildItem -LiteralPath $classesDir -Recurse -File -Filter '*
 $d8Args = @('--lib', $jar, '--min-api', '30', '--output', $dexDir) + $classFiles
 Invoke-Native -FilePath $d8 -ArgumentList $d8Args
 
+Write-Log 'aapt2 compile'
+$resDir = Join-Path $repoRoot 'crates\ui\android\res'
+if (-not (Test-Path -LiteralPath $resDir -PathType Container)) {
+    Fail "缺少 Android 资源目录：$resDir"
+}
+$resZip = Join-Path $outDir 'resources.zip'
+Invoke-Native -FilePath $aapt2 -ArgumentList @('compile', '--dir', $resDir, '-o', $resZip)
+
 Write-Log 'aapt2 link'
 $baseApk = Join-Path $outDir 'base.apk'
 $aapt2Args = @(
     'link', '-o', $baseApk, '-I', $jar,
     '--manifest', (Join-Path $repoRoot 'crates\ui\android\AndroidManifest.xml'),
-    '--min-sdk-version', '30', '--target-sdk-version', '35'
+    '--min-sdk-version', '30', '--target-sdk-version', '35',
+    $resZip
 )
 Invoke-Native -FilePath $aapt2 -ArgumentList $aapt2Args
 

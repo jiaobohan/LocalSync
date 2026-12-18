@@ -49,6 +49,11 @@ slint = { workspace = true, features = [
 [build-dependencies]
 slint-build.workspace = true
 
+# Windows exe 的文件图标（资源管理器 / 快捷方式）；仅 Windows 主机、Windows 目标
+# 时由 build.rs 编译，交叉构建 Android 时不参与链接。
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = { workspace = true }
+
 # 无头测试后端：在单测里真实创建 Slint 组件并断言配对 / 信任事件的应用结果，
 # 不打开窗口；`renderer-software` 让 `take_snapshot` 可用于布局像素断言。
 # 版本必须与 slint 精确一致（crate 自身要求 `=x.y.z`）。

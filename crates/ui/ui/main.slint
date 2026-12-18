@@ -1551,6 +1551,8 @@ component FilterInputChip inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "LocalSync";
+    // 桌面窗口 / 任务栏图标；与 Windows exe、Android 启动器共用 assets/icon.svg 设计源。
+    icon: @image-url("../assets/icon.svg");
     preferred-width: root.mobile ? 360px : 960px;
     preferred-height: root.mobile ? 760px : 640px;
     min-width: root.mobile ? 0px : 640px;

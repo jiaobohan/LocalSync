@@ -24,7 +24,7 @@
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 已完成（2026-12-04） |
 | M7 | 桌面 UI | Slint 三平台构建与界面 | L | 已完成（2026-12-15） |
 | M8 | Android | 胶水层、前台服务、存储模型 | L | 已完成（2026-12-17） |
-| M9 | 发布准备 | 许可、打包、文档 | S | 未开始 |
+| M9 | 发布准备 | 许可、打包、文档 | S | 进行中；2026-12-18 应用图标已接入 |
 
 规模为数量级估算（S ≈ 数天，M ≈ 1–2 周，L ≈ 数周），用于排序而非承诺。
 
@@ -63,11 +63,18 @@ M0–M8 期间的关键决策见「决策节点」；M1 的 UDP 实测结论见�
 
 数据面调参（单流收窗口 4 MiB、连接窗口 16 MiB、MTU 1452、初始 RTT 50 ms）与 fsync 批量化、预取流水线的依据在 `transport::Tuning` 注释与 `doc/Design.md`「传输与执行」。待真机验证：流水线收益随 RTT 增长，回环只能看到 +0～3%；断电自愈与 1 MiB 进度粒度只能在真机复测。没有真机数据前不得宣称“小文件快 N 倍”。
 
-### M9 发布准备（S）
+### M9 发布准备（S，进行中：2026-12-18）
 
 **目标**：可安装、合规、可支持。
 
 **交付**：MSI / deb / APK 打包与签名；Windows 防火墙规则预置；应用图标；用户文档与排障引导；GPLv3 合规检查（许可已于 2026-12-04 选定，`LICENSE` 与各 crate 的 `license.workspace` 已就位）。
+
+| 切片 | 内容 | 状态 |
+| --- | --- | --- |
+| 应用图标 | `crates/ui/assets/icon.svg` 设计源；桌面窗口图标、Windows exe 资源、Android 自适应 / 单色启动器图标 | 接入完成（2026-12-18）：Windows exe 图标提取与 Android 资源编译 / 链接通过 |
+| 发布打包与文档 | MSI / deb / APK 打包与签名、Windows 防火墙规则、用户文档与排障引导、GPLv3 合规检查 | 未开始 |
+
+**证据（应用图标，2026-12-18）**：`cargo build -p localsync-ui --offline` 编译 `Window.icon` 与 Windows 资源，从产物 `localsync-ui.exe` 提取到 32×32 图标；`aapt2 compile --dir crates/ui/android/res` 与 `aapt2 link`（清单 + 编译资源包）通过，`aapt2 dump resources` 列出 `color/ic_launcher_background`、`drawable/ic_launcher_foreground`、`drawable/ic_launcher_monochrome`、`mipmap/ic_launcher`；按 `doc/Dev.md`「T1 验证据」配置 Skia 预编译包后执行 `tools/android/build-apk.sh` 重建 APK 通过，`aapt2 dump resources target/apk/localsync.apk` 列出同一组图标资源，`aapt2 dump xmltree target/apk/localsync.apk` 确认 `icon` / `roundIcon` 指向 `@mipmap/ic_launcher`。
 
 **退出标准**：三端安装包可装可跑，许可合规。
 

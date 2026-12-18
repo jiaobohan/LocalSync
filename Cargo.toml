@@ -41,6 +41,8 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time"] }
 slint = { version = "=1.18.1", default-features = false }
 slint-build = "=1.18.1"
+# Windows exe 图标资源编译（仅 ui 的 Windows 构建脚本使用）。
+embed-resource = "3.0.12"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

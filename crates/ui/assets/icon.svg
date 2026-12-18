@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 圆角品牌底 -->
+  <rect width="1024" height="1024" rx="224" fill="#0f766e"/>
+
+  <!-- 双向循环箭头：形状相同、颜色不同 -->
+  <g fill="none" stroke-width="68" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 283.77 421.34 A 242 242 0 0 1 736.38 421.34" stroke="#f5f5f2"/>
+    <path d="M 740.23 602.66 A 242 242 0 0 1 287.62 602.66" stroke="#99f6e4"/>
+  </g>
+  <path d="M 755.86 469.55 L 786.22 336.49 L 641.58 394.93 Z"
+        fill="#f5f5f2" stroke="#f5f5f2" stroke-width="28" stroke-linejoin="round"/>
+  <path d="M 268.14 554.45 L 237.78 687.51 L 382.42 629.07 Z"
+        fill="#99f6e4" stroke="#99f6e4" stroke-width="28" stroke-linejoin="round"/>
+
+  <!-- 中央折叠文件 -->
+  <path d="M 424 416 Q 424 394 446 394 H 536 L 600 458 V 608 Q 600 630 578 630 H 446 Q 424 630 424 608 Z"
+        fill="#f5f5f2"/>
+  <path d="M 536 394 V 442 Q 536 458 552 458 H 600 Z" fill="#99f6e4"/>
+</svg>

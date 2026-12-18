@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 crates/ui/assets/icon.svg 导出：只含前景字形，圆角底由自适应图标背景层提供。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 字形等比缩放到 66dp 安全圆内（最大半径约 32.3dp），画布中心对齐 108dp 中心。 -->
+    <group
+        android:scaleX="0.095"
+        android:scaleY="0.095"
+        android:translateX="5.36"
+        android:translateY="5.36">
+        <!-- 双向循环箭头 -->
+        <path
+            android:pathData="M 283.77,421.34 A 242,242 0 0 1 736.38,421.34"
+            android:fillColor="#00000000"
+            android:strokeColor="#FFF5F5F2"
+            android:strokeWidth="68"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 740.23,602.66 A 242,242 0 0 1 287.62,602.66"
+            android:fillColor="#00000000"
+            android:strokeColor="#FF99F6E4"
+            android:strokeWidth="68"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 755.86,469.55 L 786.22,336.49 L 641.58,394.93 Z"
+            android:fillColor="#FFF5F5F2"
+            android:strokeColor="#FFF5F5F2"
+            android:strokeWidth="28"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 268.14,554.45 L 237.78,687.51 L 382.42,629.07 Z"
+            android:fillColor="#FF99F6E4"
+            android:strokeColor="#FF99F6E4"
+            android:strokeWidth="28"
+            android:strokeLineJoin="round" />
+        <!-- 中央折叠文件 -->
+        <path
+            android:pathData="M 424,416 Q 424,394 446,394 H 536 L 600,458 V 608 Q 600,630 578,630 H 446 Q 424,630 424,608 Z"
+            android:fillColor="#FFF5F5F2" />
+        <path
+            android:pathData="M 536,394 V 442 Q 536,458 552,458 H 600 Z"
+            android:fillColor="#FF99F6E4" />
+    </group>
+</vector>

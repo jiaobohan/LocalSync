@@ -38,7 +38,8 @@ scripts\package.bat --target android --offline
 - 桌面包只打当前主机：Windows 为 zip，Linux 为 tar.gz，内含 `localsync-ui`、`localsync` 与 `LICENSE`；
 - 产物统一写 `dist/`（不入库），桌面包暂存目录在 `target/package/`；`--debug` 产物文件名带 `-debug`，`--no-build` 跳过重新构建，`DIST_DIR` 可覆盖输出目录；
 - Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
-- Windows 的 `*.bat` 只调用系统自带的 `powershell.exe` 执行同目录 `*.ps1`，不查找或依赖 bash。
+- Windows 的 `*.bat` 只调用系统自带的 `powershell.exe` 执行同目录 `*.ps1`，不查找或依赖 bash；
+- 应用图标以 `crates/ui/assets/icon.svg` 为设计源：桌面窗口图标由 `crates/ui/ui/main.slint` 的 `MainWindow.icon` 直接引用；Windows exe 文件图标由 `assets/app.rc` + `icon.ico` 经 `build.rs` 的 `embed-resource` 嵌入（仅 Windows 主机且目标为 Windows 时执行，交叉构建 Android 等非 Windows 目标不参与链接）；Android 启动器图标在 `crates/ui/android/res`（自适应背景 / 前景 / 单色三层），构建脚本先 `aapt2 compile --dir`，再把编译包作为位置参数传给 `aapt2 link`（`-R` 是 overlay 语义，不能用于普通资源包）。
 
 ### Android 交叉构建
 
@@ -52,7 +53,7 @@ cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli
 
 ### T1 验证据（`tools/t1-spike`，一次性）
 
-Slint 走 Android 后端必须带 Skia 预编译包（`i-slint-renderer-skia`）。直连 GitHub 下载会被重置时，先用代理把对应 `skia-binaries-<key>.tar.gz` 取到本地，再用 `SKIA_BINARIES_URL` 指向本地 HTTP 服务；**不要**设 `FORCE_SKIA_BINARIES_DOWNLOAD`（它走 `git rev-parse` 分支，crates.io 源码包没有 `.git`，会退回全量编译 Skia）。
+Slint 走 Android 后端必须带 Skia 预编译包（`i-slint-renderer-skia`）。直连 GitHub 下载不可用时会退回源码构建（先下载 `skia` 源码再编译，耗时很长）；先用代理把对应 `skia-binaries-<key>.tar.gz` 取到本地缓存（目录结构 `<缓存根>/<tag>/skia-binaries-<key>.tar.gz`），再用 `SKIA_BINARIES_URL` 指向本地 HTTP 服务或直接使用 `file://` 模板。本仓库 `tools/android/build-apk.*` 在 `SKIA_BINARIES_URL` 未设时识别 `LOCALSYNC_SKIA_CACHE_DIR`（缓存根目录）并自动设置 `file://<缓存根>/{tag}/skia-binaries-{key}.tar.gz`。**不要**设 `FORCE_SKIA_BINARIES_DOWNLOAD`（它走 `git rev-parse` 分支，crates.io 源码包没有 `.git`，会退回全量编译 Skia）；`SKIA_BINARIES_URL` 的有无 / 取值变化会触发 `skia-bindings` 构建脚本重跑，固定使用同一种本地缓存方式可避免反复失效。
 
 ```bash
 export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
@@ -60,6 +61,8 @@ export SKIA_BINARIES_URL='http://127.0.0.1:8765/{tag}/skia-binaries-{key}.tar.gz
 export RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'   # NDK r27 默认 4 KB
 cargo apk build --lib    # → tools/t1-spike/target/debug/apk/localsync-t1.apk
 ```
+
+已有本地包时可不启动 HTTP 服务：`SKIA_BINARIES_URL='file://<缓存根>/{tag}/skia-binaries-{key}.tar.gz'`（Unix 绝对路径写作 `file:///<缓存根>/...`），或对 `tools/android/build-apk.*` 只设 `LOCALSYNC_SKIA_CACHE_DIR`。Android 构建脚本只在 `RUSTFLAGS` 缺少 16 KB 页对齐参数时追加一次，不会重复追加导致 `skia-bindings` 重新编译。
 
 `android-build` 在部分环境找不到 SDK 平台，需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`；设备侧辅助见 `tools/t1-spike/README.md`。`tools/t1-spike` 是独立 workspace，不参与主门禁。
 
@@ -112,7 +115,7 @@ cargo test --release -p localsync-engine --test perf_transfer --offline perf_man
 
 ### Android 构建
 
-APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 出清单，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
+APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 编译 `crates/ui/android/res` 并出清单，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
 
 ```bash
 export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
@@ -159,6 +162,7 @@ Windows 下使用 `scripts\build.bat --target android --release`（或 `scripts\
 | `rustix` | `platform`（`cfg(unix)`） | inotify、`statvfs`；安全封装、无 `unsafe`，Linux / Android 同一实现 |
 | `secret-service` | `platform`（Linux 桌面） | Secret Service 私钥存储；阻塞 API，不引入 tokio；Android / Windows 不编译 |
 | `slint` / `slint-build` | `ui` | GPLv3 UI；精确版本 1.18.1，`default-features = false` + winit + software |
+| `embed-resource` | `ui`（Windows 构建脚本） | 把 `assets/app.rc` 与多尺寸 `icon.ico` 编译进 `localsync-ui.exe`，供资源管理器 / 快捷方式显示应用图标；只影响 Windows 构建 |
 | `localsync-testkit` | `engine` / `proto`（dev-only） | T2 夹具；`publish = false`，不进入发布产物 |
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm，当前环境没有。`quinn` 必须这样接入：
@@ -177,7 +181,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
-| 全局 git / cargo 代理指向未运行的 `127.0.0.1:7897` | 访问 crates.io 报 `Failed to connect ... over proxy` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器改回代理地址 |
+| 全局 git / cargo 代理指向未运行的本地端口 | 访问 crates.io 报 `Failed to connect ... over proxy` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器改回代理地址 |
 | 只有 Windows 与 Android target，缺 Linux C 工具链 | `ring` / SQLite 交叉构建需要 `x86_64-linux-gnu-gcc`，本机无法完成 Debian 全量 check | Secret Service 适配已用独立临时 crate 编译验证；Debian 原生构建与钥匙环实测必须另机执行 |
 | 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址） | v1 只承诺 IPv4 局域网；IPv6-only 网络二期评估 |
 | Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`；全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |

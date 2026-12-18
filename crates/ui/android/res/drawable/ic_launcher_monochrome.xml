@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 单色主题图标：与前景同形，由系统按用户主题着色。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.095"
+        android:scaleY="0.095"
+        android:translateX="5.36"
+        android:translateY="5.36">
+        <path
+            android:pathData="M 283.77,421.34 A 242,242 0 0 1 736.38,421.34"
+            android:fillColor="#00000000"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="68"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 740.23,602.66 A 242,242 0 0 1 287.62,602.66"
+            android:fillColor="#00000000"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="68"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 755.86,469.55 L 786.22,336.49 L 641.58,394.93 Z"
+            android:fillColor="#FF000000"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="28"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 268.14,554.45 L 237.78,687.51 L 382.42,629.07 Z"
+            android:fillColor="#FF000000"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="28"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 424,416 Q 424,394 446,394 H 536 L 600,458 V 608 Q 600,630 578,630 H 446 Q 424,630 424,608 Z"
+            android:fillColor="#FF000000" />
+    </group>
+</vector>

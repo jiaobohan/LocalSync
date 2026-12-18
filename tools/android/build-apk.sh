@@ -6,7 +6,7 @@
 #   - 调试签名默认用 ~/.android/debug.keystore，可用 ANDROID_DEBUG_KEYSTORE 覆盖；
 #   - 产物 target/apk/localsync.apk（不入库）。
 #
-# 只用 javac + d8 出 classes.dex、aapt2 出清单、zipalign 做 16 KB 页面段对齐，
+# 只用 javac + d8 出 classes.dex、aapt2 编译资源并出清单、zipalign 做 16 KB 页面段对齐，
 # 因此 Java 胶水的源码必须在 crates/platform/android/java 下（Kotlin 需要额外编译器）。
 set -euo pipefail
 
@@ -56,7 +56,17 @@ export ANDROID_PLATFORM="android-35"
 export ANDROID_JAR="$JAR"
 export ANDROID_D8_JAR="$BUILD_TOOLS/lib/d8.jar"
 # NDK r27 默认 4 KB；漏掉这里真机 16 KB 页面会拒绝加载。
-export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+# 已有相同标志时不重复追加，避免 RUSTFLAGS 差异让 Cargo 误判 skia-bindings 指纹失效。
+PAGE_FLAG="-C link-arg=-Wl,-z,max-page-size=16384"
+case " ${RUSTFLAGS:-} " in
+    *"max-page-size=16384"*) ;;
+    *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$PAGE_FLAG" ;;
+esac
+# 已有本地 Skia 预编译包缓存时可显式指定根目录（<目录>/<tag>/skia-binaries-<key>.tar.gz）：
+# skia-bindings 支持 file:// URL，无需另起 HTTP 服务。
+if [ -z "${SKIA_BINARIES_URL:-}" ] && [ -n "${LOCALSYNC_SKIA_CACHE_DIR:-}" ]; then
+    export SKIA_BINARIES_URL="file://${LOCALSYNC_SKIA_CACHE_DIR%/}/{tag}/skia-binaries-{key}.tar.gz"
+fi
 
 echo "==> cargo ndk build"
 cargo ndk -t arm64-v8a --platform 30 build -p localsync-ui --lib "${PROFILE_ARGS[@]}"
@@ -71,10 +81,17 @@ echo "==> javac + d8"
 # shellcheck disable=SC2046
 "$D8" --lib "$JAR" --min-api 30 --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 
-echo "==> aapt2 link"
+echo "==> aapt2 compile + link"
+RES_DIR="crates/ui/android/res"
+if [ ! -d "$RES_DIR" ]; then
+    echo "缺少 Android 资源目录：$RES_DIR" >&2
+    exit 1
+fi
+"$AAPT2" compile --dir "$RES_DIR" -o "$OUT/resources.zip"
 "$AAPT2" link -o "$OUT/base.apk" -I "$JAR" \
     --manifest crates/ui/android/AndroidManifest.xml \
-    --min-sdk-version 30 --target-sdk-version 35
+    --min-sdk-version 30 --target-sdk-version 35 \
+    "$OUT/resources.zip"
 
 echo "==> 组装 classes.dex 与 jniLibs"
 python - "$OUT/base.apk" "$OUT/dex/classes.dex" "$OUT/jniLibs" "$OUT/unsigned.apk" <<'PY'
