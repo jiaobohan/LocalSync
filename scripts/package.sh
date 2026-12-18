@@ -201,7 +201,7 @@ Maintainer: $maintainer
 Section: net
 Priority: optional
 Installed-Size: $installed_kb
-Depends: libc6, libgcc-s1
+Depends: libc6, libgcc-s1, libfontconfig1
 Description: LAN peer-to-peer file synchronization
  LocalSync synchronizes directories between Android, Windows and Debian
  devices on the same local network. It provides strict and loose sync modes.

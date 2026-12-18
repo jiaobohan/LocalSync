@@ -158,10 +158,18 @@ fn is_unavailable(error: &SecretError) -> bool {
         return true;
     }
     let text = format!("{error} {error:?}");
+    is_unavailable_text(&text)
+}
+
+fn is_unavailable_text(text: &str) -> bool {
     [
         "ServiceUnknown",
         "NameHasNoOwner",
         "org.freedesktop.secrets was not provided",
+        // secret-service 5.1 只映射了 `Error::Address` / `InputOutput(NotFound)`，
+        // 没有映射 zbus 的初始连接失败（`Error::Connection`）：无会话总线（SSH /
+        // 无头环境）时会显示该文案。只有 `open` 用它探测钥匙环，因此仍按缺失回退。
+        "Failed to connect to address",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -170,5 +178,24 @@ fn is_unavailable(error: &SecretError) -> bool {
 fn map(error: SecretError) -> PlatformError {
     PlatformError::SecretService {
         detail: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_bus_connection_failure_is_unavailable() {
+        assert!(is_unavailable_text(
+            "zbus error: Failed to connect to address `unix:path=/run/user/1000/bus`: No such file or directory (os error 2)"
+        ));
+        assert!(is_unavailable_text(
+            "MethodError: org.freedesktop.DBus.Error.ServiceUnknown: org.freedesktop.secrets was not provided"
+        ));
+        assert!(!is_unavailable_text(
+            "SS Error: prompt dismissed or locked: org.freedesktop.Secret.Error.IsLocked"
+        ));
     }
 }

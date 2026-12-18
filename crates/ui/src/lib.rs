@@ -10921,7 +10921,7 @@ mod tests {
             file("docs/Thumbs.db", 2),
         ];
         let mut state = UiState {
-            name_filters: vec!["thumbs.db".to_owned()],
+            name_filters: vec!["Thumbs.db".to_owned()],
             ..UiState::default()
         };
         let (ignores, exact) = remote_ignore_sets(&state);
@@ -10938,7 +10938,7 @@ mod tests {
         );
         assert!(
             !tree.rows.iter().any(|row| row.name == "Thumbs.db"),
-            "实际大小写变体也应按平台归一化名被过滤"
+            "同名条目应按名称过滤隐藏"
         );
         let docs = tree.rows.iter().find(|row| row.name == "docs").unwrap();
         assert!(docs.contains_ignored, "父目录提示含被过滤内容");
@@ -10974,6 +10974,47 @@ mod tests {
             RemoteFilter::All,
         );
         assert!(tree.rows.iter().any(|row| row.name == "Thumbs.db"));
+    }
+
+    #[test]
+    fn global_name_filters_follow_platform_case_normalization() {
+        let entries = vec![
+            RemoteFileView {
+                path: PathBuf::from("docs"),
+                kind: EntryKind::Dir,
+                size: 0,
+            },
+            RemoteFileView {
+                path: PathBuf::from("docs/Thumbs.db"),
+                kind: EntryKind::File,
+                size: 2,
+            },
+        ];
+        let state = UiState {
+            name_filters: vec!["thumbs.db".to_owned()],
+            ..UiState::default()
+        };
+        let (ignores, exact) = remote_ignore_sets(&state);
+        let mut expanded = HashSet::new();
+        expanded.insert(PathBuf::from("docs"));
+        let tree = remote_tree_rows(
+            &entries,
+            &expanded,
+            &ignores,
+            &exact,
+            &HashSet::new(),
+            RemoteFilter::All,
+        );
+        let docs = tree.rows.iter().find(|row| row.name == "docs").unwrap();
+        let thumb = tree.rows.iter().find(|row| row.name == "Thumbs.db");
+        if localsync_platform::path_style() == PathStyle::Insensitive {
+            assert!(thumb.is_none(), "大小写不敏感平台应折叠大小写后命中过滤");
+            assert!(docs.contains_ignored, "父目录提示含被过滤内容");
+        } else {
+            let thumb = thumb.expect("大小写敏感平台不同大小写是不同名称");
+            assert!(!thumb.ignored);
+            assert!(!docs.contains_ignored);
+        }
     }
 
     #[test]
