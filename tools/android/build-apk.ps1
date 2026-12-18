@@ -138,10 +138,14 @@ $outDir = Join-Path $repoRoot 'target\apk'
 $classesDir = Join-Path $outDir 'classes'
 $dexDir = Join-Path $outDir 'dex'
 $jniDir = Join-Path $outDir 'jniLibs\arm64-v8a'
+$assetsDir = Join-Path $outDir 'assets'
 if (Test-Path -LiteralPath $outDir) {
     Remove-Item -LiteralPath $outDir -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $classesDir, $dexDir, $jniDir | Out-Null
+New-Item -ItemType Directory -Force -Path $classesDir, $dexDir, $jniDir, (Join-Path $assetsDir 'doc') | Out-Null
+Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $assetsDir 'LICENSE')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md') -Destination (Join-Path $assetsDir 'THIRD-PARTY-NOTICES.md')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'doc\UserGuide.md') -Destination (Join-Path $assetsDir 'doc\UserGuide.md')
 
 $env:ANDROID_NDK_HOME = $ndk
 $env:ANDROID_NDK = $ndk
@@ -206,7 +210,8 @@ $baseApk = Join-Path $outDir 'base.apk'
 $aapt2Args = @(
     'link', '-o', $baseApk, '-I', $jar,
     '--manifest', (Join-Path $repoRoot 'crates\ui\android\AndroidManifest.xml'),
-    '--min-sdk-version', '30', '--target-sdk-version', '35'
+    '--min-sdk-version', '30', '--target-sdk-version', '35',
+    '-A', $assetsDir
 )
 if ($profileDir -eq 'debug') {
     $aapt2Args += '--debug-mode'

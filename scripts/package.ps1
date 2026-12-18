@@ -19,7 +19,8 @@ function Show-Usage {
   -h, --help           显示本条帮助
 
 产物：
-  - 桌面：dist\localsync-<版本>-windows-<arch>.zip（含两个 exe、LICENSE 与 setup-firewall.ps1）
+  - 桌面：dist\localsync-<版本>-windows-<arch>.zip（含两个 exe、setup-firewall.ps1、LICENSE、
+          THIRD-PARTY-NOTICES.md 与 doc/UserGuide.md）
   - Android：dist\localsync-<版本>-android-arm64-v8a.apk
 
 环境变量：
@@ -122,10 +123,14 @@ function Package-Desktop {
     $uiBin = Join-Path $repoRoot "target\$profileDir\localsync-ui.exe"
     $cliBin = Join-Path $repoRoot "target\$profileDir\localsync.exe"
     $license = Join-Path $repoRoot 'LICENSE'
+    $notices = Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md'
+    $userGuide = Join-Path $repoRoot 'doc\UserGuide.md'
     $firewall = Join-Path $repoRoot 'scripts\windows\setup-firewall.ps1'
     Assert-File $uiBin
     Assert-File $cliBin
     Assert-File $license
+    Assert-File $notices
+    Assert-File $userGuide
     Assert-File $firewall
 
     $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
@@ -144,6 +149,9 @@ function Package-Desktop {
     Copy-Item -LiteralPath $uiBin -Destination (Join-Path $stage 'localsync-ui.exe')
     Copy-Item -LiteralPath $cliBin -Destination (Join-Path $stage 'localsync.exe')
     Copy-Item -LiteralPath $license -Destination (Join-Path $stage 'LICENSE')
+    Copy-Item -LiteralPath $notices -Destination (Join-Path $stage 'THIRD-PARTY-NOTICES.md')
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'doc') | Out-Null
+    Copy-Item -LiteralPath $userGuide -Destination (Join-Path $stage 'doc\UserGuide.md')
     Copy-Item -LiteralPath $firewall -Destination (Join-Path $stage 'setup-firewall.ps1')
 
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null

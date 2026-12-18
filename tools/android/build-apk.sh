@@ -83,7 +83,10 @@ else
 fi
 
 rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/jniLibs"
+mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/jniLibs" "$OUT/assets/doc"
+cp LICENSE "$OUT/assets/LICENSE"
+cp THIRD-PARTY-NOTICES.md "$OUT/assets/THIRD-PARTY-NOTICES.md"
+cp doc/UserGuide.md "$OUT/assets/doc/UserGuide.md"
 
 export ANDROID_NDK_HOME="$NDK"
 export ANDROID_NDK="$NDK"
@@ -128,6 +131,7 @@ AAPT2_LINK=(
     link -o "$OUT/base.apk" -I "$JAR"
     --manifest crates/ui/android/AndroidManifest.xml
     --min-sdk-version 30 --target-sdk-version 35
+    -A "$OUT/assets"
 )
 if [ "$PROFILE_DIR" = "debug" ]; then
     AAPT2_LINK+=(--debug-mode)

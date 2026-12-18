@@ -12,6 +12,8 @@
 | SQLite schema、事务边界、迁移规则 | `doc/Database.md` |
 | 测试基建、夹具、故障注入点、恶意语料 | `doc/Testing.md` |
 | 界面结构、交互契约、统计口径 | `doc/UI.md` |
+| 用户安装、使用与排障 | `doc/UserGuide.md` |
+| 许可合规口径、分发义务与第三方声明 | `doc/Compliance.md` + `THIRD-PARTY-NOTICES.md` |
 | 构建方式、门禁命令、依赖理由、环境限制、真机验收 | `doc/Dev.md` |
 | 里程碑、退出标准、验收结论、决策节点、风险 | `doc/Roadmap.md` |
 | 仓库结构、分层、数据归属 | 本文件 |

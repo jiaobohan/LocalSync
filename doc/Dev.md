@@ -35,13 +35,24 @@ scripts\package.bat --offline
 scripts\package.bat --target android --offline
 ```
 
-- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），内含 `localsync-ui.exe`、`localsync.exe`、`LICENSE` 与 `setup-firewall.ps1`；Linux 为 tar.gz（内含两个可执行文件与 `LICENSE`）并同时生成 deb，deb 安装到 `/usr/bin`，附带 `.desktop`、`icon.svg` 与版权文件；
+- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），内含 `localsync-ui.exe`、`localsync.exe`、`setup-firewall.ps1`、`LICENSE`、`THIRD-PARTY-NOTICES.md` 与 `doc/UserGuide.md`；Linux 为 tar.gz（内含两个可执行文件与同一组文档 / 许可文件）并同时生成 deb，deb 安装到 `/usr/bin`，附带 `.desktop`、`icon.svg`，并把 `LICENSE`（作为 `copyright`）、`THIRD-PARTY-NOTICES.md` 与 `doc/UserGuide.md` 装入 `/usr/share/doc/localsync`；
 - Windows 防火墙规则由随包脚本维护：解压后管理员运行 `setup-firewall.ps1`，按当前目录的 `localsync-ui.exe` / `localsync.exe` 路径写入 UDP 入站规则（覆盖 QUIC 与 UDP 5354 广播发现），`-Remove` 移除同名规则；程序移动目录后重新运行即可覆盖旧规则；
 - Linux deb 由 `dpkg-deb --root-owner-group --build` 组装，需要 `dpkg-deb`；文件名 `localsync_<版本>_<amd64|arm64>.deb`，`LOCALSYNC_MAINTAINER` 可覆盖 `Maintainer` 字段，debug 包的 Debian 版本号带 `~debug`；
 - 产物统一写 `dist/`（不入库），桌面包暂存目录在 `target/package/`；`--debug` 产物文件名带 `-debug`，`--no-build` 跳过重新构建，`DIST_DIR` 可覆盖输出目录；
 - Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
 - Windows 的 `*.bat` 只调用系统自带的 `powershell.exe` 执行同目录 `*.ps1`，不查找或依赖 bash；
 - 应用图标以 `crates/ui/assets/icon.svg` 为设计源：桌面窗口图标由 `crates/ui/ui/main.slint` 的 `MainWindow.icon` 直接引用；Windows exe 文件图标由 `assets/app.rc` + `icon.ico` 经 `build.rs` 的 `embed-resource` 嵌入（仅 Windows 主机且目标为 Windows 时执行，交叉构建 Android 等非 Windows 目标不参与链接）；Android 启动器图标在 `crates/ui/android/res`（自适应背景 / 前景 / 单色三层），构建脚本先 `aapt2 compile --dir`，再把编译包作为位置参数传给 `aapt2 link`（`-R` 是 overlay 语义，不能用于普通资源包）。
+
+### 许可合规检查
+
+`doc/UserGuide.md` 与 `THIRD-PARTY-NOTICES.md` 随三端产物分发；APK 由 `aapt2 link -A` 把同一组文档作为 `assets/` 条目打包。义务与产物清单见 `doc/Compliance.md`。
+
+```bash
+python scripts/check-licenses.py --offline          # 工作区许可字段与依赖表达式兼容性
+python scripts/check-licenses.py --offline --list   # 追加列出全部第三方包与许可表达式
+```
+
+该脚本不进四条门禁，依赖变动或发布打包前执行；检查输出中的计数与日志不写入文档。
 
 ### Android 交叉构建
 
@@ -117,7 +128,7 @@ cargo test --release -p localsync-engine --test perf_transfer --offline perf_man
 
 ### Android 构建
 
-APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 编译 `crates/ui/android/res` 并出清单，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
+APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 编译 `crates/ui/android/res` 并以 `-A` 把 `LICENSE`、`THIRD-PARTY-NOTICES.md` 与 `doc/UserGuide.md` 作为 `assets/` 打入 APK，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
 
 ```bash
 export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
