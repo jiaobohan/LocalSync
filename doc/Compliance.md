@@ -35,6 +35,6 @@
 
 ## 四、发布前检查
 
-- 运行 `python scripts/check-licenses.py --offline`，确认工作区许可与全部解析依赖许可检查通过；依赖变化时用 `--list` 核对完整清单并更新 `THIRD-PARTY-NOTICES.md`。
+- 按 `doc/Dev.md`「许可合规检查」执行工作区与解析依赖的许可检查；依赖变化时用 `--list` 核对完整清单并更新 `THIRD-PARTY-NOTICES.md`。
 - 生成三端产物后检查合规文件是否齐全：Windows zip 列出 `LICENSE`、`THIRD-PARTY-NOTICES.md`、`doc/UserGuide.md` 与 `setup-firewall.ps1`；Linux 检查 tar.gz 与 deb 的 `/usr/share/doc/localsync`；Android 用 `aapt2` 或 unzip 检查 APK 的 `assets/` 条目。
 - 检查结果与证据写入 `doc/Roadmap.md`，本节不记录日期与验收结论。

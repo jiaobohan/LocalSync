@@ -13,7 +13,7 @@
 | Android 包 | `cmdline-tools;19.0`、`platform-tools;37.0.3`、`platforms;android-35`、`build-tools;35.0.0`、`ndk;27.3.13750724`（r27d） |
 | `ANDROID_NDK_HOME` | `%ANDROID_HOME%\ndk\27.3.13750724` |
 | cargo-ndk / cargo-apk | 4.1.2 / 0.10.0 |
-| JDK | 17（AGP 8.x 要求） |
+| JDK | 17（Android 构建链的 `javac` / `d8` / `apksigner`） |
 
 ### 构建与打包脚本
 
@@ -35,8 +35,8 @@ scripts\package.bat --offline
 scripts\package.bat --target android --offline
 ```
 
-- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），内含 `localsync-ui.exe`、`localsync.exe`、`setup-firewall.ps1`、`LICENSE`、`THIRD-PARTY-NOTICES.md` 与 `doc/UserGuide.md`；Linux 为 tar.gz（内含两个可执行文件与同一组文档 / 许可文件）并同时生成 deb，deb 安装到 `/usr/bin`，附带 `.desktop`、`icon.svg`，并把 `LICENSE`（作为 `copyright`）、`THIRD-PARTY-NOTICES.md` 与 `doc/UserGuide.md` 装入 `/usr/share/doc/localsync`；
-- Windows 防火墙规则由随包脚本维护：解压后管理员运行 `setup-firewall.ps1`，按当前目录的 `localsync-ui.exe` / `localsync.exe` 路径写入 UDP 入站规则（覆盖 QUIC 与 UDP 5354 广播发现），`-Remove` 移除同名规则；程序移动目录后重新运行即可覆盖旧规则；
+- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），Linux 为 tar.gz 并同时生成 deb（安装到 `/usr/bin`，附带 `.desktop`、`icon.svg`）；各产物必须携带的合规文件与目录约定见 `doc/Compliance.md`「分发产物与义务」；
+- Windows 防火墙由随包 `setup-firewall.ps1` 维护（按当前程序目录写入 / 移除两条 UDP 入站规则，用法见 `doc/UserGuide.md`「安装、升级与卸载」）；
 - Linux deb 由 `dpkg-deb --root-owner-group --build` 组装，需要 `dpkg-deb`；文件名 `localsync_<版本>_<amd64|arm64>.deb`，`LOCALSYNC_MAINTAINER` 可覆盖 `Maintainer` 字段，debug 包的 Debian 版本号带 `~debug`；
 - 产物统一写 `dist/`（不入库），桌面包暂存目录在 `target/package/`；`--debug` 产物文件名带 `-debug`，`--no-build` 跳过重新构建，`DIST_DIR` 可覆盖输出目录；
 - Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
@@ -45,14 +45,14 @@ scripts\package.bat --target android --offline
 
 ### 许可合规检查
 
-`doc/UserGuide.md` 与 `THIRD-PARTY-NOTICES.md` 随三端产物分发；APK 由 `aapt2 link -A` 把同一组文档作为 `assets/` 条目打包。义务与产物清单见 `doc/Compliance.md`。
+命令如下（不进四条门禁，依赖变动或发布打包前执行；检查输出中的计数与日志不写入文档）：
 
 ```bash
 python scripts/check-licenses.py --offline          # 工作区许可字段与依赖表达式兼容性
 python scripts/check-licenses.py --offline --list   # 追加列出全部第三方包与许可表达式
 ```
 
-该脚本不进四条门禁，依赖变动或发布打包前执行；检查输出中的计数与日志不写入文档。
+许可口径、检查器规则与三端合规文件清单见 `doc/Compliance.md`。
 
 ### Android 交叉构建
 
@@ -60,24 +60,9 @@ python scripts/check-licenses.py --offline --list   # 追加列出全部第三�
 cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli
 ```
 
-- **最低 API 30**：`mdns-sd` 依赖的 `if_addrs` 需要 bionic 的 `getifaddrs`（API 30 起提供），与全文件权限的起始版本一致；
+- **最低 API 30**：平台约束见 `doc/Design.md`「平台要点」；`mdns-sd` 依赖的 `if_addrs` 需要 bionic 的 `getifaddrs`（API 30 起提供）；
 - 需要 `ANDROID_HOME` 与 `ANDROID_NDK_HOME`；`--platform` 不能写成 `-p`（`-p` 是 `--package`，cargo-ndk 会 panic）；
 - 只保证 host 目标，Linux 二进制在目标机原生构建最省事。
-
-### T1 验证据（`tools/t1-spike`，一次性）
-
-Slint 走 Android 后端必须带 Skia 预编译包（`i-slint-renderer-skia`）。直连 GitHub 下载不可用时会退回源码构建（先下载 `skia` 源码再编译，耗时很长）；先用代理把对应 `skia-binaries-<key>.tar.gz` 取到本地缓存（目录结构 `<缓存根>/<tag>/skia-binaries-<key>.tar.gz`），再用 `SKIA_BINARIES_URL` 指向本地 HTTP 服务或直接使用 `file://` 模板。本仓库 `tools/android/build-apk.*` 在 `SKIA_BINARIES_URL` 未设时识别 `LOCALSYNC_SKIA_CACHE_DIR`（缓存根目录）并自动设置 `file://<缓存根>/{tag}/skia-binaries-{key}.tar.gz`。**不要**设 `FORCE_SKIA_BINARIES_DOWNLOAD`（它走 `git rev-parse` 分支，crates.io 源码包没有 `.git`，会退回全量编译 Skia）；`SKIA_BINARIES_URL` 的有无 / 取值变化会触发 `skia-bindings` 构建脚本重跑，固定使用同一种本地缓存方式可避免反复失效。
-
-```bash
-export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
-export SKIA_BINARIES_URL='http://127.0.0.1:8765/{tag}/skia-binaries-{key}.tar.gz'
-export RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'   # NDK r27 默认 4 KB
-cargo apk build --lib    # → tools/t1-spike/target/debug/apk/localsync-t1.apk
-```
-
-已有本地包时可不启动 HTTP 服务：`SKIA_BINARIES_URL='file://<缓存根>/{tag}/skia-binaries-{key}.tar.gz'`（Unix 绝对路径写作 `file:///<缓存根>/...`），或对 `tools/android/build-apk.*` 只设 `LOCALSYNC_SKIA_CACHE_DIR`。Android 构建脚本只在 `RUSTFLAGS` 缺少 16 KB 页对齐参数时追加一次，不会重复追加导致 `skia-bindings` 重新编译。
-
-`android-build` 在部分环境找不到 SDK 平台，需要显式 `ANDROID_JAR` / `ANDROID_D8_JAR`；设备侧辅助见 `tools/t1-spike/README.md`。`tools/t1-spike` 是独立 workspace，不参与主门禁。
 
 ## 二、仓库结构
 
@@ -128,7 +113,7 @@ cargo test --release -p localsync-engine --test perf_transfer --offline perf_man
 
 ### Android 构建
 
-APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 编译 `crates/ui/android/res` 并以 `-A` 把 `LICENSE`、`THIRD-PARTY-NOTICES.md` 与 `doc/UserGuide.md` 作为 `assets/` 打入 APK，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`。
+APK 由 `tools/android/build-apk.sh`（Unix / Git Bash）或 `tools/android/build-apk.ps1`（Windows 原生 PowerShell，不依赖 bash）组装：`cargo ndk` 出 cdylib，`javac` + `d8` 出 `classes.dex`，`aapt2` 编译 `crates/ui/android/res` 并把合规文件作为 `assets/` 打入 APK，`zipalign` 做 16 KB 页面段对齐，`apksigner` 签名。APK 清单的唯一来源是 `crates/ui/android/AndroidManifest.xml`；合规文件组成见 `doc/Compliance.md`「分发产物与义务」。
 
 ```bash
 export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
@@ -144,13 +129,12 @@ tools/android/build-apk.sh            # → target/apk/localsync.apk（加 --rel
 
 Windows 下使用 `scripts\build.bat --target android --release`（或 `scripts\package.bat --target android --release`），底层调用 `tools/android/build-apk.ps1`；环境变量用 `set` 或 `$env:` 设置，不需要 Git Bash。
 
+- Skia 预编译包：`tools/android/build-apk.*` 在 `SKIA_BINARIES_URL` 未设时识别 `LOCALSYNC_SKIA_CACHE_DIR`（缓存根目录）并自动设置 `file://<缓存根>/{tag}/skia-binaries-{key}.tar.gz`；也可直接设置 `SKIA_BINARIES_URL`。**不要**设 `FORCE_SKIA_BINARIES_DOWNLOAD`（它走 `git rev-parse` 分支，crates.io 源码包没有 `.git`，会退回全量源码编译 Skia）；`SKIA_BINARIES_URL` 的有无 / 取值变化会触发 `skia-bindings` 构建脚本重跑，固定使用同一种本地缓存方式可避免反复失效；
 - 发布签名：`--release` 必须设置 `ANDROID_KEYSTORE`（签名库路径）、`ANDROID_KEY_ALIAS`、`ANDROID_KEYSTORE_PASS`，`ANDROID_KEY_PASS` 可选（缺省与 KeyStore 密码相同）；`apksigner` 通过 `--ks-pass env:...` / `--key-pass env:...` 从环境变量取密码，密码不出现在命令行，密钥库与密码不入库；debug 构建仍使用 `~/.android/debug.keystore`（可用 `ANDROID_DEBUG_KEYSTORE` 覆盖），release 不会回退到调试签名；
 - 清单不写死 `android:debuggable`：debug 由 `aapt2 link --debug-mode` 注入，release 保持非 debuggable；签名后执行 `apksigner verify` 校验产物；
-- 不走 Gradle：`cargo-apk` 不编译 Java、清单里也没有 `<service>`，而本机 Gradle 8.2 / AGP 组合对 SDK 35 不友好；脚本沿用 T1 已验过的 build-tools 流程；
-- Java 胶水源码在 `crates/platform/android/java`，Rust 入口是 `crates/platform/src/{jni,glue,foreground,network}.rs`（方法名与 JNI 签名一一对应）；
+- 构建链不使用 Gradle；Java 胶水源码在 `crates/platform/android/java`，Rust 入口是 `crates/platform/src/{jni,glue,foreground,network}.rs`（方法名与 JNI 签名一一对应），打包链决策见 `doc/Roadmap.md`「决策节点」；
 - 启动组件是 `dev.localsync.MainActivity`（继承 `NativeActivity`，只为把 Activity 交给胶水层做运行时授权），`am start -n dev.localsync/dev.localsync.MainActivity`；
-- debug APK 约 535 MB（Skia 调试符号未 strip），`adb install` 约 20 s；产物与 `target/` 一样不入库；
-- 改动 `ui` / `platform` / `fs` 时跑 NDK check；真机安装授权见「环境限制」。
+- 产物与 `target/` 一样不入库；改动 `ui` / `platform` / `fs` 时跑 NDK check；真机安装授权见「环境限制」；一次性真机探针 `tools/t1-spike` 是独立 workspace，不参与主门禁。
 
 ## 四、依赖与理由
 
@@ -188,25 +172,21 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 不要打开 `quinn` 默认特性（会拉进 `aws-lc-rs`）。`proto::Digest` 只是 32 字节不透明值，哈希的唯一生产实现属于 `fs`。
 
-## 五、契约冻结
+## 五、环境限制
 
-`proto_version = 2` 是当前冻结契约：枚举变体与结构体字段只追加到末尾；语义变更提升 `proto_version` 并单独立项；修改 `crates/proto` 必须同步 `doc/Protocol.md` 与会话级桩测试；`proto` 里禁止业务判定与平台 `cfg`。完整规则见 `doc/Protocol.md` 开头。
-
-## 六、环境限制
+产品平台约束（仅 IPv4、Android 最低 API 30 等）见 `doc/Design.md`；本表只记录开发机 / 构建测试环境限制。
 
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
 | 全局 git / cargo 代理指向未运行的本地端口 | 访问 crates.io 报 `Failed to connect ... over proxy` | 仓库根 `.cargo/config.toml` 已显式 `[http] proxy = ""`；需要代理的机器改回代理地址 |
-| 只有 Windows 与 Android target，缺 Linux C 工具链 | `ring` / SQLite 交叉构建需要 `x86_64-linux-gnu-gcc`，本机无法完成 Debian 全量 check | Secret Service 适配已用独立临时 crate 编译验证；Debian 原生构建与钥匙环实测必须另机执行 |
-| 仅 IPv4 | `discovery` 过滤 IPv6（端点绑定 IPv4 通配地址） | v1 只承诺 IPv4 局域网；IPv6-only 网络二期评估 |
-| Android 最低 API 30 | `if_addrs` 需要 `getifaddrs`；全文件权限同样自 API 30 起 | 低于 Android 11 的设备不支持，属产品范围决定 |
+| 只有 Windows 与 Android target，缺 Linux C 工具链 | `ring` / SQLite 交叉构建需要 `x86_64-linux-gnu-gcc`，本机无法完成 Debian 全量 check | Debian 原生构建与钥匙环实测在 Debian 主机执行（验收见 `doc/Roadmap.md`） |
 | Android 真机 USB 安装 | 开发者选项未开「USB 安装」或设备锁屏时，`adb install` 报 `INSTALL_FAILED_ABORTED: User rejected permissions` | 安装前唤醒并解锁，在开发者选项授权「USB 安装」 |
 
-## 七、门禁结果
+## 六、门禁结果
 
-门禁命令只在本文件第三节定义；执行结果不落文档，以本地输出为准。`ignored` 用例只在「定向回归」维护，里程碑验收结论（日期 + 结论 + 未关闭项）写 `doc/Roadmap.md`。
+执行结果不落文档，以本地输出为准；里程碑验收结论写 `doc/Roadmap.md`，证据与记录格式约定见 `AGENTS.md`。
 
-## 八、真机验收项
+## 七、真机验收项
 
 只记「哪台机器、哪些项、结论」，不附截图。机器用平台 + 系统版本标注（如「Android 16 真机」「Windows 11 桌面」），不写具体设备型号。
 
@@ -217,8 +197,4 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 | 主题与排版 | 主题 token 单一来源；中文无缺字 / 截断；长路径省略且可看全；数字与进度不抖动 |
 | 状态覆盖 | 无设备 / 发现中 / 已发现 / 连接中 / 已连接 / 断开 / 未配对 / 配对失败；无映射 / 未选本机目录 / 授权撤销；预演（空 / 仅新增 / 覆盖 / 删除）/ 进度 / 完成 / 待定 / 校验失败；冲突三选项 / 严格删除确认 / 回收站各态；错误给可读原因与下一步 |
 | 平台 | Windows 100% / 150%（并测 200%）DPI；Debian X11（Wayland 若支持）；深色模式；最小窗口；字体缺失回退 |
-| 交互 | Tab 顺序、Enter / Esc 一致；危险操作有视觉区分与二次确认；无占位控件、假数据、未接线按钮；原生关闭不绕过退出确认；Android 返回键逐层后退（预演 → 目录 → 设备 → 页签 → 退出确认），浮层内只关浮层 |
-
-## 九、布局与视觉回归
-
-界面布局靠 `crates/ui` 的进程内断言回归，不做截图比对；用例名描述可见行为（侧栏断点、切页不跳窗、提示悬浮不推内容、移动端铺宽、复选框对齐等），新增断言必须能在移除对应实现时失败。
+| 交互 | Tab 顺序、Enter / Esc 一致；危险操作有视觉区分与二次确认；无占位控件、假数据、未接线按钮；原生关闭不绕过退出确认；Android 返回键逐层后退（层级见 `doc/UI.md`「交互契约」） |

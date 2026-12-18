@@ -22,7 +22,7 @@
 
 - **默认口径下内容是否相同只由 `hash` 裁决**；`size` 与 `mtime` 不参与一致性判定。
 - `compare = NameOnly`（界面「按名称比较」，默认关闭、进程内保持）：同路径且同类型即 `Same`，不比较 `size` / `hash`；类型不同、只有一侧存在、折叠碰撞仍按原规则。该口径**不写 `sync_state`**，同步后一致性校验只覆盖路径存在性。
-- `mtime_ns` 的容差（FAT 2 秒、其余 1 秒）只用于跨设备 mtime 比较与时间戳保留；本地哈希缓存命中要求 `size` 与 `mtime_ns` 完全一致（`doc/Database.md`「哈希缓存」）。
+- `mtime_ns` 的容差（FAT 2 秒、其余 1 秒）只用于跨设备 mtime 比较与时间戳保留；本地哈希缓存命中条件见 `doc/Database.md`「hash_cache」。
 - 目录（`kind = Dir`）没有 `hash`：目录的一致性由子项收敛保证，目录本身不产生内容差异。
 
 ## 二、差异分类（`diff::classify` / `diff::classify_with`）
@@ -174,7 +174,7 @@ Idle
 
 **预演 / 执行拆分**：`Prepare`（全扫 → 取清单 → 分类 → 计划）与 `Execute`（G3 确认后执行 → 校验）拆成两次调用，中间状态是 `Prepared`。预演结果（待删清单、冲突清单、动作统计）通过事件交给 UI；G3 确认与逐路径冲突选择通过命令回来，等待期间不做任何用户数据写入。预演取清单时可带 `known_*` 走 `MANIFEST_SKIP`，缓存只在本进程内有效（规则见 `doc/Protocol.md`「清单」）。CLI 的 `sync_mapping` 内部等价于 `Prepare` → 确认 → `Execute`；`pull_mapping` 跳过 G3，只供测试与已自行确认的调用方。预演占用的同步方向（G2）在预演结果丢弃、取消或执行结束时释放。
 
-**会话内列表刷新**：`MappingsChanged` 是事件，可出现在任何等待响应的位置，接收方不得把它当成响应，只置“对端列表过期”，在自身空闲点（没有未完成请求 / 服务，不在预演或传输中）重新对账并应用完整列表；等待列表期间照常服务对端在途的 `ManifestOpen` / `FileOpen`。刷新不属于同步状态机：不改变 `Prepared`、不写基线、不进 `Execute`；若刷新的列表使当前映射消失，界面发 `SyncCancel` 释放预演与方向租约。细节见 `doc/Protocol.md`「会话内变更通知」。
+**会话内列表刷新**：`MappingsChanged` 触发的完整列表刷新只更新映射对账状态，不改变 `Prepared`、不写基线、不进 `Execute`；请求槽与刷新时机见 `doc/Protocol.md`「会话内变更通知」。若刷新的列表使当前映射消失，界面发 `SyncCancel` 释放预演与方向租约。
 
 **一致性校验口径**：`Verify` 重扫本机并重新取源端完整清单，逐项比对路径 / 大小 / 哈希；`mtime` 不参与差异计数。严格模式统计除 `Same` 外的全部条目，宽松模式只统计 `RemoteOnly` / `Different` / `PathCollision`；待定键（`sync_state.status = 1`）是显式例外，不计入。忽略规则（路径规则与全局名称过滤）在读基线 / 分类前应用，命中条目及其被跳过的祖先目录不计入校验差异。`verify_diff > 0` 记为 `Failed`（`abort_reason` 记录差异数）；否则按待定数落 `Pending` 或 `Consistent`。
 
@@ -182,8 +182,8 @@ Idle
 
 - 执行中断（进程被杀、连接断）→ 重启后 `sync_log.status = 0` 的行补记为 `3 / interrupted`；
 - 执行期用户取消与中断走同一条恢复路径：只在下一次文件 / 帧边界停下，不回滚已写入项，当前文件的临时前缀保留供续传，跳过 `Verify`，终局 `Cancelled`（`sync_log.status = 3`，`abort_reason = 用户取消`）；同步方向租约与在途文件流在返回前收尾，会话仍可继续使用；
-- 已落盘的条目回滚依靠 `sync_state` 仍是上一代基线，下一轮重新判定；未完成的临时前缀保留在 `.localsync/tmp` 供续传（与断线一致），超过 30 天由下次执行清理；
-- **扫描失败在严格模式下直接 `Failed`**，不进入 `Execute`；宽松模式可继续执行拉取（无删除风险），但会话结论不得标为 `Consistent`。
+- 已落盘的条目回滚依靠 `sync_state` 仍是上一代基线，下一轮重新判定；未完成的临时前缀保留在 `.localsync/tmp` 供续传（与断线一致），清理见 `doc/Design.md`「变更检测」。
+- 本地扫描不完整时 `refresh_local` 直接失败，严格与宽松都在计划前中止、不进入 `Execute`、不发布清单；修复后重新预演。失败不记为 `Consistent`。
 
 ## 七、不变量
 
@@ -198,26 +198,3 @@ Idle
 | I7 | 一致性只由哈希裁决；`mtime` 不参与裁决 |
 | I8 | 同一本机目录同时只有一个活动的同步方向（G2，严格与宽松共用） |
 | I9 | 重复同步零变更；有限轮同步后收敛 |
-
-## 八、判定用例矩阵（`diff` 单元测试清单）
-
-列：`L` 本机存在、`R` 源端存在、`B` 基线存在；动作按 `严格 / 宽松`。
-
-| # | L | R | B | 哈希关系 | 分类 | 动作 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | — | — | — | — | `Same` | `Skip / Skip` |
-| 2 | 无 | 有 | — | — | `RemoteOnly` | `Pull / Pull` |
-| 3 | 有 | 无 | 无 | — | `LocalOnly` | `Trash / Keep` |
-| 4 | 有 | 无 | 有（一致过） | 源端删除 | `LocalOnly` | `Trash / Keep` |
-| 5 | 有 | 有 | — | `l == r` | `Same` | `Skip / Skip` |
-| 6 | 有 | 有 | — | `l != r` | `Different / Both` | `Conflict` |
-| 7 | 有 | 有 | 有 | `l == b`, `r != b` | `Different / RemoteChanged` | `PullOverwrite` |
-| 8 | 有 | 有 | 有 | `l != b`, `r == b` | `Different / LocalChanged` | `PullOverwrite` |
-| 9 | 有 | 有 | 有 | `l != b`, `r != b` | `Different / Both` | `Conflict` |
-| 10 | 有 | 有 | 有 | `l == r == b` | `Same` | `Skip` |
-| 11 | 有 | 有 | 无 | `l == r` | `Same` | `Skip` |
-| 12 | 文件 | 目录 | 任意 | — | `Different / Both` | `Conflict` |
-| 13 | 有 | 有 | 有 | 基线矛盾 | `Different / Both` | `Conflict` |
-| 14 | 折叠碰撞 | — | — | — | `PathCollision` | `Skip + Fault` |
-
-矩阵逐行对应 `crates/diff/tests/matrix.rs`；另一条独立参考实现在 `crates/testkit/src/model.rs`，逐路径比对分类。新增分类规则时先改生产实现与本矩阵，再决定参考模型是否需要同步。

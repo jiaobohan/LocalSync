@@ -36,7 +36,7 @@ CREATE TABLE devices (
 ) STRICT;
 ```
 
-`device_id` 是 Ed25519 公钥指纹前 32 字节；`public_key` 是 SubjectPublicKeyInfo 公钥字节，用于 SPKI 固定与短码派生；`trust_state` 为 `0 = 待配对`、`1 = 已信任`、`2 = 已撤销`；`paired_at` 未配对为 `NULL`；`last_seen_at` / `last_addr` 只用于展示与手动 IP 兜底。**私钥绝不入本表**，短码不落库。`display_name` 在握手、配对落库与会话中的 `PeerNameChanged` 事件到达时刷新。
+`device_id` 是 Ed25519 公钥指纹前 32 字节；`public_key` 是 SubjectPublicKeyInfo 公钥字节，用于 SPKI 固定与短码派生；`trust_state` 为 `0 = 待配对`、`1 = 已信任`、`2 = 已撤销`；`paired_at` 未配对为 `NULL`；`last_seen_at` / `last_addr` 只用于展示与上次地址兜底。**私钥绝不入本表**，短码不落库。`display_name` 刷新时机见 `doc/Protocol.md`「配对」与「改名通知」。
 
 ### 2. `directories` — 目录（本地 / 远端）
 
@@ -62,7 +62,7 @@ CREATE UNIQUE INDEX directories_remote ON directories(peer_device_id, mapping_id
 CREATE INDEX directories_published ON directories(created_at) WHERE published = 1;
 ```
 
-`local_path` 是本机目录的平台编码绝对路径；远端目录为 `NULL`，不跨设备传输。`peer_device_id` / `mapping_id` 是远端共享目录的标识 `(设备, mapping_id)`；本机目录为 `NULL`。`name` 本地目录是展示 / 发布名（未共享且未发布时可为空）、远端目录是对端共享名。`generation` / `manifest_digest` 本地目录存扫描代数 / 摘要，远端目录存对端最近报告值。`published` 表示本地目录是否作为共享发布（与是否在「我的目录」中存在无关，所有本机目录都列出）；`paused` 表示共享是否暂停（撤销全部出向关系授权，关系保留供对端看到 `GrantRevoked`；恢复时换发新授权并保持同一 `mapping_id`）。移除目录只删本地记录与外向关系，要求非活动共享、无已接受镜像引用且无未恢复回收站条目。
+`local_path` 是本机目录的平台编码绝对路径；远端目录为 `NULL`，不跨设备传输。`peer_device_id` / `mapping_id` 是远端共享目录的标识 `(设备, mapping_id)`；本机目录为 `NULL`。`name` 本地目录是展示 / 发布名（未共享且未发布时可为空）、远端目录是对端共享名。`generation` / `manifest_digest` 本地目录存扫描代数 / 摘要，远端目录存对端最近报告值。`published` 表示本地目录是否作为共享发布（所有本机目录都列出）；`paused` 表示共享是否暂停。共享 / 暂停 / 移除的条件与语义见 `doc/Design.md`「目录映射」，事务见本节下表。
 
 **一个目录只有一份状态**：扫描结果、哈希缓存、监听、代数 / 摘要都按 `directory_id` 共享；同一目录可以同时被本机共享、被某台设备共享目录镜像。远端目录没有本机路径和文件属性，身份是 `(peer_device_id, mapping_id)`，改名不换身份。
 
@@ -80,7 +80,7 @@ CREATE TABLE grants (
 CREATE INDEX grants_by_peer_dir ON grants(peer_device_id, directory_id);
 ```
 
-授权只在本机存在，不镜像到对端；撤销后对端看到的映射降级为 `GrantRevoked`。`directory_id` 为 `NULL` 表示目录已删除，行保留用于审计；`revoked_at` 非 `NULL` 表示已撤销。**一条关系一份授权**，同一对端同一目录可同时有出向共享与入向镜像两条关系。创建本端关系时同事务为源目录创建授权；首次为镜像选择本机目录（`accepted` 0→1）时同事务为目标目录创建授权；删除关系时置 `revoked_at`（不物理删除）；撤销授权不删除关系；修改镜像本机目录时撤销旧授权、为新目录创建授权，并清空该关系的 `sync_state`。
+授权只在本机存在，不镜像到对端；撤销后对端看到的映射降级为 `GrantRevoked`。`directory_id` 为 `NULL` 表示目录已删除，行保留用于审计；`revoked_at` 非 `NULL` 表示已撤销。**一条关系一份授权**，同一对端同一目录可同时有出向共享与入向镜像两条关系。授权新建 / 撤销时机见本节事务表与 `doc/Design.md`「目录映射」。
 
 ### 4. `mappings` — 目录关系（半镜像）
 
@@ -110,7 +110,7 @@ CREATE UNIQUE INDEX mappings_one_outgoing ON mappings(peer_device_id, source_dir
 
 `mapping_id` 创建端随机生成、双端同值，也是远端目录 `(peer, mapping_id)` 的身份。`source_directory_id` 本端创建时是本机目录、镜像时是远端目录；`target_directory_id` 本端创建时是远端目录、镜像选择本机目录后是本机目录，待接受镜像为 `NULL`。`default_mode`：`0 = 宽松`、`1 = 严格`，由接收端本地设置，列表对账不得覆盖。`origin`：`0 = 本端创建`、`1 = 对端创建`，只有 `origin = 0` 进入 `MappingsListing`。`accepted` 表示镜像是否已选择本机目录。`missing_listings` 是镜像连续缺失完整列表的次数，`>= 2` 才删除。
 
-不变量：同一本机目录最多一条已接受的镜像关系；同一对端同一目录最多一条出向关系；同一本机目录可以被多条出向关系与一条镜像关系共用；父 / 子目录仍是不同目录，不允许嵌套重叠（`engine` 预检）。`MappingRecord` 读模型的 `local_root` / `share_id` / `generation` / `peer_generation` 由 `directories` 联接派生，不重复存储。
+不变量：部分唯一索引保证同一本机目录最多一条已接受的镜像关系、同一对端同一目录最多一条出向关系；父 / 子目录嵌套重叠由 `engine` 预检；共享关系与镜像可共用同一目录（见 `doc/Design.md`「目录映射」）。`MappingRecord` 读模型的 `local_root` / `share_id` / `generation` / `peer_generation` 由 `directories` 联接派生，不重复存储。
 
 ### 5. `hash_cache` — 哈希缓存
 
@@ -211,7 +211,7 @@ CREATE TABLE settings (
 ) STRICT, WITHOUT ROWID;
 ```
 
-键值对只存本机偏好，不对账、不跨设备同步。当前唯一键是 `device_name`：改名即覆盖该行，下次启动优先于系统主机名默认值，后续握手用新名字，已有连接通过 `PeerNameChanged` 通知对端（见 `doc/Protocol.md`「改名通知」）；跨设备可见名称以握手与改名事件为准。写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）。
+键值对只存本机偏好，不对账、不跨设备同步。当前唯一键 `device_name`：语义见 `doc/Design.md`「本机展示名」，握手与改名通知见 `doc/Protocol.md`「握手」「改名通知」；写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）。
 
 ### 10. `ignore_rules` — 关系级忽略规则
 
@@ -225,7 +225,7 @@ CREATE TABLE ignore_rules (
 ) STRICT, WITHOUT ROWID;
 ```
 
-规则属于关系，删除关系时级联删除；`path_key` 是协议归一化键，匹配按 `/` 分段做前缀，忽略目录即忽略整棵子树；`path` 是本机平台编码的相对路径，仅用于界面展示与回传命令。规则只影响本机计划与校验，不进入清单、不跨设备同步、不改变协议消息；同一关系重复添加保持原行（幂等）。被忽略的本机条目仍发布在清单里，避免对端严格模式把“清单里没有”误判成源端不存在。
+规则属于关系，删除关系时级联删除；`path_key` 是协议归一化键，`path` 是本机平台编码的相对路径，仅用于界面展示与回传命令。匹配、分类与发布语义见 `doc/StateMachine.md`「差异分类」；同一关系重复添加保持原行（幂等），修改后作废当前预演。
 
 ### 11. `name_filters` — 全局名称过滤
 
@@ -237,7 +237,7 @@ CREATE TABLE name_filters (
 ) STRICT, WITHOUT ROWID;
 ```
 
-规则属于本机全部映射（不绑定关系），删除关系不级联；`name_key` 是单个文件名 / 目录名按平台风格归一化后的键（Windows / Android 折叠 ASCII 大小写并去尾随点空格，Debian 保留原始字节），`name` 是界面展示与回传命令的原始 UTF-8 名称（最长 255 字节，不含路径分隔符与控制字符）。匹配任意层级的同名文件 / 目录，目录命中时连带子树；被名称过滤命中的本机内容同样发布在清单里，规则只影响本机计划与校验，不进入清单、不跨设备同步、不改变协议消息。同一归一化键重复添加保持原行（幂等），本机最多 `MAX_NAME_FILTERS` 条；修改后作废当前预演。
+规则属于本机全部映射（不绑定关系），删除关系不级联；`name_key` 为单段名称的平台归一化键（Windows / Android 折叠 ASCII 大小写并去尾随点空格，Debian 保留原始字节），`name` 为界面展示与回传命令的原始 UTF-8 名称（最长 255 字节，不含路径分隔符与控制字符）。匹配与分类见 `doc/StateMachine.md`「差异分类」；重复添加幂等，本机上限 `MAX_NAME_FILTERS` 条，修改后作废当前预演。
 
 ### 12. `share_exclusions` — 共享范围排除
 
@@ -251,7 +251,7 @@ CREATE TABLE share_exclusions (
 ) STRICT, WITHOUT ROWID;
 ```
 
-规则属于**本机目录**（`directories.local_path IS NOT NULL`），随目录删除级联删除，单目录最多 `MAX_SHARE_EXCLUSIONS` 条。`path_key` 是协议归一化键，按 `/` 分段做前缀匹配；排除目录即从对外清单剔除整棵子树；`path` 是本机平台编码的相对路径，仅用于界面展示与回传命令。规则只改变**对外发布的清单**：生成清单时剔除命中条目并重算摘要，代数按发布摘要变化推进；本机完整扫描条目、哈希缓存、回收站与以该目录为目标的镜像计划不受影响。对端只看到剔除后的清单，与“源端不存在”不可区分；严格模式按源端缺失预演并在确认后移入回收站，宽松模式保留本机副本。规则不新增协议消息，同一目录重复添加保持原行（幂等）。
+规则属于**本机目录**（`directories.local_path IS NOT NULL`），随目录删除级联删除，单目录上限 `MAX_SHARE_EXCLUSIONS` 条；`path_key` 为按 `/` 分段匹配的协议归一化键，`path` 仅用于界面展示与回传命令。只改变对外发布清单、不删除本机文件，语义与对端影响见 `doc/Design.md`「共享范围」与 `doc/StateMachine.md`「差异分类」，摘要与代数推进见本节事务表；重复添加幂等。
 
 ## 三、事务边界
 
@@ -279,7 +279,7 @@ CREATE TABLE share_exclusions (
 | 新增 / 取消共享排除 | 同一命令按路径逐条 `share_exclusions` insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废；下次扫描按新规则重算发布摘要 / 代数 |
 | 清理应用数据 | 先按清空回收站规则删除全部待恢复副本及其索引行（单条失败不回滚其余），再在单事务内删除 `sync_log` / `ignore_rules` / `share_exclusions` / `name_filters` / `sync_state` / `mappings` / `grants` / `trash_index` / `hash_cache` / `directories` / `devices` / `settings` 全部行并重置 `sqlite_sequence`；schema 与 `user_version` 不变，不触碰目录中的其他文件 |
 
-WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件位于 `<目录>/.localsync/tmp/<mapping_id>/`，不属于数据库；超过 30 天未更新的残留文件在下次拉取时清理。
+WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件不属于数据库，位置、命名与过期清理见 `doc/Design.md`「传输与执行」。
 
 ## 四、迁移与演进
 
