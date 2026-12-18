@@ -4,6 +4,8 @@
 # 用法：powershell -ExecutionPolicy Bypass -File tools\android\build-apk.ps1 [--release] [--offline]
 #   - 需要 ANDROID_HOME 与 ANDROID_NDK_HOME（或 ANDROID_NDK）；
 #   - 调试签名默认用 %USERPROFILE%\.android\debug.keystore，可用 ANDROID_DEBUG_KEYSTORE 覆盖；
+#   - release 签名必须设置 ANDROID_KEYSTORE、ANDROID_KEY_ALIAS、ANDROID_KEYSTORE_PASS
+#     （ANDROID_KEY_PASS 可选，默认与 KeyStore 密码相同）；
 #   - 产物 target\apk\localsync.apk（不入库）。
 Set-StrictMode -Version Latest
 
@@ -94,16 +96,42 @@ if (-not [string]::IsNullOrEmpty($env:JAVA_HOME)) {
     }
 }
 
-$homeDir = $HOME
-if ([string]::IsNullOrEmpty($homeDir)) {
-    $homeDir = [Environment]::GetFolderPath('UserProfile')
+if ($profileDir -eq 'release') {
+    $keystore = $env:ANDROID_KEYSTORE
+    if ([string]::IsNullOrEmpty($keystore)) {
+        Fail 'release 签名需要设置 ANDROID_KEYSTORE（release 签名库路径，不得使用调试签名库）'
+    }
+    $keyAlias = $env:ANDROID_KEY_ALIAS
+    if ([string]::IsNullOrEmpty($keyAlias)) {
+        Fail 'release 签名需要设置 ANDROID_KEY_ALIAS'
+    }
+    if ([string]::IsNullOrEmpty($env:ANDROID_KEYSTORE_PASS)) {
+        Fail 'release 签名需要设置 ANDROID_KEYSTORE_PASS'
+    }
+    if ([string]::IsNullOrEmpty($env:ANDROID_KEY_PASS)) {
+        $env:ANDROID_KEY_PASS = $env:ANDROID_KEYSTORE_PASS
+    }
+    $ksPassArg = 'env:ANDROID_KEYSTORE_PASS'
+    $keyPassArg = 'env:ANDROID_KEY_PASS'
+    if (-not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
+        Fail "缺少 release 签名库：$keystore（检查 ANDROID_KEYSTORE）"
+    }
 }
-$keystore = $env:ANDROID_DEBUG_KEYSTORE
-if ([string]::IsNullOrEmpty($keystore)) {
-    $keystore = Join-Path $homeDir '.android\debug.keystore'
-}
-if (-not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
-    Fail "缺少调试签名库：$keystore（或用 ANDROID_DEBUG_KEYSTORE 指定）"
+else {
+    $homeDir = $HOME
+    if ([string]::IsNullOrEmpty($homeDir)) {
+        $homeDir = [Environment]::GetFolderPath('UserProfile')
+    }
+    $keystore = $env:ANDROID_DEBUG_KEYSTORE
+    if ([string]::IsNullOrEmpty($keystore)) {
+        $keystore = Join-Path $homeDir '.android\debug.keystore'
+    }
+    $keyAlias = 'androiddebugkey'
+    $ksPassArg = 'pass:android'
+    $keyPassArg = 'pass:android'
+    if (-not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
+        Fail "缺少调试签名库：$keystore（或用 ANDROID_DEBUG_KEYSTORE 指定）"
+    }
 }
 
 $outDir = Join-Path $repoRoot 'target\apk'
@@ -178,9 +206,12 @@ $baseApk = Join-Path $outDir 'base.apk'
 $aapt2Args = @(
     'link', '-o', $baseApk, '-I', $jar,
     '--manifest', (Join-Path $repoRoot 'crates\ui\android\AndroidManifest.xml'),
-    '--min-sdk-version', '30', '--target-sdk-version', '35',
-    $resZip
+    '--min-sdk-version', '30', '--target-sdk-version', '35'
 )
+if ($profileDir -eq 'debug') {
+    $aapt2Args += '--debug-mode'
+}
+$aapt2Args += $resZip
 Invoke-Native -FilePath $aapt2 -ArgumentList $aapt2Args
 
 Write-Log '组装 classes.dex 与 jniLibs'
@@ -214,10 +245,11 @@ Invoke-Native -FilePath $zipalign -ArgumentList $zipalignArgs
 
 $signedApk = Join-Path $outDir 'localsync.apk'
 $apksignerArgs = @(
-    'sign', '--ks', $keystore, '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
-    '--ks-key-alias', 'androiddebugkey', '--out', $signedApk, $alignedApk
+    'sign', '--ks', $keystore, '--ks-pass', $ksPassArg, '--key-pass', $keyPassArg,
+    '--ks-key-alias', $keyAlias, '--out', $signedApk, $alignedApk
 )
 Invoke-Native -FilePath $apksigner -ArgumentList $apksignerArgs
+Invoke-Native -FilePath $apksigner -ArgumentList @('verify', $signedApk)
 
 Write-Host 'APK: target\apk\localsync.apk'
 exit 0

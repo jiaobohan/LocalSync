@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Android APK 组装（M8）：cargo-ndk 出 .so，build-tools 组包，不走 Gradle。
 #
-# 用法：tools/android/build-apk.sh [--release]
+# 用法：tools/android/build-apk.sh [--release] [--offline]
 #   - 需要 ANDROID_HOME 与 ANDROID_NDK_HOME；
 #   - 调试签名默认用 ~/.android/debug.keystore，可用 ANDROID_DEBUG_KEYSTORE 覆盖；
+#   - release 签名必须设置 ANDROID_KEYSTORE、ANDROID_KEY_ALIAS、ANDROID_KEYSTORE_PASS
+#     （ANDROID_KEY_PASS 可选，默认与 KeyStore 密码相同）；
 #   - 产物 target/apk/localsync.apk（不入库）。
 #
 # 只用 javac + d8 出 classes.dex、aapt2 编译资源并出清单、zipalign 做 16 KB 页面段对齐，
@@ -29,21 +31,55 @@ JAVAC="javac"
 if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
     JAVAC="$JAVA_HOME/bin/javac"
 fi
-KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
-
 PROFILE_ARGS=()
 OUT="target/apk"
 PROFILE_DIR="debug"
+OFFLINE=0
 for arg in "$@"; do
     case "$arg" in
         --release|-r) PROFILE_ARGS+=(--release); PROFILE_DIR="release" ;;
+        --offline) OFFLINE=1 ;;
         *) echo "未知参数：$arg" >&2; exit 2 ;;
     esac
 done
+if [ "$OFFLINE" -eq 1 ]; then
+    export CARGO_NET_OFFLINE=true
+fi
 
-if [ ! -f "$KEYSTORE" ]; then
-    echo "缺少调试签名库：$KEYSTORE（或用 ANDROID_DEBUG_KEYSTORE 指定）" >&2
-    exit 1
+if [ "$PROFILE_DIR" = "release" ]; then
+    KEYSTORE="${ANDROID_KEYSTORE:-}"
+    if [ -z "$KEYSTORE" ]; then
+        echo "release 签名需要设置 ANDROID_KEYSTORE（release 签名库路径，不得使用调试签名库）" >&2
+        exit 1
+    fi
+    KEY_ALIAS="${ANDROID_KEY_ALIAS:-}"
+    if [ -z "$KEY_ALIAS" ]; then
+        echo "release 签名需要设置 ANDROID_KEY_ALIAS" >&2
+        exit 1
+    fi
+    if [ -z "${ANDROID_KEYSTORE_PASS:-}" ]; then
+        echo "release 签名需要设置 ANDROID_KEYSTORE_PASS" >&2
+        exit 1
+    fi
+    if [ -z "${ANDROID_KEY_PASS:-}" ]; then
+        ANDROID_KEY_PASS="$ANDROID_KEYSTORE_PASS"
+        export ANDROID_KEY_PASS
+    fi
+    KS_PASS_ARG="env:ANDROID_KEYSTORE_PASS"
+    KEY_PASS_ARG="env:ANDROID_KEY_PASS"
+    if [ ! -f "$KEYSTORE" ]; then
+        echo "缺少 release 签名库：$KEYSTORE（检查 ANDROID_KEYSTORE）" >&2
+        exit 1
+    fi
+else
+    KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
+    KEY_ALIAS="androiddebugkey"
+    KS_PASS_ARG="pass:android"
+    KEY_PASS_ARG="pass:android"
+    if [ ! -f "$KEYSTORE" ]; then
+        echo "缺少调试签名库：$KEYSTORE（或用 ANDROID_DEBUG_KEYSTORE 指定）" >&2
+        exit 1
+    fi
 fi
 
 rm -rf "$OUT"
@@ -88,10 +124,16 @@ if [ ! -d "$RES_DIR" ]; then
     exit 1
 fi
 "$AAPT2" compile --dir "$RES_DIR" -o "$OUT/resources.zip"
-"$AAPT2" link -o "$OUT/base.apk" -I "$JAR" \
-    --manifest crates/ui/android/AndroidManifest.xml \
-    --min-sdk-version 30 --target-sdk-version 35 \
-    "$OUT/resources.zip"
+AAPT2_LINK=(
+    link -o "$OUT/base.apk" -I "$JAR"
+    --manifest crates/ui/android/AndroidManifest.xml
+    --min-sdk-version 30 --target-sdk-version 35
+)
+if [ "$PROFILE_DIR" = "debug" ]; then
+    AAPT2_LINK+=(--debug-mode)
+fi
+AAPT2_LINK+=("$OUT/resources.zip")
+"$AAPT2" "${AAPT2_LINK[@]}"
 
 echo "==> 组装 classes.dex 与 jniLibs"
 python - "$OUT/base.apk" "$OUT/dex/classes.dex" "$OUT/jniLibs" "$OUT/unsigned.apk" <<'PY'
@@ -113,7 +155,8 @@ PY
 
 echo "==> zipalign + apksigner"
 "$ZIPALIGN" -f -P 16 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
-"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
-    --ks-key-alias androiddebugkey --out "$OUT/localsync.apk" "$OUT/aligned.apk"
+"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "$KS_PASS_ARG" --key-pass "$KEY_PASS_ARG" \
+    --ks-key-alias "$KEY_ALIAS" --out "$OUT/localsync.apk" "$OUT/aligned.apk"
+"$APKSIGNER" verify "$OUT/localsync.apk"
 
 echo "APK: $OUT/localsync.apk"

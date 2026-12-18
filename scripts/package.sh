@@ -21,12 +21,14 @@ usage() {
   -h, --help           显示本条帮助
 
 产物：
-  - Windows：dist/localsync-<版本>-windows-<arch>.zip（含两个 exe 与 LICENSE）
+  - Windows：dist/localsync-<版本>-windows-<arch>.zip（含两个 exe、LICENSE 与 setup-firewall.ps1）
   - Linux：  dist/localsync-<版本>-linux-<arch>.tar.gz（含两个可执行文件与 LICENSE）
+             dist/localsync_<版本>_<deb 架构>.deb（需要 dpkg-deb）
   - Android：dist/localsync-<版本>-android-arm64-v8a.apk
 
 环境变量：
-  DIST_DIR             覆盖输出目录（默认 <仓库>/dist）
+  DIST_DIR              覆盖输出目录（默认 <仓库>/dist）
+  LOCALSYNC_MAINTAINER  deb 包的 Maintainer 字段
 EOF
 }
 
@@ -112,6 +114,10 @@ package_desktop() {
     cp "$cli_bin" "$stage/localsync$ext"
     chmod +x "$stage/localsync-ui$ext" "$stage/localsync$ext"
     cp "$REPO_ROOT/LICENSE" "$stage/LICENSE"
+    if [ "$os" = "windows" ]; then
+        require_file "$REPO_ROOT/scripts/windows/setup-firewall.ps1"
+        cp "$REPO_ROOT/scripts/windows/setup-firewall.ps1" "$stage/setup-firewall.ps1"
+    fi
 
     mkdir -p "$DIST_DIR"
     if [ "$os" = "windows" ]; then
@@ -136,8 +142,67 @@ PY
     else
         archive="$DIST_DIR/$pkg_name.tar.gz"
         tar -czf "$archive" -C "$stage_root" "$pkg_name"
+        log "已打包：${archive#"$REPO_ROOT"/}"
+        package_linux_deb "$arch" "$pkg_name"
+        return
     fi
     log "已打包：${archive#"$REPO_ROOT"/}"
+}
+
+package_linux_deb() {
+    local arch="$1" pkg_name="$2"
+    local deb_arch
+    case "$arch" in
+        x86_64) deb_arch="amd64" ;;
+        aarch64) deb_arch="arm64" ;;
+        *) die "不支持的 Debian 架构：$arch（仅支持 x86_64 / aarch64）" ;;
+    esac
+    command -v dpkg-deb >/dev/null 2>&1 || die "缺少 dpkg-deb（Linux deb 打包需要 dpkg-deb）"
+    local desktop="$REPO_ROOT/crates/ui/assets/localsync.desktop"
+    local icon="$REPO_ROOT/crates/ui/assets/icon.svg"
+    require_file "$desktop"
+    require_file "$icon"
+
+    local deb_version="$VERSION"
+    if [ "$PROFILE" = "debug" ]; then
+        deb_version="${VERSION}~debug"
+    fi
+    local deb_root="$REPO_ROOT/target/package/${pkg_name}-deb"
+    rm -rf "$deb_root"
+    mkdir -p "$deb_root/DEBIAN" \
+        "$deb_root/usr/bin" \
+        "$deb_root/usr/share/applications" \
+        "$deb_root/usr/share/icons/hicolor/scalable/apps" \
+        "$deb_root/usr/share/doc/localsync"
+    install -m 0755 "$REPO_ROOT/target/$PROFILE_DIR/localsync-ui" "$deb_root/usr/bin/localsync-ui"
+    install -m 0755 "$REPO_ROOT/target/$PROFILE_DIR/localsync" "$deb_root/usr/bin/localsync"
+    install -m 0644 "$desktop" "$deb_root/usr/share/applications/localsync.desktop"
+    install -m 0644 "$icon" "$deb_root/usr/share/icons/hicolor/scalable/apps/localsync.svg"
+    install -m 0644 "$REPO_ROOT/LICENSE" "$deb_root/usr/share/doc/localsync/copyright"
+
+    local installed_kb
+    installed_kb="$(du -sk "$deb_root/usr" | cut -f1)"
+    local maintainer="${LOCALSYNC_MAINTAINER:-LocalSync contributors <localsync@localhost>}"
+    cat > "$deb_root/DEBIAN/control" <<EOF
+Package: localsync
+Version: $deb_version
+Architecture: $deb_arch
+Maintainer: $maintainer
+Section: net
+Priority: optional
+Installed-Size: $installed_kb
+Depends: libc6, libgcc-s1
+Description: LAN peer-to-peer file synchronization
+ LocalSync synchronizes directories between Android, Windows and Debian
+ devices on the same local network. It provides strict and loose sync modes.
+EOF
+    chmod 0644 "$deb_root/DEBIAN/control"
+
+    mkdir -p "$DIST_DIR"
+    local deb="$DIST_DIR/localsync_${deb_version}_${deb_arch}.deb"
+    rm -f "$deb"
+    dpkg-deb --root-owner-group --build "$deb_root" "$deb" >/dev/null
+    log "已打包：${deb#"$REPO_ROOT"/}"
 }
 
 package_android() {

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LocalSync
+Comment=LAN peer-to-peer file synchronization
+Exec=localsync-ui
+Icon=localsync
+Terminal=false
+Categories=Network;FileTransfer;

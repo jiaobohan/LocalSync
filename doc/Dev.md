@@ -35,7 +35,9 @@ scripts\package.bat --offline
 scripts\package.bat --target android --offline
 ```
 
-- 桌面包只打当前主机：Windows 为 zip，Linux 为 tar.gz，内含 `localsync-ui`、`localsync` 与 `LICENSE`；
+- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），内含 `localsync-ui.exe`、`localsync.exe`、`LICENSE` 与 `setup-firewall.ps1`；Linux 为 tar.gz（内含两个可执行文件与 `LICENSE`）并同时生成 deb，deb 安装到 `/usr/bin`，附带 `.desktop`、`icon.svg` 与版权文件；
+- Windows 防火墙规则由随包脚本维护：解压后管理员运行 `setup-firewall.ps1`，按当前目录的 `localsync-ui.exe` / `localsync.exe` 路径写入 UDP 入站规则（覆盖 QUIC 与 UDP 5354 广播发现），`-Remove` 移除同名规则；程序移动目录后重新运行即可覆盖旧规则；
+- Linux deb 由 `dpkg-deb --root-owner-group --build` 组装，需要 `dpkg-deb`；文件名 `localsync_<版本>_<amd64|arm64>.deb`，`LOCALSYNC_MAINTAINER` 可覆盖 `Maintainer` 字段，debug 包的 Debian 版本号带 `~debug`；
 - 产物统一写 `dist/`（不入库），桌面包暂存目录在 `target/package/`；`--debug` 产物文件名带 `-debug`，`--no-build` 跳过重新构建，`DIST_DIR` 可覆盖输出目录；
 - Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
 - Windows 的 `*.bat` 只调用系统自带的 `powershell.exe` 执行同目录 `*.ps1`，不查找或依赖 bash；
@@ -131,6 +133,8 @@ tools/android/build-apk.sh            # → target/apk/localsync.apk（加 --rel
 
 Windows 下使用 `scripts\build.bat --target android --release`（或 `scripts\package.bat --target android --release`），底层调用 `tools/android/build-apk.ps1`；环境变量用 `set` 或 `$env:` 设置，不需要 Git Bash。
 
+- 发布签名：`--release` 必须设置 `ANDROID_KEYSTORE`（签名库路径）、`ANDROID_KEY_ALIAS`、`ANDROID_KEYSTORE_PASS`，`ANDROID_KEY_PASS` 可选（缺省与 KeyStore 密码相同）；`apksigner` 通过 `--ks-pass env:...` / `--key-pass env:...` 从环境变量取密码，密码不出现在命令行，密钥库与密码不入库；debug 构建仍使用 `~/.android/debug.keystore`（可用 `ANDROID_DEBUG_KEYSTORE` 覆盖），release 不会回退到调试签名；
+- 清单不写死 `android:debuggable`：debug 由 `aapt2 link --debug-mode` 注入，release 保持非 debuggable；签名后执行 `apksigner verify` 校验产物；
 - 不走 Gradle：`cargo-apk` 不编译 Java、清单里也没有 `<service>`，而本机 Gradle 8.2 / AGP 组合对 SDK 35 不友好；脚本沿用 T1 已验过的 build-tools 流程；
 - Java 胶水源码在 `crates/platform/android/java`，Rust 入口是 `crates/platform/src/{jni,glue,foreground,network}.rs`（方法名与 JNI 签名一一对应）；
 - 启动组件是 `dev.localsync.MainActivity`（继承 `NativeActivity`，只为把 Activity 交给胶水层做运行时授权），`am start -n dev.localsync/dev.localsync.MainActivity`；

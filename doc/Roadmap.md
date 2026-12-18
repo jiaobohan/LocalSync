@@ -24,7 +24,7 @@
 | M6 | 同步模式 | 严格 / 宽松、冲突、回收站 | M | 已完成（2026-12-04） |
 | M7 | 桌面 UI | Slint 三平台构建与界面 | L | 已完成（2026-12-15） |
 | M8 | Android | 胶水层、前台服务、存储模型 | L | 已完成（2026-12-17） |
-| M9 | 发布准备 | 许可、打包、文档 | S | 进行中；2026-12-18 应用图标已接入 |
+| M9 | 发布准备 | 许可、打包、文档 | S | 进行中；2026-12-18 应用图标与打包签名已接入 |
 
 规模为数量级估算（S ≈ 数天，M ≈ 1–2 周，L ≈ 数周），用于排序而非承诺。
 
@@ -67,14 +67,17 @@ M0–M8 期间的关键决策见「决策节点」；M1 的 UDP 实测结论见�
 
 **目标**：可安装、合规、可支持。
 
-**交付**：MSI / deb / APK 打包与签名；Windows 防火墙规则预置；应用图标；用户文档与排障引导；GPLv3 合规检查（许可已于 2026-12-04 选定，`LICENSE` 与各 crate 的 `license.workspace` 已就位）。
+**交付**：Windows 便携 zip / deb / APK 打包与签名；Windows 防火墙规则脚本；应用图标；用户文档与排障引导；GPLv3 合规检查（许可已于 2026-12-04 选定，`LICENSE` 与各 crate 的 `license.workspace` 已就位）。
 
 | 切片 | 内容 | 状态 |
 | --- | --- | --- |
 | 应用图标 | `crates/ui/assets/icon.svg` 设计源；桌面窗口图标、Windows exe 资源、Android 自适应 / 单色启动器图标 | 接入完成（2026-12-18）：Windows exe 图标提取与 Android 资源编译 / 链接通过 |
-| 发布打包与文档 | MSI / deb / APK 打包与签名、Windows 防火墙规则、用户文档与排障引导、GPLv3 合规检查 | 未开始 |
+| 打包与签名 | Windows 便携 zip 与 `setup-firewall.ps1`、Linux tar.gz / deb、Android 发布签名与非 debuggable release、APK / 桌面打包链 | 脚本完成（2026-12-18）：Windows zip 产物与 Android 发布签名已验证；Debian 原生 deb 构建与三端安装验收待执行 |
+| 文档与合规 | 用户文档与排障引导、GPLv3 合规检查 | 未开始 |
 
 **证据（应用图标，2026-12-18）**：`cargo build -p localsync-ui --offline` 编译 `Window.icon` 与 Windows 资源，从产物 `localsync-ui.exe` 提取到 32×32 图标；`aapt2 compile --dir crates/ui/android/res` 与 `aapt2 link`（清单 + 编译资源包）通过，`aapt2 dump resources` 列出 `color/ic_launcher_background`、`drawable/ic_launcher_foreground`、`drawable/ic_launcher_monochrome`、`mipmap/ic_launcher`；按 `doc/Dev.md`「T1 验证据」配置 Skia 预编译包后执行 `tools/android/build-apk.sh` 重建 APK 通过，`aapt2 dump resources target/apk/localsync.apk` 列出同一组图标资源，`aapt2 dump xmltree target/apk/localsync.apk` 确认 `icon` / `roundIcon` 指向 `@mipmap/ic_launcher`。
+
+**证据（打包与签名，2026-12-18）**：未设置 `ANDROID_KEYSTORE` 等发布签名变量时，`tools/android/build-apk.ps1 --release --offline` 与 `tools/android/build-apk.sh --release --offline` 均在构建前失败，不回退调试签名；使用临时 release 密钥库执行两者 `--release --offline` 均通过，`aapt2 dump xmltree target/apk/localsync.apk --file AndroidManifest.xml` 无 `debuggable`，`apksigner verify --print-certs` 显示临时证书 DN；debug 构建由 `aapt2 link --debug-mode` 注入 `debuggable=true`。`scripts/package.ps1 --no-build` 与 `scripts/package.sh --no-build` 生成的 Windows zip 含 `localsync-ui.exe`、`localsync.exe`、`LICENSE` 与 `setup-firewall.ps1`；Linux deb 分支以临时 `dpkg-deb` 桩验证产物命名与 `DEBIAN/control` 生成，未在 Debian 实机安装验收。
 
 **退出标准**：三端安装包可装可跑，许可合规。
 
