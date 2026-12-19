@@ -14484,6 +14484,7 @@ mod tests {
 
     #[test]
     fn logs_exported_event_reports_path_in_status() {
+        init_headless_backend();
         let mut harness = Harness::new();
         harness.apply(HostEvent::LogsExported {
             path: PathBuf::from("/tmp/localsync-logs-1.txt"),
