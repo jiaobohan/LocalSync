@@ -4,8 +4,9 @@
 //! 这里用固定端口上的短公告（未认证线索，连接后仍由证书 SPKI 校验身份）做兜底：
 //! - 每台设备周期性向各 IPv4 网段的定向广播地址发送自己的公告；
 //! - 收到对端公告后单播回一条公告，处理单向广播过滤；
-//! - 子网首地址（热点主机，如 `x.x.x.1`）收到客户端公告后，把原公告以中继标记
-//!   再广播一次，让即使不能直接互通的客户端也能互相发现（只中继发现，不转发同步数据）。
+//! - 热点主机（子网首地址，或接口不承载 IPv4 默认路由的主机）收到客户端公告后，
+//!   把原公告以中继标记再广播一次，让即使不能直接互通的客户端也能互相发现
+//!   （只中继发现，不转发同步数据）。
 //!
 //! 公告报文格式见 `doc/Protocol.md`「发现公告」。
 
@@ -159,9 +160,27 @@ pub(crate) struct LocalIpv4 {
     pub ip: Ipv4Addr,
     pub netmask: Ipv4Addr,
     pub broadcast: Ipv4Addr,
+    /// IPv4 默认路由是否经该接口发出（普通客户端为真，热点主机通常为假）。
+    pub carries_default_route: bool,
 }
 
 impl LocalIpv4 {
+    fn new(
+        ip: Ipv4Addr,
+        netmask: Ipv4Addr,
+        broadcast: Ipv4Addr,
+        default_route: Option<Ipv4Addr>,
+    ) -> Self {
+        let mut intf = Self {
+            ip,
+            netmask,
+            broadcast,
+            carries_default_route: false,
+        };
+        intf.carries_default_route = default_route.is_some_and(|source| intf.contains(source));
+        intf
+    }
+
     fn contains(self, ip: Ipv4Addr) -> bool {
         let mask = u32::from(self.netmask);
         u32::from(ip) & mask == u32::from(self.ip) & mask
@@ -181,8 +200,10 @@ impl LocalIpv4 {
 
 /// 计算把 `source` 的公告中继给同网段客户端时应发往的广播地址。
 ///
-/// 只有本机是来源所在子网的首地址（热点主机）才承担中继；普通客户端不中继，
-/// 避免在正常局域网里形成 N 倍广播。中继仅用于发现提示，不改变会话对等性。
+/// 热点主机通常是来源所在子网的首地址；部分热点主机使用其他地址，但同样不承载
+/// 该接口的 IPv4 默认路由（客户端则经该接口访问默认网关）。两类接口承担中继，
+/// 普通客户端不中继，避免在正常局域网里形成 N 倍广播。中继仅用于发现提示，
+/// 不改变会话对等性。
 #[must_use]
 pub(crate) fn relay_broadcast(source: Ipv4Addr, interfaces: &[LocalIpv4]) -> Option<Ipv4Addr> {
     interfaces
@@ -191,7 +212,7 @@ pub(crate) fn relay_broadcast(source: Ipv4Addr, interfaces: &[LocalIpv4]) -> Opt
         .find(|intf| {
             intf.ip != source
                 && intf.contains(source)
-                && intf.is_first_host(source)
+                && (intf.is_first_host(source) || !intf.carries_default_route)
                 && intf.broadcast != Ipv4Addr::BROADCAST
                 && !intf.broadcast.is_unspecified()
         })
@@ -211,10 +232,27 @@ fn directed_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(u32::from(ip) | host_bits))
 }
 
+/// 查询 IPv4 默认路由出口的本机地址；只触发内核选路，不发送报文。
+///
+/// 无默认路由时返回 `None`；热点主机即使有移动数据 / 上游网络，其热点接口的
+/// 地址也不会等于默认路由出口地址，因此可按子网归属识别出“该接口不承载默认路由”。
+fn default_route_source_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // RFC 5737 文档地址：`connect` 只做路由选择，不会真的发包。
+    socket
+        .connect(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9))
+        .ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(addr) if !addr.ip().is_unspecified() => Some(*addr.ip()),
+        SocketAddr::V4(_) | SocketAddr::V6(_) => None,
+    }
+}
+
 fn local_ipv4_interfaces() -> Vec<LocalIpv4> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    let default_route = default_route_source_ipv4();
     interfaces
         .iter()
         .filter(|intf: &&Interface| {
@@ -225,11 +263,7 @@ fn local_ipv4_interfaces() -> Vec<LocalIpv4> {
                 let broadcast = v4
                     .broadcast
                     .or_else(|| directed_broadcast(v4.ip, v4.netmask))?;
-                Some(LocalIpv4 {
-                    ip: v4.ip,
-                    netmask: v4.netmask,
-                    broadcast,
-                })
+                Some(LocalIpv4::new(v4.ip, v4.netmask, broadcast, default_route))
             }
             IfAddr::V6(_) => None,
         })
@@ -627,11 +661,13 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 43, 1),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
             broadcast: Ipv4Addr::new(192, 168, 43, 255),
+            carries_default_route: false,
         };
         let client = LocalIpv4 {
             ip: Ipv4Addr::new(10, 0, 0, 2),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
             broadcast: Ipv4Addr::new(10, 0, 0, 255),
+            carries_default_route: true,
         };
         assert_eq!(
             relay_broadcast(Ipv4Addr::new(192, 168, 43, 7), &[hotspot]),
@@ -647,6 +683,57 @@ mod tests {
             relay_broadcast(Ipv4Addr::new(192, 168, 44, 7), &[hotspot]),
             None,
             "不同子网不中继"
+        );
+    }
+
+    #[test]
+    fn default_route_marks_only_the_interface_that_carries_it() {
+        let client = LocalIpv4::new(
+            Ipv4Addr::new(192, 168, 2, 5),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(192, 168, 2, 255),
+            Some(Ipv4Addr::new(192, 168, 2, 5)),
+        );
+        assert!(client.carries_default_route);
+        let hotspot = LocalIpv4::new(
+            Ipv4Addr::new(192, 168, 43, 254),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(192, 168, 43, 255),
+            Some(Ipv4Addr::new(192, 168, 2, 5)),
+        );
+        assert!(!hotspot.carries_default_route);
+        let offline = LocalIpv4::new(
+            Ipv4Addr::new(192, 168, 43, 254),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(192, 168, 43, 255),
+            None,
+        );
+        assert!(!offline.carries_default_route);
+    }
+
+    #[test]
+    fn non_first_host_interface_without_default_route_relays_client_beacons() {
+        let hotspot = LocalIpv4 {
+            ip: Ipv4Addr::new(192, 168, 43, 254),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            broadcast: Ipv4Addr::new(192, 168, 43, 255),
+            carries_default_route: false,
+        };
+        let client = LocalIpv4 {
+            ip: Ipv4Addr::new(192, 168, 43, 7),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            broadcast: Ipv4Addr::new(192, 168, 43, 255),
+            carries_default_route: true,
+        };
+        assert_eq!(
+            relay_broadcast(Ipv4Addr::new(192, 168, 43, 9), &[hotspot]),
+            Some(Ipv4Addr::new(192, 168, 43, 255)),
+            "热点主机地址不是子网首地址且不承载默认路由时也必须中继"
+        );
+        assert_eq!(
+            relay_broadcast(Ipv4Addr::new(192, 168, 43, 9), &[client]),
+            None,
+            "承载默认路由的普通客户端不承担中继"
         );
     }
 
