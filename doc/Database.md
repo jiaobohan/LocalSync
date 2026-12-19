@@ -36,7 +36,7 @@ CREATE TABLE devices (
 ) STRICT;
 ```
 
-`device_id` 是 Ed25519 公钥指纹前 32 字节；`public_key` 是 SubjectPublicKeyInfo 公钥字节，用于 SPKI 固定与短码派生；`trust_state` 为 `0 = 待配对`、`1 = 已信任`、`2 = 已撤销`；`paired_at` 未配对为 `NULL`；`last_seen_at` / `last_addr` 只用于展示与上次地址兜底。**私钥绝不入本表**，短码不落库。`display_name` 刷新时机见 `doc/Protocol.md`「配对」与「改名通知」。
+`device_id` 为 Ed25519 公钥指纹，`public_key` 为 SubjectPublicKeyInfo 公钥字节；`trust_state`：`0 = 待配对`、`1 = 已信任`、`2 = 已撤销`；`paired_at` 未配对为 `NULL`；`last_seen_at` / `last_addr` 只用于展示与上次地址兜底。字段格式与配对流程见 `doc/Protocol.md`「握手」「配对」，展示名刷新见「改名通知」；私钥、短码与 exporter 不进入本库，安全边界见 `doc/Design.md`「设备身份与配对」「安全」。
 
 ### 2. `directories` — 目录（本地 / 远端）
 
@@ -62,9 +62,9 @@ CREATE UNIQUE INDEX directories_remote ON directories(peer_device_id, mapping_id
 CREATE INDEX directories_published ON directories(created_at) WHERE published = 1;
 ```
 
-`local_path` 是本机目录的平台编码绝对路径；远端目录为 `NULL`，不跨设备传输。`peer_device_id` / `mapping_id` 是远端共享目录的标识 `(设备, mapping_id)`；本机目录为 `NULL`。`name` 本地目录是展示 / 发布名（未共享且未发布时可为空）、远端目录是对端共享名。`generation` / `manifest_digest` 本地目录存扫描代数 / 摘要，远端目录存对端最近报告值。`published` 表示本地目录是否作为共享发布（所有本机目录都列出）；`paused` 表示共享是否暂停。共享 / 暂停 / 移除的条件与语义见 `doc/Design.md`「目录映射」，事务见本节下表。
+`local_path` 是本机目录的平台编码绝对路径；远端目录的 `local_path` 为 `NULL`，以 `(peer_device_id, mapping_id)` 标识。`name` 是展示 / 发布名：本地目录未发布时可为空，远端目录为对端共享名。`generation` / `manifest_digest` 本地存扫描代数 / 摘要、远端存对端最近报告值；`published` / `paused` 表示本地共享与暂停状态。字段业务语义见 `doc/Design.md`「目录映射」，对账规则见 `doc/Protocol.md`「映射发现与对账」，事务见本节下表。
 
-**一个目录只有一份状态**：扫描结果、哈希缓存、监听、代数 / 摘要都按 `directory_id` 共享；同一目录可以同时被本机共享、被某台设备共享目录镜像。远端目录没有本机路径和文件属性，身份是 `(peer_device_id, mapping_id)`，改名不换身份。
+**状态按目录存**：扫描结果、哈希缓存、监听与代数 / 摘要按 `directory_id` 共享；共享与镜像关系可指向同一目录。远端目录没有本机路径和文件属性，身份是 `(peer_device_id, mapping_id)`。
 
 ### 3. `grants` — 读授权（不镜像）
 
@@ -80,7 +80,7 @@ CREATE TABLE grants (
 CREATE INDEX grants_by_peer_dir ON grants(peer_device_id, directory_id);
 ```
 
-授权只在本机存在，不镜像到对端；撤销后对端看到的映射降级为 `GrantRevoked`。`directory_id` 为 `NULL` 表示目录已删除，行保留用于审计；`revoked_at` 非 `NULL` 表示已撤销。**一条关系一份授权**，同一对端同一目录可同时有出向共享与入向镜像两条关系。授权新建 / 撤销时机见本节事务表与 `doc/Design.md`「目录映射」。
+`directory_id` 为 `NULL` 表示目录已删除，行保留用于审计；`revoked_at` 非 `NULL` 表示已撤销。授权是本地安全边界、不镜像，协议呈现见 `doc/Design.md`「目录映射」与 `doc/Protocol.md`「映射发现与对账」；新增 / 撤销时机见本节事务表。
 
 ### 4. `mappings` — 目录关系（半镜像）
 
@@ -108,9 +108,9 @@ CREATE UNIQUE INDEX mappings_one_outgoing ON mappings(peer_device_id, source_dir
     WHERE origin = 0;
 ```
 
-`mapping_id` 创建端随机生成、双端同值，也是远端目录 `(peer, mapping_id)` 的身份。`source_directory_id` 本端创建时是本机目录、镜像时是远端目录；`target_directory_id` 本端创建时是远端目录、镜像选择本机目录后是本机目录，待接受镜像为 `NULL`。`default_mode`：`0 = 宽松`、`1 = 严格`，由接收端本地设置，列表对账不得覆盖。`origin`：`0 = 本端创建`、`1 = 对端创建`，只有 `origin = 0` 进入 `MappingsListing`。`accepted` 表示镜像是否已选择本机目录。`missing_listings` 是镜像连续缺失完整列表的次数，`>= 2` 才删除。
+`mapping_id` 创建端生成、双端同值。`origin = 0` 为本端创建（`source_directory_id` 为本机目录，`target_directory_id` 为远端目录）；`origin = 1` 为对端创建（`source_directory_id` 为远端目录，选择本机目录后更新 `target_directory_id` / `accepted`，待接受时目标为 `NULL`）。`default_mode`：`0 = 宽松`、`1 = 严格`，仅接收端本地设置；`accepted` 表示镜像是否已选择本机目录；`missing_listings` 是镜像连续缺失完整列表的次数，删除阈值见 `doc/Protocol.md`「映射发现与对账」。关系语义见 `doc/Design.md`「目录映射」。
 
-不变量：部分唯一索引保证同一本机目录最多一条已接受的镜像关系、同一对端同一目录最多一条出向关系；父 / 子目录嵌套重叠由 `engine` 预检；共享关系与镜像可共用同一目录（见 `doc/Design.md`「目录映射」）。`MappingRecord` 读模型的 `local_root` / `share_id` / `generation` / `peer_generation` 由 `directories` 联接派生，不重复存储。
+不变量：部分唯一索引保证同一本机目录最多一条已接受的镜像关系、同一对端同一目录最多一条出向关系；父 / 子目录嵌套重叠由 `engine` 预检（见 `doc/Design.md`「目录映射」）。`MappingRecord` 读模型的 `local_root` / `share_id` / `generation` / `peer_generation` 由 `directories` 联接派生，不重复存储。
 
 ### 5. `hash_cache` — 哈希缓存
 
@@ -148,7 +148,7 @@ CREATE TABLE sync_state (
 CREATE INDEX sync_state_pending ON sync_state(mapping_id) WHERE status = 1;
 ```
 
-基线按**关系**存：同一目录的不同对端上次看到的状态不同，不能按目录共享。`status = 1` 是“保留本地”的待定终态，不计入同步后一致性校验的 `verify_diff`。
+基线按 `mapping_id`（关系）存：同一目录的不同对端上次所见状态不同，不能按目录共享；`status = 1` 的待定语义与校验口径见 `doc/StateMachine.md`「冲突三选项」「会话状态机」。
 
 ### 7. `sync_log` — 同步记录
 
@@ -176,7 +176,7 @@ CREATE UNIQUE INDEX sync_log_session ON sync_log(session_id);
 CREATE INDEX sync_log_by_mapping ON sync_log(mapping_id, started_at DESC);
 ```
 
-`status`：`0 = 进行中`、`1 = 一致`、`2 = 未完全一致（待定）`、`3 = 失败`；启动时把所有 `status = 0` 的行改写为 `3` 且 `abort_reason = 'interrupted'`。`content_verified = 0` 表示本次会话使用「按名称比较」口径：同路径条目未校验内容，`verify_diff` 只覆盖路径存在性；该列在会话开始时写入，不由拉取 / 删除计数推导。
+`status` 取值与终局对应见 `doc/StateMachine.md`「会话状态机」；启动时把所有 `status = 0` 的行改写为 `3` 且 `abort_reason = 'interrupted'`。`content_verified = 0` 表示本次会话使用「按名称比较」口径，含义见 `doc/StateMachine.md`「输入」，写入时机见本节事务表。
 
 ### 8. `trash_index` — 回收站索引
 
@@ -200,7 +200,7 @@ CREATE TABLE trash_index (
 CREATE INDEX trash_pending ON trash_index(directory_id, expires_at) WHERE restored_at IS NULL;
 ```
 
-回收站按**目录**存：同一目录的镜像与共享关系看到同一份可恢复列表；恢复只依赖目录路径，不依赖是哪条关系删的。磁盘元数据布局与崩溃恢复规则见 `doc/Testing.md`「回收站崩溃恢复」。
+回收站按 `directory_id` 存（同一目录的镜像与共享关系看到同一份可恢复条目）；磁盘元数据布局与崩溃恢复规则见 `doc/Testing.md`「回收站崩溃恢复」。
 
 ### 9. `settings` — 本机设置
 
@@ -225,7 +225,7 @@ CREATE TABLE ignore_rules (
 ) STRICT, WITHOUT ROWID;
 ```
 
-规则属于关系，删除关系时级联删除；`path_key` 是协议归一化键，`path` 是本机平台编码的相对路径，仅用于界面展示与回传命令。匹配、分类与发布语义见 `doc/StateMachine.md`「差异分类」；同一关系重复添加保持原行（幂等），修改后作废当前预演。
+规则属于关系，随关系级联删除；`path_key` 为协议归一化键，`path` 为本机平台编码相对路径，仅用于界面展示与回传命令。匹配与分类见 `doc/StateMachine.md`「差异分类」；同一关系重复添加保持原行（幂等）。
 
 ### 11. `name_filters` — 全局名称过滤
 
@@ -237,7 +237,7 @@ CREATE TABLE name_filters (
 ) STRICT, WITHOUT ROWID;
 ```
 
-规则属于本机全部映射（不绑定关系），删除关系不级联；`name_key` 为单段名称的平台归一化键（Windows / Android 折叠 ASCII 大小写并去尾随点空格，Debian 保留原始字节），`name` 为界面展示与回传命令的原始 UTF-8 名称（最长 255 字节，不含路径分隔符与控制字符）。匹配与分类见 `doc/StateMachine.md`「差异分类」；重复添加幂等，本机上限 `MAX_NAME_FILTERS` 条，修改后作废当前预演。
+规则属于本机全部映射（不绑定关系），删除关系不级联；`name_key` 为单段名称的平台归一化键（定义见 `doc/Protocol.md`「路径编码」），`name` 为界面展示与回传命令的原始 UTF-8 名称（最长 255 字节，不含路径分隔符与控制字符）；本机上限 `MAX_NAME_FILTERS` 条。匹配与分类见 `doc/StateMachine.md`「差异分类」；重复添加保持原行（幂等）。
 
 ### 12. `share_exclusions` — 共享范围排除
 
@@ -251,7 +251,7 @@ CREATE TABLE share_exclusions (
 ) STRICT, WITHOUT ROWID;
 ```
 
-规则属于**本机目录**（`directories.local_path IS NOT NULL`），随目录删除级联删除，单目录上限 `MAX_SHARE_EXCLUSIONS` 条；`path_key` 为按 `/` 分段匹配的协议归一化键，`path` 仅用于界面展示与回传命令。只改变对外发布清单、不删除本机文件，语义与对端影响见 `doc/Design.md`「共享范围」与 `doc/StateMachine.md`「差异分类」，摘要与代数推进见本节事务表；重复添加幂等。
+规则属于**本机目录**（`directories.local_path IS NOT NULL`），随目录删除级联删除，单目录上限 `MAX_SHARE_EXCLUSIONS` 条；`path_key` 为按 `/` 分段匹配的协议归一化键，`path` 仅用于界面展示与回传命令。语义与对端影响见 `doc/Design.md`「共享范围」与 `doc/StateMachine.md`「差异分类」，摘要与代数推进见本节事务表；重复添加保持原行（幂等）。
 
 ## 三、事务边界
 
@@ -265,18 +265,18 @@ CREATE TABLE share_exclusions (
 | 映射对账 | 远端目录节点与 `mappings` 的增 / 删 / 更新同事务；一轮完整列表一次提交 |
 | 创建本端关系 | 复用 / 创建本机目录 → 创建远端目录节点 → `grants` 插入 → `mappings` 插入，同事务 |
 | 添加目录 | 插入本机目录 `published = 0`（同路径复用并更新名称）；不建关系、不授权；选择立即共享时在同一命令内继续执行开启共享 |
-| 修改目录 | 路径未变只更新名称；路径变化移动 / 并入目录节点，清空受影响关系的 `sync_state`，同事务；暂停 / 未共享目录可改，但不恢复授权 |
+| 修改目录 | 路径未变只更新名称；路径变化移动 / 并入目录节点，清空受影响关系的 `sync_state`，同事务；修改条件见 `doc/Design.md`「目录映射」 |
 | 开启共享 | 未发布：本机目录置 `published = 1` → 为全部已配对设备建关系与授权；已暂停：`paused = 0` → 逐条换发新授权，`mapping_id` 不变，同事务 |
-| 关闭共享 | `paused = 1` 并撤销全部出向授权；关系与基线保留，供对端看到 `GrantRevoked` |
-| 移除目录 | 校验非活动共享、无已接受镜像、无未恢复回收站条目 → 删除出向关系并撤销授权 → 删除目录并级联清理；不删除磁盘文件 |
+| 关闭共享 | `paused = 1` 并撤销全部出向授权；关系与基线保留 |
+| 移除目录 | 按 `doc/Design.md`「目录映射」校验条件后：删除出向关系并撤销授权 → 删除目录并级联清理 |
 | 删除共享 | 删除出向关系并撤销授权；目录仍被镜像引用时保留，否则删除目录并级联清理 |
 | 首次选择镜像本机目录 | 解析 / 创建本机目录 → `grants` 插入 → `mappings.target_directory_id` / `accepted` / 模式更新，同事务 |
 | 删除关系 | `grants.revoked_at` 置位 → 删除 `mappings` → 清理无人引用的目录节点，同事务 |
-| 修改镜像本机目录 | 旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
+| 修改镜像本机目录 | 校验条件见 `doc/Design.md`「目录映射」；旧授权撤销、新授权插入、`target_directory_id` 更新、清空该关系 `sync_state`，同事务 |
 | 修改本机设置 | 单条 `settings` upsert；握手广播在事务提交成功后进行 |
-| 新增 / 取消忽略规则 | 同一命令按路径逐条 insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废 |
-| 新增 / 删除名称过滤 | 单条 `name_filters` insert（`ON CONFLICT(name_key) DO NOTHING`）/ delete；预演结果在命令处理时作废 |
-| 新增 / 取消共享排除 | 同一命令按路径逐条 `share_exclusions` insert / delete（逐条提交，单条失败保留已成功项）；预演结果在命令处理时作废；下次扫描按新规则重算发布摘要 / 代数 |
+| 新增 / 取消忽略规则 | 同一命令按路径逐条 insert / delete（逐条提交，单条失败保留已成功项） |
+| 新增 / 删除名称过滤 | 单条 `name_filters` insert（`ON CONFLICT(name_key) DO NOTHING`）/ delete |
+| 新增 / 取消共享排除 | 同一命令按路径逐条 `share_exclusions` insert / delete（逐条提交，单条失败保留已成功项）；下次扫描按新规则重算发布摘要 / 代数 |
 | 清理应用数据 | 先按清空回收站规则删除全部待恢复副本及其索引行（单条失败不回滚其余），再在单事务内删除 `sync_log` / `ignore_rules` / `share_exclusions` / `name_filters` / `sync_state` / `mappings` / `grants` / `trash_index` / `hash_cache` / `directories` / `devices` / `settings` 全部行并重置 `sqlite_sequence`；schema 与 `user_version` 不变，不触碰目录中的其他文件 |
 
 WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件不属于数据库，位置、命名与过期清理见 `doc/Design.md`「传输与执行」。
@@ -289,7 +289,7 @@ WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃�
 - `hash_cache` 与 `sync_state` 可重建；`devices`、`directories`、`grants`、`mappings`、`trash_index` 必须保留；
 - 迁移只按路径原始字节归并；`engine` 启动后以 `platform::root_key` 做归一化查找，必要时合并大小写 / 尾随分隔符变体。
 
-当前 `user_version = 10`。v1 → v10 的逐版变更、升级脚本与升级测试都在 `crates/store/src/schema.rs` 与其测试中；本文档只维护当前 schema、迁移规则与必须保留的表，不维护版本日志。
+v1 → v10 的逐版变更、升级脚本与升级测试都在 `crates/store/src/schema.rs` 与其测试中；本文档只维护当前 schema、迁移规则与必须保留的表，不维护版本日志。
 
 ## 五、归属与边界
 

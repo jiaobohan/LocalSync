@@ -34,4 +34,4 @@ LocalSync 本身按 GNU General Public License v3.0（`GPL-3.0-only`）发布，
 | `i-slint-backend-testing` | `ui`（测试） | 同 `slint` 许可表达式 |
 | `image` | `ui`（测试） | `MIT OR Apache-2.0` |
 
-传递依赖全部为与 GPLv3 兼容的宽松许可（MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、Zlib、BSL-1.0、CC0-1.0、Unlicense、Unicode-3.0 等）或按 `GPL-3.0-only` 使用的 Slint 组件；完整解析清单（含版本与许可表达式）可由 `python scripts/check-licenses.py --list` 输出，兼容性检查命令见 `doc/Dev.md`「许可合规检查」。各第三方组件的完整版权与许可文本见其上游源码包中的 `LICENSE*` / `COPYING*` 等文件；本文件随产物分发，用于标识已编译进产物的组件与许可选项。
+传递依赖均提供与 GPLv3 兼容的许可选项或按 `GPL-3.0-only` 使用；完整解析清单（含版本与许可表达式）可由 `python scripts/check-licenses.py --list` 输出，兼容性检查命令见 `doc/Dev.md`「许可合规检查」。各第三方组件的完整版权与许可文本见其上游源码包中的 `LICENSE*` / `COPYING*` 等文件；本文件随产物分发，用于标识已编译进产物的组件与许可选项。

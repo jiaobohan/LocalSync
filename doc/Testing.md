@@ -39,10 +39,10 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 ## 三、可控时钟
 
 - `engine::Clock` 只影响记录型时间：`created_at` / `updated_at` / `synced_at` / `deleted_at`、回收站过期判定、同步日志时间；
-- 内容一致性与差异判定仍由哈希与基线裁决，**时钟不参与**；
+- 记录型时间之外不读取时钟，差异判定口径见 `doc/StateMachine.md`「输入」「不变量」；
 - 默认生产实现是 `SystemClock`；夹具 `TestClock` 默认停在 `1_700_000_000_000`，用 `advance_ms` / `set_ms` 推进；
 - `AttemptGate` 的冷却仍用 `Instant::now()`；配对限速测试直接调用 `AttemptGate` 并显式传入 `Instant`；
-- `fs::cleanup_stale_temps` 的 30 天阈值仍用 `SystemTime::now()`，测试按真实 mtime 构造旧临时文件；本时钟只覆盖引擎的 `now_ms` 记录型时间。
+- `fs::cleanup_stale_temps` 的过期阈值（见 `doc/Design.md`「变更检测」）仍用 `SystemTime::now()`，测试按真实 mtime 构造旧临时文件；本时钟只覆盖引擎的 `now_ms` 记录型时间。
 
 ## 四、崩溃注入点
 

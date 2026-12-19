@@ -20,7 +20,7 @@ function Show-Usage {
 
 产物：
   - 桌面：dist\localsync-<版本>-windows-<arch>.zip（含两个 exe、setup-firewall.ps1、LICENSE、
-          THIRD-PARTY-NOTICES.md 与 doc/UserGuide.md）
+          THIRD-PARTY-NOTICES.md、README.md / README.en.md、AGENTS.md 与 doc/ 全部文档）
   - Android：dist\localsync-<版本>-android-arm64-v8a.apk
 
 环境变量：
@@ -124,12 +124,18 @@ function Package-Desktop {
     $cliBin = Join-Path $repoRoot "target\$profileDir\localsync.exe"
     $license = Join-Path $repoRoot 'LICENSE'
     $notices = Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md'
+    $readme = Join-Path $repoRoot 'README.md'
+    $readmeEn = Join-Path $repoRoot 'README.en.md'
+    $agents = Join-Path $repoRoot 'AGENTS.md'
     $userGuide = Join-Path $repoRoot 'doc\UserGuide.md'
     $firewall = Join-Path $repoRoot 'scripts\windows\setup-firewall.ps1'
     Assert-File $uiBin
     Assert-File $cliBin
     Assert-File $license
     Assert-File $notices
+    Assert-File $readme
+    Assert-File $readmeEn
+    Assert-File $agents
     Assert-File $userGuide
     Assert-File $firewall
 
@@ -150,8 +156,10 @@ function Package-Desktop {
     Copy-Item -LiteralPath $cliBin -Destination (Join-Path $stage 'localsync.exe')
     Copy-Item -LiteralPath $license -Destination (Join-Path $stage 'LICENSE')
     Copy-Item -LiteralPath $notices -Destination (Join-Path $stage 'THIRD-PARTY-NOTICES.md')
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'doc') | Out-Null
-    Copy-Item -LiteralPath $userGuide -Destination (Join-Path $stage 'doc\UserGuide.md')
+    Copy-Item -LiteralPath $readme -Destination (Join-Path $stage 'README.md')
+    Copy-Item -LiteralPath $readmeEn -Destination (Join-Path $stage 'README.en.md')
+    Copy-Item -LiteralPath $agents -Destination (Join-Path $stage 'AGENTS.md')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'doc') -Destination $stage -Recurse -Force
     Copy-Item -LiteralPath $firewall -Destination (Join-Path $stage 'setup-firewall.ps1')
 
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null

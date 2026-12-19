@@ -22,9 +22,9 @@ usage() {
 
 产物：
   - Windows：dist/localsync-<版本>-windows-<arch>.zip（含两个 exe、setup-firewall.ps1、LICENSE、
-             THIRD-PARTY-NOTICES.md 与 doc/UserGuide.md）
+             THIRD-PARTY-NOTICES.md、README.md / README.en.md、AGENTS.md 与 doc/ 全部文档）
   - Linux：  dist/localsync-<版本>-linux-<arch>.tar.gz（含两个可执行文件、LICENSE、
-             THIRD-PARTY-NOTICES.md 与 doc/UserGuide.md）
+             THIRD-PARTY-NOTICES.md、README.md / README.en.md、AGENTS.md 与 doc/ 全部文档）
              dist/localsync_<版本>_<deb 架构>.deb（需要 dpkg-deb；同一组文档装入
              /usr/share/doc/localsync）
   - Android：dist/localsync-<版本>-android-arm64-v8a.apk
@@ -108,6 +108,9 @@ package_desktop() {
     require_file "$cli_bin"
     require_file "$REPO_ROOT/LICENSE"
     require_file "$REPO_ROOT/THIRD-PARTY-NOTICES.md"
+    require_file "$REPO_ROOT/README.md"
+    require_file "$REPO_ROOT/README.en.md"
+    require_file "$REPO_ROOT/AGENTS.md"
     require_file "$REPO_ROOT/doc/UserGuide.md"
 
     pkg_name="localsync-${VERSION}-${os}-${arch}${PROFILE_SUFFIX}"
@@ -120,8 +123,11 @@ package_desktop() {
     chmod +x "$stage/localsync-ui$ext" "$stage/localsync$ext"
     cp "$REPO_ROOT/LICENSE" "$stage/LICENSE"
     cp "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$stage/THIRD-PARTY-NOTICES.md"
+    cp "$REPO_ROOT/README.md" "$stage/README.md"
+    cp "$REPO_ROOT/README.en.md" "$stage/README.en.md"
+    cp "$REPO_ROOT/AGENTS.md" "$stage/AGENTS.md"
     mkdir -p "$stage/doc"
-    cp "$REPO_ROOT/doc/UserGuide.md" "$stage/doc/UserGuide.md"
+    cp -R "$REPO_ROOT/doc/." "$stage/doc/"
     if [ "$os" = "windows" ]; then
         require_file "$REPO_ROOT/scripts/windows/setup-firewall.ps1"
         cp "$REPO_ROOT/scripts/windows/setup-firewall.ps1" "$stage/setup-firewall.ps1"
@@ -188,7 +194,11 @@ package_linux_deb() {
     install -m 0644 "$icon" "$deb_root/usr/share/icons/hicolor/scalable/apps/localsync.svg"
     install -m 0644 "$REPO_ROOT/LICENSE" "$deb_root/usr/share/doc/localsync/copyright"
     install -m 0644 "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$deb_root/usr/share/doc/localsync/THIRD-PARTY-NOTICES.md"
-    install -m 0644 "$REPO_ROOT/doc/UserGuide.md" "$deb_root/usr/share/doc/localsync/doc/UserGuide.md"
+    install -m 0644 "$REPO_ROOT/README.md" "$deb_root/usr/share/doc/localsync/README.md"
+    install -m 0644 "$REPO_ROOT/README.en.md" "$deb_root/usr/share/doc/localsync/README.en.md"
+    install -m 0644 "$REPO_ROOT/AGENTS.md" "$deb_root/usr/share/doc/localsync/AGENTS.md"
+    cp -R "$REPO_ROOT/doc/." "$deb_root/usr/share/doc/localsync/doc/"
+    chmod -R u=rwX,go=rX "$deb_root/usr/share/doc/localsync/doc"
 
     local installed_kb
     installed_kb="$(du -sk "$deb_root/usr" | cut -f1)"

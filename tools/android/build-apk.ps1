@@ -142,10 +142,13 @@ $assetsDir = Join-Path $outDir 'assets'
 if (Test-Path -LiteralPath $outDir) {
     Remove-Item -LiteralPath $outDir -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $classesDir, $dexDir, $jniDir, (Join-Path $assetsDir 'doc') | Out-Null
+New-Item -ItemType Directory -Force -Path $classesDir, $dexDir, $jniDir, $assetsDir | Out-Null
 Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $assetsDir 'LICENSE')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md') -Destination (Join-Path $assetsDir 'THIRD-PARTY-NOTICES.md')
-Copy-Item -LiteralPath (Join-Path $repoRoot 'doc\UserGuide.md') -Destination (Join-Path $assetsDir 'doc\UserGuide.md')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $assetsDir 'README.md')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'README.en.md') -Destination (Join-Path $assetsDir 'README.en.md')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'AGENTS.md') -Destination (Join-Path $assetsDir 'AGENTS.md')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'doc') -Destination $assetsDir -Recurse -Force
 
 $env:ANDROID_NDK_HOME = $ndk
 $env:ANDROID_NDK = $ndk

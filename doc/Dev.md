@@ -35,8 +35,8 @@ scripts\package.bat --offline
 scripts\package.bat --target android --offline
 ```
 
-- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），Linux 为 tar.gz 并同时生成 deb（安装到 `/usr/bin`，附带 `.desktop`、`icon.svg`）；各产物必须携带的合规文件与目录约定见 `doc/Compliance.md`「分发产物与义务」；
-- Windows 防火墙由随包 `setup-firewall.ps1` 维护（按当前程序目录写入 / 移除两条 UDP 入站规则，用法见 `doc/UserGuide.md`「安装、升级与卸载」）；
+- 桌面包只打当前主机：Windows 为便携 zip（不提供 MSI 安装器），Linux 为 tar.gz 并同时生成 deb（安装到 `/usr/bin`，附带 `.desktop`、`icon.svg`）；各产物必须携带的合规文件与 `README.md` / `README.en.md` / `doc/` 文档目录约定见 `doc/Compliance.md`「分发产物与义务」；
+- Windows 防火墙脚本随包分发，维护与用法见 `doc/UserGuide.md`「安装、升级与卸载」；
 - Linux deb 由 `dpkg-deb --root-owner-group --build` 组装，需要 `dpkg-deb`；文件名 `localsync_<版本>_<amd64|arm64>.deb`，`LOCALSYNC_MAINTAINER` 可覆盖 `Maintainer` 字段，debug 包的 Debian 版本号带 `~debug`；
 - 产物统一写 `dist/`（不入库），桌面包暂存目录在 `target/package/`；`--debug` 产物文件名带 `-debug`，`--no-build` 跳过重新构建，`DIST_DIR` 可覆盖输出目录；
 - Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
@@ -66,7 +66,7 @@ cargo ndk -t arm64-v8a -t armeabi-v7a --platform 30 build -p localsync-cli
 
 ## 二、仓库结构
 
-分层、依赖方向与 crate 职责的唯一来源是 `AGENTS.md`「分层与模块边界」。本文件只记构建事实：`ui` 通过 `HostHandle` 的命令 / 事件通道与引擎交互，不直接触达领域层；`proto` 不依赖任何内部模块，也不含 `cfg(target_os)`。
+分层、依赖方向与 crate 职责见 `AGENTS.md`「分层与模块边界」；本文件不重复维护。
 
 ## 三、门禁命令
 
@@ -180,7 +180,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 
 ## 五、环境限制
 
-产品平台约束（仅 IPv4、Android 最低 API 30 等）见 `doc/Design.md`；本表只记录开发机 / 构建测试环境限制。
+产品平台约束见 `doc/Design.md`「平台要点」；本表只记录开发机 / 构建测试环境限制。
 
 | 限制 | 影响 | 处置 |
 | --- | --- | --- |
