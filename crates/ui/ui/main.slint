@@ -782,23 +782,6 @@ component SelfDetails inherits VerticalBox {
             accessible-label: "修改本机设备名";
             clicked => { root.edit-name(); }
         }
-        AppButton {
-            text: "导出日志";
-            small: true;
-            min-control-width: 80px;
-            accessible-label: "导出最近的会话日志";
-            clicked => { root.export-logs(); }
-        }
-        AppButton {
-            text: "清除数据";
-            small: true;
-            danger: true;
-            min-control-width: 76px;
-            enabled: root.clear-enabled;
-            accessible-label: "清除应用数据";
-            tooltip: "清空设备、目录与回收站记录；不会删除目录内容";
-            clicked => { root.clear-data(); }
-        }
     }
 
     if root.compact : VerticalBox {
@@ -820,28 +803,6 @@ component SelfDetails inherits VerticalBox {
                 min-control-width: 64px;
                 accessible-label: "修改本机设备名";
                 clicked => { root.edit-name(); }
-            }
-        }
-        HorizontalBox {
-            spacing: Theme.space-2;
-            Rectangle { width: 76px; }
-            Rectangle { horizontal-stretch: 1; }
-            AppButton {
-                text: "导出日志";
-                small: true;
-                min-control-width: 80px;
-                accessible-label: "导出最近的会话日志";
-                clicked => { root.export-logs(); }
-            }
-            AppButton {
-                text: "清除数据";
-                small: true;
-                danger: true;
-                min-control-width: 76px;
-                enabled: root.clear-enabled;
-                accessible-label: "清除应用数据";
-                tooltip: "清空设备、目录与回收站记录；不会删除目录内容";
-                clicked => { root.clear-data(); }
             }
         }
     }
@@ -929,6 +890,40 @@ component SelfDetails inherits VerticalBox {
             min-control-width: 64px;
             accessible-label: "申请通知权限";
             clicked => { root.grant-notifications(); }
+        }
+    }
+
+    // 卡片底部单独一行放维护操作，避免与设备名编辑混在同一行。
+    VerticalBox {
+        padding: 0px;
+        padding-top: Theme.space-1;
+        spacing: Theme.space-2;
+
+        Divider { }
+
+        HorizontalBox {
+            padding: 0px;
+            spacing: Theme.space-2;
+            cross-axis-alignment: center;
+
+            Rectangle { horizontal-stretch: 1; }
+            AppButton {
+                text: "导出日志";
+                small: true;
+                min-control-width: 80px;
+                accessible-label: "导出最近的会话日志";
+                clicked => { root.export-logs(); }
+            }
+            AppButton {
+                text: "清除数据";
+                small: true;
+                danger: true;
+                min-control-width: 76px;
+                enabled: root.clear-enabled;
+                accessible-label: "清除应用数据";
+                tooltip: "清空设备、目录与回收站记录；不会删除目录内容";
+                clicked => { root.clear-data(); }
+            }
         }
     }
 }
@@ -2088,107 +2083,12 @@ export component MainWindow inherits Window {
             spacing: 0px;
 
             // --------------------------------------------------------------
-            // 移动端：顶栏 + 连接条（桌面由侧边导航的会话卡片承担）
+            // 移动端：仅保留状态栏安全区，不再常驻品牌 / 会话顶栏
             // --------------------------------------------------------------
-            // 回收站页把品牌行与页面标题合并成单块页头，这里不再占用一整行。
-            if root.mobile && root.tab != 3 : Rectangle {
-                height: 52px + root.safe-area-insets.top;
-                background: Theme.surface;
-
-                Rectangle {
-                    y: parent.height - 1px;
-                    width: 100%;
-                    height: 1px;
-                    background: Theme.border;
-                }
-
-                // 布局默认按内容取高；必须显式撑满 52px 并在交叉轴居中，
-                // 否则品牌与连接状态点会贴住屏幕顶边（安全区内边距之上）。
-                HorizontalBox {
-                    height: 100%;
-                    cross-axis-alignment: center;
-                    padding: 0px;
-                    padding-left: root.page-pad;
-                    padding-right: root.page-pad;
-                    padding-top: root.safe-area-insets.top;
-                    spacing: Theme.space-2;
-
-                    BrandMark {
-                        mark-size: 30px;
-                        icon-size: 18px;
-                    }
-
-                    Text {
-                        text: "LocalSync";
-                        font-size: Theme.font-title;
-                        font-weight: 600;
-                        color: Theme.text;
-                    }
-
-                    Rectangle { horizontal-stretch: 1; }
-
-                    if root.connected : Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: Theme.success;
-                    }
-                }
-            }
-
-            // 回收站页头自己绘制品牌 / 返回入口；这里只为状态栏保留安全区。
-            if root.mobile && root.tab == 3 : Rectangle {
+            // 页面标题直接使用 PageHeader；连接状态在设备页页头展示，断开入口也在设备页。
+            if root.mobile : Rectangle {
                 height: root.safe-area-insets.top;
-                background: root.connected ? Theme.surface-muted : Theme.surface;
-            }
-
-            if root.mobile && root.connected : Rectangle {
-                height: 40px;
-                background: Theme.surface-muted;
-
-                Rectangle {
-                    y: parent.height - 1px;
-                    width: 100%;
-                    height: 1px;
-                    background: Theme.border;
-                }
-
-                HorizontalBox {
-                    padding-left: root.page-pad;
-                    padding-right: root.page-pad;
-                    spacing: Theme.space-2;
-
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: Theme.success;
-                    }
-                    Text {
-                        text: "已连接 " + root.connected-name;
-                        font-size: Theme.font-small;
-                        font-weight: 600;
-                        color: Theme.text;
-                    }
-                    if root.session-direction != "" : Badge {
-                        text: root.session-direction;
-                        tone: root.outbound ? 1 : 3;
-                    }
-                    if root.connected-addr != "" : Text {
-                        text: root.connected-addr;
-                        font-size: Theme.font-caption;
-                        color: Theme.text-secondary;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                    AppButton {
-                        text: "断开";
-                        small: true;
-                        ghost: true;
-                        enabled: !root.syncing;
-                        clicked => { root.disconnect(); }
-                    }
-                }
+                background: Theme.background;
             }
 
             // 入站配对请求只提示，不弹配对浮层；详情与接受动作在「添加设备」内。
@@ -2253,6 +2153,14 @@ export component MainWindow inherits Window {
                                 text: root.connected ? "已连接" : root.trusted.length > 0 ? "未连接" : "开始使用";
                                 tone: root.connected ? 2 : root.trusted.length > 0 ? 0 : 1;
                                 cross-axis-self-alignment: center;
+                            }
+                            if root.mobile && root.connected : AppButton {
+                                text: "断开";
+                                small: true;
+                                ghost: true;
+                                enabled: !root.syncing;
+                                cross-axis-self-alignment: center;
+                                clicked => { root.disconnect(); }
                             }
                         }
 
@@ -3822,7 +3730,7 @@ export component MainWindow inherits Window {
 
             // ==============================================================
             // 3. 回收站：目录总览 → 目录内条目；列表阶段不探测文件系统。
-            // 移动端标题合并面包屑、搜索折叠、筛选 / 刷新收进 ⋯；桌面保留一行工具条。
+            // 移动端页头与其它页共用 PageHeader，搜索折叠、筛选 / 刷新收进 ⋯；桌面保留一行工具条。
             // ==============================================================
             if root.tab == 3 : VerticalBox {
                 horizontal-stretch: 1;
@@ -3833,21 +3741,23 @@ export component MainWindow inherits Window {
                 padding-bottom: root.mobile ? 0px : Theme.space-3;
                 spacing: root.mobile ? 0px : Theme.space-2;
 
-                // 移动端顶部：返回 + 标题 / 副标题 + 搜索 / ⋯，不再单独占面包屑行。
-                if root.mobile : Rectangle {
+                // 移动端页头：与设备 / 本机页共用 PageHeader 的字号、边距与顶距；
+                // 目录内返回放在标题左侧，搜索 / ⋯ 或选择态动作放在标题右侧。
+                if root.mobile : VerticalBox {
                     width: 100%;
-                    height: 52px;
-                    background: Theme.surface;
+                    vertical-stretch: 0;
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: root.short ? Theme.space-3 : Theme.space-5;
+                    padding-bottom: root.short ? Theme.space-2 : Theme.space-3;
+                    spacing: 0px;
                     init => { root.trash-header-height = self.height; }
                     changed height => { root.trash-header-height = self.height; }
 
-                    // 品牌 / 返回 + 标题与统计 + 搜索 / 更多合并为一行；选择模式下
-                    // 全选与「完成」直接占据右侧动作位，不再额外增加一条工具栏。
                     if root.trash-search-open && !root.trash-selection-mode : HorizontalBox {
                         width: 100%;
-                        height: 100%;
-                        padding-left: 16px;
-                        padding-right: 16px;
+                        height: 40px;
+                        padding: 0px;
                         spacing: 4px;
                         cross-axis-alignment: center;
 
@@ -3875,11 +3785,9 @@ export component MainWindow inherits Window {
 
                     if !root.trash-search-open || root.trash-selection-mode : HorizontalBox {
                         width: 100%;
-                        height: 100%;
-                        padding-left: 12px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        cross-axis-alignment: center;
+                        padding: 0px;
+                        spacing: 4px;
+                        cross-axis-alignment: start;
 
                         if root.trash-open : IconButton {
                             icon: "arrow-left";
@@ -3887,89 +3795,66 @@ export component MainWindow inherits Window {
                             size: 40px;
                             clicked => { root.trash-back(); }
                         }
-                        if !root.trash-open : BrandMark {
-                            mark-size: 28px;
-                            icon-size: 16px;
-                        }
 
-                        VerticalBox {
+                        PageHeader {
                             horizontal-stretch: 1;
-                            spacing: 0px;
-                            alignment: center;
+                            title: root.trash-open ? root.trash-open-title : "回收站";
+                            subtitle: root.trash-open ? root.trash-open-path : root.trash-summary;
+                            large: true;
+                            spread: true;
 
-                            Text {
-                                text: root.trash-open ? root.trash-open-title : "回收站";
-                                font-size: root.trash-open ? Theme.font-title : Theme.font-heading;
-                                font-weight: 600;
-                                color: Theme.text;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: root.trash-open ? root.trash-open-path : root.trash-summary;
-                                font-size: Theme.font-meta;
-                                color: Theme.text-secondary;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                        }
+                            Rectangle { horizontal-stretch: 1; }
 
-                        if root.trash-open && root.trash-selection-mode : Rectangle {
-                            width: 36px;
-                            height: 36px;
-                            background: transparent;
+                            if root.trash-open && root.trash-selection-mode : Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                background: transparent;
 
-                            SelectBox {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                checked: root.trash-all-selected;
-                                indeterminate: root.trash-partial-selected;
-                                enabled: root.mapping-actions-enabled && root.trash-selectable-count > 0;
-                                label: "全选";
-                                toggled => { root.trash-select-all(); }
+                                SelectBox {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.trash-all-selected;
+                                    indeterminate: root.trash-partial-selected;
+                                    enabled: root.mapping-actions-enabled && root.trash-selectable-count > 0;
+                                    label: "全选";
+                                    toggled => { root.trash-select-all(); }
+                                }
                             }
-                        }
-                        if root.trash-open && root.trash-selection-mode : AppButton {
-                            text: "完成";
-                            small: true;
-                            ghost: true;
-                            clicked => {
-                                root.trash-clear-selection();
-                                root.trash-selection-mode = false;
+                            if root.trash-open && root.trash-selection-mode : AppButton {
+                                text: "完成";
+                                small: true;
+                                ghost: true;
+                                clicked => {
+                                    root.trash-clear-selection();
+                                    root.trash-selection-mode = false;
+                                }
                             }
-                        }
-                        if !root.trash-selection-mode : IconButton {
-                            icon: "search";
-                            label: "搜索回收站";
-                            size: 40px;
-                            clicked => { root.trash-search-open = true; }
-                        }
-                        if !root.trash-selection-mode : Rectangle {
-                            width: 40px;
-                            height: 40px;
-                            IconButton {
-                                icon: "more";
-                                label: "更多回收站操作";
+                            if !root.trash-selection-mode : IconButton {
+                                icon: "search";
+                                label: "搜索回收站";
                                 size: 40px;
-                                clicked => { root.trash-menu-open = !root.trash-menu-open; }
+                                clicked => { root.trash-search-open = true; }
                             }
-                            if root.trash-filter-preset != 0 || root.trash-filter-status != 0
-                                || root.trash-sort != 0 || root.trash-expiring-only : Rectangle {
-                                x: 26px;
-                                y: 6px;
-                                width: 7px;
-                                height: 7px;
-                                border-radius: 4px;
-                                background: Theme.accent;
+                            if !root.trash-selection-mode : Rectangle {
+                                width: 40px;
+                                height: 40px;
+                                IconButton {
+                                    icon: "more";
+                                    label: "更多回收站操作";
+                                    size: 40px;
+                                    clicked => { root.trash-menu-open = !root.trash-menu-open; }
+                                }
+                                if root.trash-filter-preset != 0 || root.trash-filter-status != 0
+                                    || root.trash-sort != 0 || root.trash-expiring-only : Rectangle {
+                                    x: 26px;
+                                    y: 6px;
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 4px;
+                                    background: Theme.accent;
+                                }
                             }
                         }
-                    }
-
-                    Rectangle {
-                        y: parent.height - 0.5px;
-                        width: 100%;
-                        height: 0.5px;
-                        background: Theme.border;
                     }
                 }
 

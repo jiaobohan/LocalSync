@@ -591,6 +591,10 @@ export component SideNavItem inherits Rectangle {
 // 页面标题区：大标题 + 徽标位（子元素）+ 右侧操作，三页共用同一套排版。
 export component PageHeader inherits HorizontalBox {
     in property <string> title;
+    /// 标题下的单行副标题（统计 / 路径）；空字符串不显示。
+    in property <string> subtitle: "";
+    /// 标题行占满可用宽度，供 @children 中的右侧动作靠右对齐。
+    in property <bool> spread: false;
     /// 移动端标题降一级字号。
     in property <bool> large: false;
     in property <string> action-text;
@@ -599,18 +603,23 @@ export component PageHeader inherits HorizontalBox {
     out property <length> action-height: 0px;
     callback action;
 
+    padding: 0px;
     cross-axis-alignment: start;
     spacing: Theme.space-3;
     // 标题区按内容取高：页面把剩余纵向空间留给列表。
     vertical-stretch: 0;
 
     VerticalBox {
+        padding: 0px;
         horizontal-stretch: 1;
         alignment: start;
         spacing: Theme.space-1;
 
         HorizontalBox {
-            alignment: start;
+            width: 100%;
+            padding: 0px;
+            horizontal-stretch: 1;
+            alignment: root.spread ? stretch : start;
             spacing: Theme.space-2;
 
             Text {
@@ -624,6 +633,13 @@ export component PageHeader inherits HorizontalBox {
             @children
         }
 
+        if root.subtitle != "" : Text {
+            text: root.subtitle;
+            horizontal-stretch: 1;
+            font-size: Theme.font-caption;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
     }
 
     if root.action-text != "" : action-button := AppButton {

@@ -8962,7 +8962,8 @@ mod tests {
                 flag.set(true);
             });
         }
-        'probe: for y in (100..=500).step_by(6) {
+        // 从页头动作区下方开始探测，避免点到「添加设备」打开发现子窗口。
+        'probe: for y in (160..=600).step_by(6) {
             for x in (20..=400).step_by(8) {
                 click_at(&h.window, x as f32, y as f32);
                 if opened.get() {
@@ -9512,21 +9513,28 @@ mod tests {
         }
     }
 
-    /// 移动端顶栏内容在 52px 内垂直居中；曾整体贴住屏幕顶边（状态点被裁掉一半）。
+    /// 移动端不再常驻品牌顶栏：页面直接从状态栏安全区下方开始，把高度留给内容。
     #[test]
-    fn mobile_top_bar_centers_content() {
+    fn mobile_pages_have_no_constant_top_bar() {
         init_headless_backend();
         let mut h = Harness::new();
         h.window.set_mobile(true);
         h.apply(ready_event());
         let image = h.render(360.0, 760.0);
-        let brand = teal_pixels(&image, 0, 80, 0, 52);
-        assert!(!brand.is_empty(), "顶栏品牌标记没有渲染出来");
-        let top = brand.iter().map(|(_, y)| *y).min().unwrap();
-        let bottom = brand.iter().map(|(_, y)| *y).max().unwrap();
+        let [r, g, b, _] = image.get_pixel(0, 0).0;
         assert!(
-            top >= 8 && bottom <= 44,
-            "顶栏品牌没有垂直居中：y={top}..{bottom}"
+            r < 250 && g < 250 && b < 250,
+            "顶部不应再绘制白色品牌栏：rgb=({r}, {g}, {b})"
+        );
+        let title_top = (0..60).find(|y| {
+            (0..120).any(|x| {
+                let [r, g, b, _] = image.get_pixel(x, *y).0;
+                u32::from(r) + u32::from(g) + u32::from(b) < 300
+            })
+        });
+        assert!(
+            title_top.is_some(),
+            "页头标题应直接出现在顶部 60px 内，不被 52px 顶栏下推"
         );
     }
 
@@ -11022,6 +11030,17 @@ mod tests {
         init_headless_backend();
         let mut h = Harness::new();
         h.apply(ready_event());
+        h.window.set_tab(1);
+        show_sized(&h.window, 900.0, 600.0);
+        // 先渲染空页并下发一次目录建立高度基线，再下发名称验证过滤卡片参与布局。
+        let _ = h.window.window().take_snapshot();
+        h.apply(HostEvent::Directories(vec![
+            share(7, "docs", "D:/sync/docs", false, 1, 1),
+            share(8, "photos", "D:/sync/photos", false, 1, 1),
+            share(9, "music", "D:/sync/music", false, 1, 1),
+            share(10, "archive", "D:/sync/archive", false, 1, 1),
+        ]));
+        let _ = h.window.window().take_snapshot();
         h.apply(HostEvent::NameFilters(vec![
             "Thumbs.db".to_owned(),
             "desktop.ini".to_owned(),
@@ -11032,8 +11051,6 @@ mod tests {
             h.models.name_filters.row_data(0).unwrap().name.as_str(),
             "Thumbs.db"
         );
-        h.window.set_tab(1);
-        show_sized(&h.window, 900.0, 600.0);
         let _ = h.window.window().take_snapshot();
         assert!(
             h.window.get_local_content_height() > 0.0,
@@ -13121,7 +13138,7 @@ mod tests {
         assert!(h.window.get_toast().contains("权限不足"));
     }
 
-    /// 移动端标题把面包屑、统计与搜索合并为一块，不再各占一整行。
+    /// 移动端回收站页头沿用通用 PageHeader：统计进副标题，选择条仍固定。
     #[test]
     fn trash_mobile_header_stays_compact_and_selection_bar_is_fixed() {
         init_headless_backend();
@@ -13143,8 +13160,8 @@ mod tests {
         let _ = h.render(360.0, 760.0);
         let header = h.window.get_trash_header_height();
         assert!(
-            header > 0.0 && header <= 64.0,
-            "移动端顶部应为单块紧凑标题：{header}"
+            header > 0.0 && header <= 110.0,
+            "移动端回收站页头应保持紧凑：{header}"
         );
         assert_eq!(
             h.window.get_trash_selection_bar_height(),
@@ -13157,6 +13174,65 @@ mod tests {
             h.window.get_trash_selection_bar_height(),
             56.0,
             "选择条必须固定并提供可点热区"
+        );
+    }
+
+    /// 移动端三个页签共用页内标题排版且无品牌顶栏，回收站不再自绘页头。
+    #[test]
+    fn mobile_tabs_share_page_header_alignment_without_top_bar() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.window.set_mobile(true);
+        h.apply(ready_event());
+        h.window.set_tab(0);
+        let devices = h.render(360.0, 760.0);
+        h.window.set_tab(1);
+        let local = h.render(360.0, 760.0);
+        h.window.set_tab(3);
+        let trash = h.render(360.0, 760.0);
+
+        // 三页顶部都是同一页面背景，不再有白色品牌栏。
+        let background = devices.get_pixel(0, 0);
+        assert_eq!(local.get_pixel(0, 0), background);
+        assert_eq!(trash.get_pixel(0, 0), background);
+        let [r, g, b, _] = background.0;
+        assert!(r < 250 && g < 250 && b < 250, "顶部仍有常驻顶栏背景");
+
+        // 标题墨迹的左边界与上边界应落在同一基线（字号与顶距一致）。
+        let title_origin = |image: &image::RgbaImage| {
+            let mut origin = (u32::MAX, u32::MAX);
+            for y in 0..140 {
+                for x in 0..120 {
+                    let [r, g, b, _] = image.get_pixel(x, y).0;
+                    if u32::from(r) + u32::from(g) + u32::from(b) < 300 {
+                        origin = (origin.0.min(x), origin.1.min(y));
+                    }
+                }
+            }
+            origin
+        };
+        let expected = title_origin(&devices);
+        for (name, image) in [("本机页", &local), ("回收站页", &trash)] {
+            let origin = title_origin(image);
+            assert_eq!(origin.1, expected.1, "{name}标题顶距漂移");
+            assert!(
+                origin.0.abs_diff(expected.0) <= 2,
+                "{name}标题左边距漂移：{origin:?} vs {expected:?}"
+            );
+        }
+
+        // 连接状态在设备页页头展示，且不额外占用页面高度。
+        h.apply(connected_event(0xab, "laptop"));
+        h.window.set_tab(0);
+        let connected = h.render(360.0, 760.0);
+        assert!(
+            connected.as_raw() != devices.as_raw(),
+            "设备页应展示连接状态与断开入口"
+        );
+        assert_eq!(
+            title_origin(&connected).1,
+            expected.1,
+            "连接状态不应额外占用页面高度"
         );
     }
 
@@ -13893,7 +13969,7 @@ mod tests {
         );
     }
 
-    /// 紧凑布局不增加新卡片：「清除数据」仍在身份卡片内、紧跟在「导出日志」之后，
+    /// 紧凑布局不增加新卡片：「清除数据」与「导出日志」在身份卡片底部单独一行，
     /// 且 360 宽下留在内容区内可点。
     #[test]
     fn clear_data_button_stays_inside_identity_card_on_phone() {
