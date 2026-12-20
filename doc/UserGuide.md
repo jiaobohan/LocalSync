@@ -19,7 +19,7 @@
 1. 解压 `localsync-<版本>-windows-<架构>.zip` 到固定目录。
 2. 以管理员身份打开 PowerShell，在解压目录执行 `powershell -ExecutionPolicy Bypass -File .\setup-firewall.ps1`；脚本为当前目录的 `localsync-ui.exe` 与 `localsync.exe` 添加 UDP 入站放行规则（覆盖 QUIC 传输与局域网发现）。
 3. 程序移动目录后重新运行 `setup-firewall.ps1` 覆盖旧规则；执行 `powershell -ExecutionPolicy Bypass -File .\setup-firewall.ps1 -Remove`（管理员）可移除规则。
-4. 运行 `localsync-ui.exe` 使用图形界面；`localsync.exe` 用于命令行联调。
+4. 运行 `localsync-ui.exe` 使用图形界面（只打开应用窗口，不附带命令行终端；启动失败时会弹出对话框说明原因）；`localsync.exe` 用于命令行联调，需在终端中运行。
 5. 升级时退出应用后替换目录中的程序文件，数据目录与配对关系保留；卸载时删除程序目录，若需同时清除身份、数据库与回收站索引，再删除 `%LOCALAPPDATA%\LocalSync`（不会删除各共享 / 映射目录中的普通文件）。
 
 ### Debian
