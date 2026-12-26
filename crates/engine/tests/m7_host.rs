@@ -3915,3 +3915,54 @@ async fn share_exclusions_filter_published_manifest_and_keep_local_files() {
     let _ = fs::remove_dir_all(&a_root);
     let _ = fs::remove_dir_all(&b_root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_locale_setting_round_trips_through_host() {
+    let data = temp_dir("ui-locale");
+    let mut host_a = host(&data, "locale");
+    ready(&mut host_a).await;
+    let initial = wait_for(&mut host_a, "初始语言设置", |event| {
+        matches!(event, HostEvent::UiLocale { .. })
+    })
+    .await;
+    assert!(
+        matches!(initial, HostEvent::UiLocale { locale: None }),
+        "首次启动没有保存语言偏好"
+    );
+
+    host_a.send(HostCommand::SetUiLocale {
+        locale: "zh-CN".to_owned(),
+    });
+    let saved = wait_for(&mut host_a, "保存语言设置", |event| {
+        matches!(event, HostEvent::UiLocale { .. })
+    })
+    .await;
+    assert!(matches!(
+        saved,
+        HostEvent::UiLocale { locale: Some(ref value) } if value == "zh-CN"
+    ));
+    host_a.send(HostCommand::Shutdown);
+    wait_for(&mut host_a, "宿主关闭", |event| {
+        matches!(event, HostEvent::Shutdown)
+    })
+    .await;
+    drop(host_a);
+
+    let mut host_b = host(&data, "locale");
+    ready(&mut host_b).await;
+    let restored = wait_for(&mut host_b, "恢复语言设置", |event| {
+        matches!(event, HostEvent::UiLocale { .. })
+    })
+    .await;
+    assert!(matches!(
+        restored,
+        HostEvent::UiLocale { locale: Some(ref value) } if value == "zh-CN"
+    ));
+    host_b.send(HostCommand::Shutdown);
+    let _ = wait_for(&mut host_b, "宿主关闭", |event| {
+        matches!(event, HostEvent::Shutdown)
+    })
+    .await;
+    drop(host_b);
+    let _ = fs::remove_dir_all(&data);
+}

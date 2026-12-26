@@ -2614,6 +2614,7 @@ dependencies = [
  "ndk-context",
  "rustix 1.1.6",
  "secret-service",
+ "sys-locale",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
@@ -2680,6 +2681,7 @@ dependencies = [
  "localsync-platform",
  "localsync-proto",
  "rfd",
+ "rspolib",
  "slint",
  "slint-build",
 ]

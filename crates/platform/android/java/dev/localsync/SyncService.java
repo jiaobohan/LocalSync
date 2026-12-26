@@ -28,7 +28,8 @@ public final class SyncService extends Service {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null && manager.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "同步", NotificationManager.IMPORTANCE_LOW);
+                    CHANNEL_ID, localized(this, "sync_channel_name", "Synchronization"),
+                    NotificationManager.IMPORTANCE_LOW);
             channel.setShowBadge(false);
             manager.createNotificationChannel(channel);
         }
@@ -49,6 +50,12 @@ public final class SyncService extends Service {
         return null;
     }
 
+    /** 读取系统语言对应的通知文案；资源缺失时回退英文。 */
+    private static String localized(Context context, String name, String fallback) {
+        int id = context.getResources().getIdentifier(name, "string", context.getPackageName());
+        return id == 0 ? fallback : context.getString(id);
+    }
+
     /** 构建同步通知；点击回到应用（LAUNCHER Activity）。 */
     static Notification build(Context context, String title, String text) {
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
@@ -61,7 +68,7 @@ public final class SyncService extends Service {
         Notification.Builder builder = new Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(title == null ? "LocalSync" : title)
-                .setContentText(text == null ? "正在同步" : text)
+                .setContentText(text == null ? localized(context, "sync_notification_fallback", "Syncing") : text)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false);

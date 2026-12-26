@@ -211,7 +211,7 @@ CREATE TABLE settings (
 ) STRICT, WITHOUT ROWID;
 ```
 
-键值对只存本机偏好，不对账、不跨设备同步。当前唯一键 `device_name`：语义见 `doc/Design.md`「本机展示名」，握手与改名通知见 `doc/Protocol.md`「握手」「改名通知」；写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）。
+键值对只存本机偏好，不对账、不跨设备同步。当前键：`device_name` 语义见 `doc/Design.md`「本机展示名」，握手与改名通知见 `doc/Protocol.md`「握手」「改名通知」，写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）；`ui_locale` 为界面语言偏好（`system` / `zh-CN` / `en`），语义见 `doc/Design.md`「界面语言」。清理应用数据删除 `settings` 全部行，语言偏好随之回到跟随系统。
 
 ### 10. `ignore_rules` — 关系级忽略规则
 

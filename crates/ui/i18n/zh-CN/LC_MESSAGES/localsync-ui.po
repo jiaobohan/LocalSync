@@ -1,0 +1,1772 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: localsync-ui\n"
+"Language: zh-CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid " Compared by name; contents not verified."
+msgstr " 按名称比较，未校验内容。"
+
+msgid " · Chosen: {}"
+msgstr " · 已选：{}"
+
+msgid " · Compare by name: same name and path, contents not checked"
+msgstr " · 按名称比较：同名同路径不校验内容"
+
+msgid " · Excluded: {}"
+msgstr " · 已不同步 {} 项"
+
+msgid " · Expiring within 7 days: {expiring}"
+msgstr " · {} 项 7 天内到期"
+
+msgid " · Folder"
+msgstr " · 目录"
+
+msgid " · Resumed from {}"
+msgstr " · 续传自 {}"
+
+msgid " · {expired} expired"
+msgstr " · 已过期 {}"
+
+msgid " · {older} older entries"
+msgstr " · 更早 {} 条"
+
+msgid "(No folder selected)"
+msgstr "（未选择目录）"
+
+msgid "; mirror mode still deletes items that exist only locally"
+msgstr "；镜像模式仍会删除仅本机存在的条目"
+
+msgid "A session is active. Disconnect first."
+msgstr "已有会话；请先断开。"
+
+msgid "Absolute path to local folder"
+msgstr "本机目录绝对路径"
+
+msgid "Access revoked; the remote folder can no longer be viewed."
+msgstr "授权已撤销；不能再查看对方目录。"
+
+msgid "Add"
+msgstr "添加"
+
+msgid "Add device"
+msgstr "添加设备"
+
+msgid "Add filter name"
+msgstr "添加过滤名称"
+
+msgid "Add folder"
+msgstr "添加目录"
+
+msgid "Added remotely"
+msgstr "对方新增"
+
+msgid "Added to My folders"
+msgstr "已添加到我的目录"
+
+msgid "Added to My folders and sharing enabled"
+msgstr "已添加到我的目录并开启共享"
+
+msgid "Added {}"
+msgstr "新增 {}"
+
+msgid "Added {} · Updated {} · Deleted {} (to Trash first) · Conflicts {} · Pending {} · Collisions {} · Retained {} · Unchanged {}"
+msgstr "新增 {} 项 · 更新 {} 项 · 删除 {} 项（先入回收站） · 冲突 {} 项 · 待定 {} 项 · 碰撞 {} 项 · 保留 {} 项 · 无变化 {} 项"
+
+msgid "After deletion, no paired device can read this folder; local files are untouched."
+msgstr "删除后，所有已配对设备将不能再读取该目录；本机文件不受影响。"
+
+msgid "After revoking, this folder can no longer sync; local files are untouched."
+msgstr "撤销后该目录不能再同步；本机文件不受影响。"
+
+msgid "After revoking, this folder cannot sync; local files are untouched."
+msgstr "撤销授权后，该目录不能同步；本机文件不受影响。"
+
+msgid "All"
+msgstr "全部"
+
+msgid "All folders"
+msgstr "全部目录"
+
+msgid "All items are in sync"
+msgstr "所有条目已一致"
+
+msgid "All nearby devices are paired"
+msgstr "附近的设备都已配对"
+
+msgid "All {}"
+msgstr "全部 {}"
+
+msgid "Allow notifications"
+msgstr "申请通知权限"
+
+msgid "Already in use"
+msgstr "已被使用"
+
+msgid "An item with the same name exists at the original location"
+msgstr "原位置已有同名文件"
+
+msgid "Android internal data folder is unavailable"
+msgstr "Android 内部数据目录不可用"
+
+msgid "Any time"
+msgstr "不限"
+
+msgid "App data cleared, but {trash_failed} trash copies could not be deleted: {detail}"
+msgstr "应用数据已清理，但有 {} 项回收站副本未删除：{}"
+
+msgid "App data cleared; folder contents were not deleted"
+msgstr "应用数据已清理；目录内容未删除"
+
+msgid "Archive old version and download"
+msgstr "归档旧版本后下载"
+
+msgid "Back to folder"
+msgstr "返回目录"
+
+msgid "Back to trash overview"
+msgstr "返回回收站目录总览"
+
+msgid "Batch"
+msgstr "批量"
+
+msgid "Browse…"
+msgstr "浏览…"
+
+msgid "By content (hash)"
+msgstr "按内容（哈希）"
+
+msgid "By name (contents not verified)"
+msgstr "按名称（未校验内容）"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Cancel changes nothing; deleted items can be restored from Trash."
+msgstr "取消不会修改任何文件；删除项可从回收站恢复。"
+
+msgid "Cancelling pairing…"
+msgstr "正在取消配对……"
+
+msgid "Cannot open storage access settings: {error}"
+msgstr "无法打开存储权限设置：{}"
+
+msgid "Cannot read folder: {error}"
+msgstr "无法读取目录：{}"
+
+msgid "Cannot request notification access: {error}"
+msgstr "无法申请通知权限：{}"
+
+msgid "Cannot run sync right now."
+msgstr "当前不能执行同步。"
+
+msgid "Cannot sync now; check the connection and conflict choices."
+msgstr "当前不能同步；请确认连接与冲突选择。"
+
+msgid "Change folder"
+msgstr "更换目录"
+
+msgid "Change local folder"
+msgstr "更换本机目录"
+
+msgid "Changed locally"
+msgstr "本机已修改"
+
+msgid "Changed on both sides"
+msgstr "双方都有修改"
+
+msgid "Check complete. Ready to sync."
+msgstr "检查完成，可以开始同步。"
+
+msgid "Check complete: pending items: {actionable}; all conflicts chosen"
+msgstr "检查完成：{} 项待处理，冲突已全部选择"
+
+msgid "Check complete: pending items: {actionable}; conflicts remaining: {unresolved}"
+msgstr "检查完成：{} 项待处理，{} 个冲突待解决"
+
+msgid "Check for changes"
+msgstr "检查变化"
+
+msgid "Check for changes again."
+msgstr "请重新检查变化。"
+
+msgid "Checking for changes…"
+msgstr "正在检查变化……"
+
+msgid "Checking…"
+msgstr "正在检查…"
+
+msgid "Choose a folder"
+msgstr "请选择一个目录"
+
+msgid "Choose a local folder"
+msgstr "请选择本机目录"
+
+msgid "Choose a local folder first."
+msgstr "请先选择本机目录。"
+
+msgid "Choose a mapping"
+msgstr "请选择一个映射"
+
+msgid "Choose a new local folder"
+msgstr "选择新的本机目录"
+
+msgid "Choose a shared folder"
+msgstr "选择一个共享目录"
+
+msgid "Choose again"
+msgstr "重新选择"
+
+msgid "Choose folder"
+msgstr "选择目录"
+
+msgid "Choose from My folders"
+msgstr "从「我的目录」中选择"
+
+msgid "Choose local folder"
+msgstr "选择本机目录"
+
+msgid "Clear"
+msgstr "清除"
+
+msgid "Clear all"
+msgstr "清理"
+
+msgid "Clear app data"
+msgstr "清除应用数据"
+
+msgid "Clear app data?"
+msgstr "清除应用数据？"
+
+msgid "Clear data"
+msgstr "清除数据"
+
+msgid "Clear file selection"
+msgstr "清除文件结构选择"
+
+msgid "Clear filters"
+msgstr "清除筛选"
+
+msgid "Clear rule selection"
+msgstr "清除规则编辑选择"
+
+msgid "Clear selection"
+msgstr "清除当前选择"
+
+msgid "Clearing app data…"
+msgstr "正在清理应用数据……"
+
+msgid "Clears devices, folders, and trash records; folder contents are not deleted"
+msgstr "清空设备、目录与回收站记录；不会删除目录内容"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Close rule editor"
+msgstr "关闭规则编辑"
+
+msgid "Close search"
+msgstr "收起搜索"
+
+msgid "Code"
+msgstr "短码"
+
+msgid "Codes match, accept"
+msgstr "短码一致，接受"
+
+msgid "Codes match, confirm"
+msgstr "代码一致，确认"
+
+msgid "Collapse"
+msgstr "收起"
+
+msgid "Compare by name"
+msgstr "按名称判断变化"
+
+msgid "Compare by name is on: same name and path counts as identical without checking contents"
+msgstr "按名称比较已开启：同名同路径视为一致，不校验内容"
+
+msgid "Confirm deletion"
+msgstr "确认删除"
+
+msgid "Confirm sync direction"
+msgstr "确认同步方向"
+
+msgid "Confirmed; waiting for remote confirmation…"
+msgstr "已确认，等待对端确认……"
+
+msgid "Conflicts handled"
+msgstr "冲突处理"
+
+msgid "Conflicts remaining: {unresolved}; choose per item or apply to all."
+msgstr "有 {} 个冲突待解决；可以逐项选择，或应用到全部。"
+
+msgid "Conflicts {}"
+msgstr "冲突 {}"
+
+msgid "Connect"
+msgstr "连接"
+
+msgid "Connect the device that owns this shared folder first"
+msgstr "请先连接该共享目录所属的设备"
+
+msgid "Connected"
+msgstr "已连接"
+
+msgid "Connected {0}"
+msgstr "已连接 {0}"
+
+msgid "Connected: {name} ({addr})"
+msgstr "已连接：{}（{}）"
+
+msgid "Connecting now…"
+msgstr "连接中…"
+
+msgid "Connecting: {title}"
+msgstr "正在连接：{}"
+
+msgid "Connecting…"
+msgstr "正在连接…"
+
+msgid "Contains excluded items"
+msgstr "含不同步项"
+
+msgid "Contains not-shared items"
+msgstr "含不共享项"
+
+msgid "Copy is missing; cannot delete"
+msgstr "副本已缺失，无法删除"
+
+msgid "Copy missing"
+msgstr "副本缺失"
+
+msgid "Currently not restorable: {0}."
+msgstr "当前不可恢复：{0}。"
+
+msgid "Danger"
+msgstr "危险"
+
+msgid "Data transferred"
+msgstr "传输流量"
+
+msgid "Decline"
+msgstr "拒绝"
+
+msgid "Default"
+msgstr "默认"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Delete all restorable items in this folder"
+msgstr "删除当前目录的全部待恢复条目"
+
+msgid "Delete all restorable items in trash"
+msgstr "删除回收站中的全部待恢复条目"
+
+msgid "Delete and sync"
+msgstr "确认删除并同步"
+
+msgid "Delete shared folder"
+msgstr "删除共享目录"
+
+msgid "Delete this share and revoke local access; no files are deleted."
+msgstr "删除该共享并撤销本机授权；不删除任何文件。"
+
+msgid "Delete this share from all devices and revoke access; no files are deleted."
+msgstr "从所有设备删除该共享并撤销授权；不删除任何文件。"
+
+msgid "Delete trash items?"
+msgstr "删除回收站条目？"
+
+msgid "Deleted items go to trash first"
+msgstr "删除前先移入回收站"
+
+msgid "Deleted {}"
+msgstr "删除 {}"
+
+msgid "Deleted: {deleted} · Failed: {failed}"
+msgstr "已删除 {} 项，{} 项失败"
+
+msgid "Deleted: {deleted} · Failed: {failed} · {detail}"
+msgstr "已删除 {} 项，{} 项失败：{}"
+
+msgid "Deleting trash items…"
+msgstr "正在删除回收站条目……"
+
+msgid "Deletion cannot be undone."
+msgstr "删除后不可恢复。"
+
+msgid "Deletion list"
+msgstr "删除清单"
+
+msgid "Destination"
+msgstr "目标"
+
+msgid "Device ID"
+msgstr "设备 ID"
+
+msgid "Device identity is kept; devices must be paired again. This cannot be undone."
+msgstr "设备身份保留；清理后需要重新配对设备。此操作不可撤销。"
+
+msgid "Device is not connected."
+msgstr "设备未连接。"
+
+msgid "Device is not connected; connect to view the remote file tree."
+msgstr "设备未连接；连接后可查看对方文件结构。"
+
+msgid "Device is not connected; you can remove existing rules and refresh the folder after connecting."
+msgstr "设备未连接；可先移除已有规则，连接后刷新目录。"
+
+msgid "Device is offline with no available address; bring it online and try again."
+msgstr "设备离线且无可用地址；让对端上线后重试。"
+
+msgid "Device name"
+msgstr "设备名"
+
+msgid "Device name must be at most 64 bytes and contain no control characters"
+msgstr "设备名最多 64 字节，且不能包含控制字符"
+
+msgid "Device name saved"
+msgstr "设备名已保存"
+
+msgid "Device {0}"
+msgstr "设备 {0}"
+
+msgid "Device {}"
+msgstr "设备 {}"
+
+msgid "Devices"
+msgstr "设备"
+
+msgid "Devices discovered: {}"
+msgstr "已发现 {} 台设备"
+
+msgid "Disable sharing first"
+msgstr "先关闭共享"
+
+msgid "Disabling sharing…"
+msgstr "正在关闭共享……"
+
+msgid "Disconnect"
+msgstr "断开"
+
+msgid "Disconnected: {detail}"
+msgstr "已断开：{}"
+
+msgid "Disconnecting…"
+msgstr "正在断开……"
+
+msgid "Dismiss expiry notice"
+msgstr "关闭临期提示"
+
+msgid "Dismiss notice"
+msgstr "关闭提示"
+
+msgid "Don't share"
+msgstr "不共享"
+
+msgid "Done"
+msgstr "完成"
+
+msgid "Download locally"
+msgstr "下载到本机"
+
+msgid "ETA {}"
+msgstr "预计 {}"
+
+msgid "Edit"
+msgstr "修改"
+
+msgid "Edit folder"
+msgstr "修改目录"
+
+msgid "Edit this device's name"
+msgstr "修改本机设备名"
+
+msgid "Empty this folder"
+msgstr "清空本目录"
+
+msgid "Empty this folder?"
+msgstr "清空本目录？"
+
+msgid "Empty trash"
+msgstr "清空回收站"
+
+msgid "Empty trash?"
+msgstr "清空回收站？"
+
+msgid "Emptying this folder…"
+msgstr "正在清空本目录……"
+
+msgid "Emptying trash…"
+msgstr "正在清空回收站……"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Enabling sharing…"
+msgstr "正在开启共享……"
+
+msgid "Enter a device name"
+msgstr "请输入设备名"
+
+msgid "Enter a file name to filter"
+msgstr "请输入要过滤的文件名"
+
+msgid "Enter a local folder path"
+msgstr "请输入本机目录"
+
+msgid "Entries: {0}"
+msgstr "{0} 条"
+
+msgid "Entries: {}"
+msgstr "{} 条"
+
+msgid "Entries: {} · Known size {}"
+msgstr "{} 条 · 已知大小 {}"
+
+msgid "Entries: {} · {}"
+msgstr "{} 条 · {}"
+
+msgid "Exclude"
+msgstr "不同步"
+
+msgid "Exclude selected files and folders"
+msgstr "将选中的文件和文件夹设为不同步"
+
+msgid "Exclude these files / folders locally only; the remote folder is unchanged."
+msgstr "仅在本机不同步这些文件 / 文件夹；不修改对方目录。"
+
+msgid "Excluded"
+msgstr "已不同步"
+
+msgid "Excluded content"
+msgstr "不同步的内容"
+
+msgid "Excluded items: {0}"
+msgstr "{0} 项"
+
+msgid "Excluded locally only; selecting a folder covers its whole subtree, and remote files are untouched."
+msgstr "仅在本机不同步；选择目录会覆盖整棵子树，对方文件不会被修改。"
+
+msgid "Excluded locally: {selected_count} item(s). Restore them in Excluded."
+msgstr "已设为不同步 {} 项（仅本机）。可在“已不同步”中恢复。"
+
+msgid "Excluded {label} locally. Restore it in Excluded."
+msgstr "已设为不同步 {}（仅本机）。可在“已不同步”中恢复。"
+
+msgid "Excluded: {0}"
+msgstr "不同步 {0} 项"
+
+msgid "Exclusion rules"
+msgstr "不同步规则"
+
+msgid "Exclusion rules updated; effective on the next preview"
+msgstr "不同步规则已更新；下次预演时生效"
+
+msgid "Existing files are never overwritten"
+msgstr "不覆盖任何现有文件"
+
+msgid "Exit filter"
+msgstr "退出筛选"
+
+msgid "Expired"
+msgstr "已过期"
+
+msgid "Expired entries: {}"
+msgstr "{} 条已过期"
+
+msgid "Expired items: {expired}"
+msgstr "{} 项已过期"
+
+msgid "Expired items: {group_expired}"
+msgstr "{} 项已过期"
+
+msgid "Expiring first"
+msgstr "到期优先"
+
+msgid "Expiring only"
+msgstr "只看临期"
+
+msgid "Expiring soon"
+msgstr "即将到期"
+
+msgid "Expiring within 7 days"
+msgstr "仅看 7 天内到期"
+
+msgid "Expiring within 7 days: {expiring}"
+msgstr "{} 项将在 7 天内到期"
+
+msgid "Expiring within 7 days: {group_expiring}"
+msgstr "{} 项将在 7 天内到期"
+
+msgid "Export logs"
+msgstr "导出日志"
+
+msgid "Export recent session logs"
+msgstr "导出最近的会话日志"
+
+msgid "Exporting session logs…"
+msgstr "正在导出会话日志…"
+
+msgid "Failed to remove a trash copy"
+msgstr "回收站副本清理失败"
+
+msgid "File"
+msgstr "文件"
+
+msgid "File name"
+msgstr "文件名"
+
+msgid "File name to ignore"
+msgstr "要忽略的文件名"
+
+msgid "File permissions (0600)"
+msgstr "文件权限（0600）"
+
+msgid "Files deleted"
+msgstr "删除文件"
+
+msgid "Files downloaded"
+msgstr "下载文件"
+
+msgid "Files: {} / {}"
+msgstr "{} / {} 个文件"
+
+msgid "Filter by time, status, and sort"
+msgstr "筛选时间、状态与排序"
+
+msgid "Filter names updated; effective on the next sync"
+msgstr "过滤名称已更新；下次同步时生效"
+
+msgid "Filter trash"
+msgstr "筛选回收站"
+
+msgid "First mirror"
+msgstr "首次镜像"
+
+msgid "First mirror sync: check the source, destination, and deletion list."
+msgstr "首次镜像同步：请核对来源、目标与删除清单。"
+
+msgid "Folder"
+msgstr "目录"
+
+msgid "Folder #{} · Shared mappings: {} · Paired devices: {}"
+msgstr "目录 #{} · {} 条共享映射 · {} 台已配对设备"
+
+msgid "Folder does not exist or is not accessible."
+msgstr "目录不存在或不可访问。"
+
+msgid "Folder updated"
+msgstr "目录已修改"
+
+msgid "Folder {directory_id}"
+msgstr "目录 {}"
+
+msgid "Folders: {} · Files: {} · {}{ignored}"
+msgstr "{} 个目录 · {} 个文件 · {}{}"
+
+msgid "Follow system"
+msgstr "跟随系统"
+
+msgid "Get started"
+msgstr "开始使用"
+
+msgid "Grant"
+msgstr "授权"
+
+msgid "Granted"
+msgstr "已授权"
+
+msgid "Hide location"
+msgstr "收起位置"
+
+msgid "Hide technical details"
+msgstr "收起技术详情"
+
+msgid "Hide warning details"
+msgstr "收起预警详情"
+
+msgid "Host stopped"
+msgstr "宿主已停止"
+
+msgid "Host stopped; cannot answer pairing request"
+msgstr "宿主已停止，无法回复配对"
+
+msgid "Host stopped; cannot cancel pairing"
+msgstr "宿主已停止，无法取消配对"
+
+msgid "Host stopped; cannot cancel sync"
+msgstr "宿主已停止，无法取消同步"
+
+msgid "Host stopped; cannot check for changes"
+msgstr "宿主已停止，无法检查变化"
+
+msgid "Host stopped; cannot connect"
+msgstr "宿主已停止，无法连接"
+
+msgid "Host stopped; cannot delete"
+msgstr "宿主已停止，无法删除"
+
+msgid "Host stopped; cannot export logs"
+msgstr "宿主已停止，无法导出日志"
+
+msgid "Host stopped; cannot pair"
+msgstr "宿主已停止，无法配对"
+
+msgid "Host stopped; cannot read share scope"
+msgstr "宿主已停止，无法读取共享范围"
+
+msgid "Host stopped; cannot read the remote folder."
+msgstr "宿主已停止，无法读取对方目录。"
+
+msgid "Host stopped; cannot refresh trash"
+msgstr "宿主已停止，无法刷新回收站"
+
+msgid "Host stopped; cannot restore"
+msgstr "宿主已停止，无法恢复"
+
+msgid "Host stopped; cannot run sync"
+msgstr "宿主已停止，无法执行"
+
+msgid "Host stopped; cannot update filter names"
+msgstr "宿主已停止，无法更新过滤名称"
+
+msgid "Host stopped; cannot update sharing settings"
+msgstr "宿主已停止，无法更新共享设置"
+
+msgid "Host stopped; rules were not saved"
+msgstr "宿主已停止，规则未保存"
+
+msgid "Host stopped; share scope was not saved"
+msgstr "宿主已停止，共享范围未保存"
+
+msgid "I share with remote"
+msgstr "我共享给对方"
+
+msgid "Identical by name (contents not verified)"
+msgstr "按名称判断一致（未校验内容）"
+
+msgid "If the remote device uses strict sync, its synced copies move to Trash on the next sync; loose mode does not delete remote copies."
+msgstr "若对端使用严格同步，已同步的对应副本会在下次同步时移入回收站；宽松模式不会删除对端副本。"
+
+msgid "Ignore files or folders with matching names during sync (all folders, this device only)."
+msgstr "同步时忽略名称相同的文件或文件夹（所有目录生效，仅本机）。"
+
+msgid "In sync"
+msgstr "一致"
+
+msgid "In use"
+msgstr "正在使用"
+
+msgid "In use as a local folder; cannot remove"
+msgstr "正在作为本机目录使用，不能移除"
+
+msgid "Invalid device address; cannot pair"
+msgstr "设备地址无效，无法配对"
+
+msgid "Item details"
+msgstr "条目详情"
+
+msgid "Items: {}"
+msgstr "{} 项"
+
+msgid "Just now"
+msgstr "刚刚"
+
+msgid "Keep both"
+msgstr "两边都留"
+
+msgid "Keep local"
+msgstr "保留本地"
+
+msgid "Keep local item"
+msgstr "保留本机"
+
+msgid "Keep remote"
+msgstr "保留对方"
+
+msgid "Keep using"
+msgstr "继续使用"
+
+msgid "Kept: {0}"
+msgstr "保留 {0} 项"
+
+msgid "Key protection"
+msgstr "私钥保护"
+
+msgid "Language"
+msgstr "语言"
+
+msgid "Largest first"
+msgstr "最大优先"
+
+msgid "Last 30 days"
+msgstr "30 天内"
+
+msgid "Last 7 days"
+msgstr "7 天内"
+
+msgid "Last address: {addr}"
+msgstr "上次地址：{}"
+
+msgid "Last connected: {}"
+msgstr "最近连接：{}"
+
+msgid "Latest {}"
+msgstr "最近 {}"
+
+msgid "Left"
+msgstr "剩余"
+
+msgid "Less than 1 hour"
+msgstr "不足 1 小时"
+
+msgid "Listen address"
+msgstr "监听地址"
+
+msgid "Load more"
+msgstr "加载更多"
+
+msgid "Load more trash items"
+msgstr "加载更多回收站条目"
+
+msgid "Load remaining folders with restorable items"
+msgstr "继续加载其余有待恢复条目的目录"
+
+msgid "Load remaining items in this folder"
+msgstr "继续加载当前目录剩余的条目"
+
+msgid "Local folder"
+msgstr "本机目录"
+
+msgid "Local folder changed; it will be rescanned on the next sync"
+msgstr "本机目录已修改；下次同步会重新扫描"
+
+msgid "Local generation {} · digest {} · Remote generation {} · digest {}"
+msgstr "本机 代数 {} · 摘要 {} · 对方 代数 {} · 摘要 {}"
+
+msgid "Local initiated"
+msgstr "本机发起"
+
+msgid "Local only"
+msgstr "本机独有"
+
+msgid "Local sync target for a remote folder"
+msgstr "作为对方目录的本机同步目标"
+
+msgid "Local {}"
+msgstr "本机 {}"
+
+msgid "Local {} → Remote {}"
+msgstr "本机 {} → 对方 {}"
+
+msgid "LocalSync failed to start"
+msgstr "LocalSync 启动失败"
+
+msgid "Manage"
+msgstr "管理"
+
+msgid "Manage exclusion rules for this shared folder"
+msgstr "管理该共享目录的不同步规则"
+
+msgid "Mappings: {}"
+msgstr "{} 条映射"
+
+msgid "Merge"
+msgstr "合并"
+
+msgid "Merge (add only)"
+msgstr "合并（只增不删）"
+
+msgid "Mirror"
+msgstr "镜像"
+
+msgid "Mirror (match remote)"
+msgstr "镜像（与对方一致）"
+
+msgid "Mirror mode deletion count: {}; the deletion list is confirmed before syncing."
+msgstr "镜像模式有 {} 项将被删除；同步前会确认删除清单。"
+
+msgid "Mirror mode removes extra local items; they go to Trash first."
+msgstr "镜像模式会移除本机多出的条目，删除前先移入回收站。"
+
+msgid "Mirrors: {}"
+msgstr "{} 个镜像"
+
+msgid "More item actions"
+msgstr "更多条目操作"
+
+msgid "More trash actions"
+msgstr "更多回收站操作"
+
+msgid "Move the conflicting item away, then refresh Trash to restore it."
+msgstr "移走同名文件后，返回回收站刷新即可恢复。"
+
+msgid "Move to Trash"
+msgstr "移入回收站"
+
+msgid "Move to trash and sync"
+msgstr "移入回收站并同步"
+
+msgid "My devices"
+msgstr "我的设备"
+
+msgid "My folders"
+msgstr "我的目录"
+
+msgid "My folders is empty; add a folder on the This device page first."
+msgstr "「我的目录」还没有目录；请先在本机页添加。"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "Name collision"
+msgstr "同名冲突"
+
+msgid "Nearby devices"
+msgstr "附近设备"
+
+msgid "Needs your choice"
+msgstr "需要你选择"
+
+msgid "Never connected"
+msgstr "从未连接"
+
+msgid "Newest deleted"
+msgstr "最近删除"
+
+msgid "No available address"
+msgstr "尚无可用地址"
+
+msgid "No changes"
+msgstr "无变化"
+
+msgid "No excluded items"
+msgstr "没有已不同步的条目"
+
+msgid "No folders yet"
+msgstr "还没有目录"
+
+msgid "No items available to share"
+msgstr "没有可共享的条目"
+
+msgid "No items available to sync"
+msgstr "没有可同步的条目"
+
+msgid "No items in this view"
+msgstr "当前范围内没有条目"
+
+msgid "No local folder selected"
+msgstr "未选择本机目录"
+
+msgid "No not-shared items"
+msgstr "没有已不共享的条目"
+
+msgid "No paired devices yet"
+msgstr "还没有配对设备"
+
+msgid "No shared folders yet"
+msgstr "还没有共享目录"
+
+msgid "Not connected"
+msgstr "未连接"
+
+msgid "Not deleted"
+msgstr "不会删除"
+
+msgid "Not found in folder"
+msgstr "目录中未找到"
+
+msgid "Not found in local folder"
+msgstr "本机目录中未找到"
+
+msgid "Not found in remote folder"
+msgstr "对方目录中未找到"
+
+msgid "Not granted"
+msgstr "未授权"
+
+msgid "Not restorable"
+msgstr "不可恢复"
+
+msgid "Not restorable; move the item with the same name away first"
+msgstr "当前不可恢复；请先移走原位置的同名文件"
+
+msgid "Not restorable; see the badge on the right."
+msgstr "当前不可恢复；原因见右侧徽标。"
+
+msgid "Not restorable; see the inline status."
+msgstr "当前不可恢复；原因见行内状态。"
+
+msgid "Not shared"
+msgstr "未共享"
+
+msgid "Not shared content"
+msgstr "不共享的内容"
+
+msgid "Not shared with any device yet"
+msgstr "尚未共享给任何设备"
+
+msgid "Nothing to delete; just confirm the sync direction."
+msgstr "本次没有待删除条目，只需确认同步方向。"
+
+msgid "Nothing will be deleted; confirm to start syncing."
+msgstr "本次没有待删除条目；确认后开始同步。"
+
+msgid "Notification access requested; allow it to show sync progress"
+msgstr "已申请通知权限，允许后会在同步时显示进度"
+
+msgid "Notifications"
+msgstr "通知权限"
+
+msgid "OK"
+msgstr "确定"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "Oldest deleted"
+msgstr "最早删除"
+
+msgid "On the same network, connect directly"
+msgstr "在同一网络下，可直接连接"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Only affects local pulls and verification from this shared folder; the remote folder is unchanged."
+msgstr "只影响本机从该共享目录的拉取和校验，不改对方目录。"
+
+msgid "Only affects what is shared from this folder; local files are not deleted."
+msgstr "只影响本目录对外共享的内容；不删除本机文件。"
+
+msgid "Only folders from My folders can be chosen; gray items are unavailable."
+msgstr "只能选择「我的目录」中的目录；灰色项表示当前不可选。"
+
+msgid "Only local trash copies are deleted; other locations are untouched."
+msgstr "只删除本机回收站副本，不影响其他位置。"
+
+msgid "Open shared folders"
+msgstr "点击查看共享目录"
+
+msgid "Open storage access settings"
+msgstr "打开系统存储权限设置"
+
+msgid "Original location"
+msgstr "原位置"
+
+msgid "Other items hidden"
+msgstr "已隐藏其它条目"
+
+msgid "Pair"
+msgstr "配对"
+
+msgid "Pair a new device"
+msgstr "配对新设备"
+
+msgid "Pair requests"
+msgstr "配对请求"
+
+msgid "Pair requests: {0}. Open Add device to compare codes."
+msgstr "有 {0} 个配对请求，打开添加设备核对短码"
+
+msgid "Pair with {name}"
+msgstr "与 {} 配对"
+
+msgid "Pair with {title}"
+msgstr "与 {} 配对"
+
+msgid "Paired devices"
+msgstr "已配对设备"
+
+msgid "Paired devices, My folders and sharing, share scope and exclusion rules, mappings and grants, name filters, sync records, Trash and caches, and resets the default device name."
+msgstr "已配对设备、我的目录与共享、共享范围与不同步规则、映射与授权、名称过滤、同步记录、回收站与缓存，并恢复默认设备名。"
+
+msgid "Paired, connecting…"
+msgstr "已配对，正在连接……"
+
+msgid "Paired: {name}"
+msgstr "已配对：{}"
+
+msgid "Paired: {name}; you can connect now"
+msgstr "已配对：{}；现在可以连接"
+
+msgid "Paired: {}"
+msgstr "配对：{}"
+
+msgid "Pairing cancelled"
+msgstr "已取消配对"
+
+msgid "Pairing code: {code}"
+msgstr "配对短码：{}"
+
+msgid "Pairing failed: {detail}"
+msgstr "配对失败：{}"
+
+msgid "Pairing time unknown"
+msgstr "配对时间未知"
+
+msgid "Pairing with {title}"
+msgstr "正在与 {} 配对"
+
+msgid "Parent folder"
+msgstr "上级目录"
+
+msgid "Past retention"
+msgstr "已超过保留期"
+
+msgid "Paused"
+msgstr "已暂停"
+
+msgid "Peer-to-peer LAN sync"
+msgstr "局域网点对点同步"
+
+msgid "Pending"
+msgstr "暂不处理"
+
+msgid "Pending items"
+msgstr "有未决项"
+
+msgid "Pending items: {}; continue after reconnecting. Files transferred: {} this time."
+msgstr "有 {} 项暂不处理，下次连接后可以继续；本次传输 {} 个文件。"
+
+msgid "Pending {}"
+msgstr "待处理 {}"
+
+msgid "Preparing transfer…"
+msgstr "准备传输……"
+
+msgid "Pull to refresh"
+msgstr "下拉刷新"
+
+msgid "Quit"
+msgstr "退出"
+
+msgid "Quit LocalSync?"
+msgstr "退出 LocalSync？"
+
+msgid "Reading folder…"
+msgstr "正在读取目录…"
+
+msgid "Reading remote shared folder…"
+msgstr "正在读取对方共享目录…"
+
+msgid "Reading…"
+msgstr "读取中…"
+
+msgid "Refresh trash"
+msgstr "刷新回收站"
+
+msgid "Refreshing trash…"
+msgstr "正在刷新回收站…"
+
+msgid "Regular files in folders; folder contents stay intact except trash copies removed with Trash."
+msgstr "目录中的普通文件；除随回收站一并清理的回收站副本外，目录内容保持不变。"
+
+msgid "Release to refresh"
+msgstr "松开刷新"
+
+msgid "Remote device"
+msgstr "对端"
+
+msgid "Remote device connected: {name} ({addr})"
+msgstr "对端已连接：{}（{}）"
+
+msgid "Remote folder"
+msgstr "对方目录"
+
+msgid "Remote folder is empty"
+msgstr "对方目录为空"
+
+msgid "Remote folder not loaded yet; connect to choose items to exclude."
+msgstr "尚未读取对方目录；连接后可选择要不同步的条目。"
+
+msgid "Remote folder, hide file tree"
+msgstr "对方目录，收起文件结构"
+
+msgid "Remote folder, show file tree"
+msgstr "对方目录，展开文件结构"
+
+msgid "Remote initiated"
+msgstr "对方发起"
+
+msgid "Remote shares with me"
+msgstr "对方共享给我"
+
+msgid "Remote {}"
+msgstr "对方 {}"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "Remove exclusion rules and restore sync; these items return on the next preview."
+msgstr "移除不同步规则并恢复同步；下次预演会重新包含这些条目。"
+
+msgid "Remove exclusion rules; these items return on the next preview."
+msgstr "移除不同步规则；下次预演会重新包含这些条目。"
+
+msgid "Remove filter {0}"
+msgstr "移除过滤名称 {0}"
+
+msgid "Remove folder"
+msgstr "移除目录"
+
+msgid "Remove the record from My folders only; disk files are not deleted."
+msgstr "仅从「我的目录」移除记录，不删除磁盘文件。"
+
+msgid "Removed from My folders"
+msgstr "已从我的目录移除"
+
+msgid "Removes the record from My folders only without deleting disk files; turning off sharing also revokes sharing with other devices."
+msgstr "仅从「我的目录」移除记录，不删除磁盘文件；关闭共享会同时撤销对其他设备的共享。"
+
+msgid "Replace with remote"
+msgstr "用对方版本替换"
+
+msgid "Request sent; wait for the remote device to accept in Add device."
+msgstr "已发起请求；等对方在「添加设备」中接受。"
+
+msgid "Requests: {0}"
+msgstr "请求 {0}"
+
+msgid "Reset"
+msgstr "重置"
+
+msgid "Resolve conflicts"
+msgstr "解决冲突"
+
+msgid "Restorable"
+msgstr "可恢复"
+
+msgid "Restore"
+msgstr "恢复"
+
+msgid "Restore sharing"
+msgstr "恢复共享"
+
+msgid "Restore sharing; the remote includes these items again on the next check."
+msgstr "恢复共享；对端下次检查变化时重新包含这些条目。"
+
+msgid "Restore sync for selected items"
+msgstr "恢复选中条目的同步"
+
+msgid "Restore trash items"
+msgstr "恢复回收站条目"
+
+msgid "Restore: {0}"
+msgstr "恢复 {0}"
+
+msgid "Restored sync for {label}; it will return on the next preview."
+msgstr "已恢复 {} 的同步；下次预演会重新包含。"
+
+msgid "Restored: {restored} · Failed: {failed}"
+msgstr "已恢复 {} 项，{} 项失败"
+
+msgid "Restored: {restored} · Failed: {failed} · {detail}"
+msgstr "已恢复 {} 项，{} 项失败：{}"
+
+msgid "Restoring trash items: {count}…"
+msgstr "正在恢复 {} 项回收站条目……"
+
+msgid "Restoring trash items…"
+msgstr "正在恢复回收站条目……"
+
+msgid "Result: {}\nPulled {} files / {} (resumed {})\nCreated folders {}\nDeleted {} files / {} folders / {}\nConflict archives {} · Conflicts handled {} · Pending {} · Collisions {} · Verification differences {} · Compare mode {}"
+msgstr "终局：{}\n拉取 {} 个文件 / {}（续传 {}）\n新建目录 {}\n删除 {} 个文件 / {} 个目录 / {}\n冲突归档 {} · 冲突处理 {} · 待定 {} · 碰撞 {} · 校验差异 {} · 口径 {}"
+
+msgid "Retained"
+msgstr "保留中"
+
+msgid "Retention has expired; it will be cleaned up automatically."
+msgstr "已超过保留期，倒计时结束后会被自动清理。"
+
+msgid "Retention: {0}"
+msgstr "保留期：{0}"
+
+msgid "Retention: {0}; restore first if you want to keep it."
+msgstr "保留期：{0}；需要保留时请先恢复。"
+
+msgid "Reuses the same mapping when re-enabled"
+msgstr "重新开启后沿用原映射"
+
+msgid "Revoke access"
+msgstr "撤销授权"
+
+msgid "Root folder"
+msgstr "根目录"
+
+msgid "Rules: {0}"
+msgstr "{0} 条规则"
+
+msgid "Same name and path counts as identical; contents are not compared"
+msgstr "同名同路径即视为一致，不比较内容"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Save choices"
+msgstr "保存选择"
+
+msgid "Saving device name…"
+msgstr "正在保存设备名……"
+
+msgid "Saving folder settings…"
+msgstr "正在保存目录设置……"
+
+msgid "Scope: {0}"
+msgstr "范围：{0}"
+
+msgid "Scope: {0} · Known size {1}"
+msgstr "范围：{0} · 已知大小 {1}"
+
+msgid "Search paths"
+msgstr "搜索路径"
+
+msgid "Search trash"
+msgstr "搜索回收站"
+
+msgid "Search trash paths"
+msgstr "搜索回收站路径"
+
+msgid "Searching for devices on the same network…"
+msgstr "正在搜索同一网络下的设备…"
+
+msgid "Searching for nearby devices…"
+msgstr "正在搜索附近设备…"
+
+msgid "Select"
+msgstr "选择"
+
+msgid "Select all"
+msgstr "全选"
+
+msgid "Select all loaded restorable items"
+msgstr "全选当前已加载的可恢复条目"
+
+msgid "Select all rule items"
+msgstr "全选规则编辑条目"
+
+msgid "Select all visible actionable items"
+msgstr "全选当前可见且可操作的条目"
+
+msgid "Select all visible files"
+msgstr "全选当前文件结构"
+
+msgid "Select items"
+msgstr "选择条目"
+
+msgid "Selected: {0}"
+msgstr "已选 {0} 项"
+
+msgid "Session logs exported: {}"
+msgstr "会话日志已导出：{}"
+
+msgid "Share"
+msgstr "共享"
+
+msgid "Share now"
+msgstr "立即共享"
+
+msgid "Share scope updated; effective when the remote checks for changes next"
+msgstr "共享范围已更新；对端下次检查变化时生效"
+
+msgid "Share scope · All shared"
+msgstr "共享范围 · 全部共享"
+
+msgid "Share scope · {} not shared"
+msgstr "共享范围 · 不共享 {} 项"
+
+msgid "Shared"
+msgstr "已共享"
+
+msgid "Shared folder name"
+msgstr "共享目录名称"
+
+msgid "Shared folder {}"
+msgstr "共享目录 {}"
+
+msgid "Shared folders"
+msgstr "共享目录"
+
+msgid "Shared folders: {mapping_count}"
+msgstr "{} 个共享目录"
+
+msgid "Shared with all paired devices: {}"
+msgstr "共享给所有已配对设备（{} 台）"
+
+msgid "Sharing disabled; the mapping remains and devices will see access revoked"
+msgstr "已关闭共享；映射保留，设备将看到授权已撤销"
+
+msgid "Sharing enabled; visible to all paired devices"
+msgstr "已开启共享，所有已配对设备可见"
+
+msgid "Show more ({0})"
+msgstr "展开更多（{0}）"
+
+msgid "Show more folders"
+msgstr "显示更多目录"
+
+msgid "Show more trash folders"
+msgstr "显示更多回收站目录"
+
+msgid "Show warning details"
+msgstr "展开预警详情"
+
+msgid "Showing the first 5000 items; collapse some folders to see the rest."
+msgstr "仅显示前 5000 项；收起部分目录后再查看。"
+
+msgid "Skip"
+msgstr "跳过"
+
+msgid "Skip name collision"
+msgstr "跳过同名冲突"
+
+msgid "Skip · {reason}"
+msgstr "跳过 · {}"
+
+msgid "Skip: {0}"
+msgstr "跳过 {0}"
+
+msgid "Some conflicts are unresolved."
+msgstr "还有冲突未解决。"
+
+msgid "Soonest {}"
+msgstr "最快 {}"
+
+msgid "Sort"
+msgstr "排序"
+
+msgid "Source"
+msgstr "来源"
+
+msgid "Source: {0}"
+msgstr "来源：{0}"
+
+msgid "Start sync"
+msgstr "开始同步"
+
+msgid "Starting…"
+msgstr "正在启动……"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Status not checked"
+msgstr "状态未校验"
+
+msgid "Status not checked yet"
+msgstr "状态尚未校验"
+
+msgid "Stop sharing selected items ({0})?"
+msgstr "不再共享选中的 {0} 项？"
+
+msgid "Stop sharing the selected files and folders; they will disappear from the remote shared folder."
+msgstr "不共享选中的文件和文件夹；它们不会出现在对端的共享目录中。"
+
+msgid "Stop sync"
+msgstr "停止同步"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Stopped; file(s) transferred: {} / {} this time. Check for changes to continue."
+msgstr "已停止；本次传输 {} 个文件 / {}。重新检查变化可继续。"
+
+msgid "Stopping…"
+msgstr "正在停止……"
+
+msgid "Storage access"
+msgstr "存储权限"
+
+msgid "Storage access settings opened; refresh on return"
+msgstr "已打开存储权限设置，返回后自动刷新"
+
+msgid "Stored on this device only"
+msgstr "仅保存在本机"
+
+msgid "Sync all"
+msgstr "全部同步"
+
+msgid "Sync complete · {}"
+msgstr "同步完成 · {}"
+
+msgid "Sync ended: {}"
+msgstr "同步结束：{}"
+
+msgid "Sync failed"
+msgstr "同步失败"
+
+msgid "Sync failed: {detail}"
+msgstr "同步失败：{}"
+
+msgid "Sync filters"
+msgstr "同步过滤"
+
+msgid "Sync is in progress."
+msgstr "同步进行中。"
+
+msgid "Sync mode"
+msgstr "同步方式"
+
+msgid "Sync or checking is in progress; quitting interrupts it and keeps unfinished files in Trash or the temp folder."
+msgstr "同步或检查进行中；退出会中断操作，未完成文件保留在回收站或临时目录。"
+
+msgid "Sync or checking is in progress; switch pages after it finishes."
+msgstr "同步或检查进行中；完成后再切换页面。"
+
+msgid "Sync restored for selected items: {selected_count}; they will return on the next preview."
+msgstr "已恢复 {} 项的同步；下次预演会重新包含。"
+
+msgid "Sync scope"
+msgstr "同步范围"
+
+msgid "Sync stopped"
+msgstr "同步已停止"
+
+msgid "Syncing"
+msgstr "正在同步"
+
+msgid "Syncing: {}"
+msgstr "同步中：{}"
+
+msgid "Syncing; disconnect after it finishes."
+msgstr "正在同步，完成后再断开连接。"
+
+msgid "Syncing…"
+msgstr "同步中……"
+
+msgid "Target exists"
+msgstr "目标已存在"
+
+msgid "Technical details"
+msgstr "技术详情"
+
+msgid "The trash copy is missing and cannot be restored or deleted."
+msgstr "回收站副本已缺失，无法恢复或删除。"
+
+msgid "These items are removed from the shared folder; local files are untouched. The remote device stops seeing them on the next check."
+msgstr "这些项将从共享目录移除，本机文件不受影响。对端下次检查变化时不再看到它们。"
+
+msgid "This device"
+msgstr "本机"
+
+msgid "This time only"
+msgstr "仅本次"
+
+msgid "Time left"
+msgstr "剩余时间"
+
+msgid "Time range"
+msgstr "时间范围"
+
+msgid "Time, status, and sorting only affect the current folder list; search is kept outside."
+msgstr "时间范围、状态与排序只影响当前目录列表；搜索保留在外层。"
+
+msgid "To restore · {}"
+msgstr "将恢复 · {}"
+
+msgid "Total {0} · Changing {1}"
+msgstr "{0} 项 · 将变化 {1}"
+
+msgid "Total: {0}"
+msgstr "共 {0}"
+
+msgid "Trash"
+msgstr "回收站"
+
+msgid "Trash /"
+msgstr "回收站 /"
+
+msgid "Trash copy missing"
+msgstr "回收站副本缺失"
+
+msgid "Trash entries to delete: {0}"
+msgstr "将删除 {0} 项回收站条目。"
+
+msgid "Trash is empty"
+msgstr "回收站为空"
+
+msgid "Trash is now empty"
+msgstr "回收站已为空"
+
+msgid "Trash items deleted"
+msgstr "已删除回收站条目"
+
+msgid "Trash items deleted: {deleted}"
+msgstr "已删除 {} 项回收站条目"
+
+msgid "Trash items restored"
+msgstr "已恢复回收站条目"
+
+msgid "Trash items restored: {restored}"
+msgstr "已恢复 {} 项回收站条目"
+
+msgid "Trash refreshed"
+msgstr "回收站已刷新"
+
+msgid "Trash still has items for this folder"
+msgstr "回收站还有该目录的条目"
+
+msgid "Under"
+msgstr "不足"
+
+msgid "Unknown action"
+msgstr "未知操作"
+
+msgid "Unknown device"
+msgstr "未知设备"
+
+msgid "Unknown time"
+msgstr "未知时间"
+
+msgid "Updated remotely"
+msgstr "对方已更新"
+
+msgid "Updated {}"
+msgstr "更新 {}"
+
+msgid "Updating exclusion rules…"
+msgstr "正在更新不同步规则……"
+
+msgid "Updating filter names…"
+msgstr "正在更新过滤名称……"
+
+msgid "Updating share scope…"
+msgstr "正在更新共享范围……"
+
+msgid "Use this folder"
+msgstr "使用此目录"
+
+msgid "Verification differences"
+msgstr "校验差异"
+
+msgid "Verification differences: {}; check again."
+msgstr "校验有 {} 处差异；请重新检查。"
+
+msgid "Verification failed"
+msgstr "校验未通过"
+
+msgid "View all"
+msgstr "查看全部"
+
+msgid "View all items"
+msgstr "查看全部条目"
+
+msgid "View all statuses"
+msgstr "查看全部状态"
+
+msgid "View conflict location"
+msgstr "查看冲突位置"
+
+msgid "View trash"
+msgstr "查看回收站"
+
+msgid "Visible to all paired devices; you can turn it off later"
+msgstr "对所有已配对设备可见，之后可随时关闭"
+
+msgid "Waiting for both sides to confirm."
+msgstr "等待双方确认。"
+
+msgid "Waiting for host to become ready…"
+msgstr "正在等待宿主就绪……"
+
+msgid "Waiting for remote code…"
+msgstr "等待对端短码…"
+
+msgid "Waiting for remote confirmation…"
+msgstr "正在等待对端确认……"
+
+msgid "Will be cleared"
+msgstr "将清空"
+
+msgid "d"
+msgstr "天"
+
+msgid "h"
+msgstr "小时"
+
+msgid "items to delete"
+msgstr "项待删除"
+
+msgid "{0} of local items · kept: {1}"
+msgstr "占本机 {0} · 保留 {1} 项"
+
+msgid "{0} · Deleted {1}"
+msgstr "{0} · 删除于 {1}"
+
+msgid "{0} · Open shared folders"
+msgstr "{0} · 打开查看共享目录"
+
+msgid "{0}'s shared folder"
+msgstr "{0} 的共享目录"
+
+msgid "{0}, partially selected"
+msgstr "{0}，部分选中"
+
+msgid "{0}/{1} chosen"
+msgstr "{0}/{1} 已选择"
+
+msgid "{1} of {0} local items"
+msgstr "占本机 {0} 项的 {1}"
+
+msgid "{base_subtitle} · {selected_count} selected"
+msgstr "{} · 已选 {} 项"
+
+msgid "{basis}; file(s) transferred: {} / {} this time."
+msgstr "{}；本次传输 {} 个文件 / {}。"
+
+msgid "{basis}; no transfer needed."
+msgstr "{}，无需传输。"
+
+msgid "{days} days left"
+msgstr "剩余 {} 天"
+
+msgid "{expired} expired"
+msgstr "{} 已过期"
+
+msgid "{expiring} expiring"
+msgstr "{} 临期"
+
+msgid "{expiring} expiring · {expired} expired"
+msgstr "{} 临期 · {} 已过期"
+
+msgid "{hours} h left"
+msgstr "剩余 {} 小时"
+
+msgid "{location} · {} · Known size {}"
+msgstr "{} · {} · 已知大小 {}"
+
+msgid "{name} requests pairing; check the code and accept."
+msgstr "{} 请求配对；核对短码后接受。"
+
+msgid "{seconds}s"
+msgstr "{} 秒"
+
+msgid "{selected_count} selected · {summary}"
+msgstr "已选 {} 项 · {}"
+
+msgid "{} h ago"
+msgstr "{} 小时前"
+
+msgid "{} min ago"
+msgstr "{} 分钟前"
+
+msgid "{}d ago"
+msgstr "{} 天前"
+
+msgid "{}h {}m"
+msgstr "{} 小时 {} 分"
+
+msgid "{}m {}s"
+msgstr "{} 分 {} 秒"
+
+msgid "‹ Devices"
+msgstr "‹ 设备"
+
+msgid "‹ Folder"
+msgstr "‹ 目录"

@@ -8,6 +8,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+#[macro_use]
+mod i18n;
+
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -17,6 +20,7 @@ use std::{
 };
 
 use chrono::{Local, TimeZone as _};
+use i18n::LocalePreference;
 use localsync_engine::{
     CompareMode, ConflictChoice, DeletePreviewView, DirectoryView, HostCommand, HostConfig,
     HostEvent, HostHandle, HostTarget, IgnoreRules, IgnoreScope, IgnoredPathView,
@@ -67,10 +71,11 @@ fn sync_notification_permission(window: &MainWindow) {
         return;
     };
     window.set_show_notification_permission(true);
+    window.set_notification_granted(enabled);
     let label: SharedString = if enabled {
-        "已授权".into()
+        t!("Granted").into()
     } else {
-        "未授权".into()
+        t!("Not granted").into()
     };
     if window.get_notification_permission() != label {
         window.set_notification_permission(label);
@@ -83,10 +88,11 @@ fn sync_storage_permission(window: &MainWindow) {
         return;
     };
     window.set_show_storage_permission(true);
+    window.set_storage_granted(granted);
     let label: SharedString = if granted {
-        "已授权".into()
+        t!("Granted").into()
     } else {
-        "未授权".into()
+        t!("Not granted").into()
     };
     if window.get_storage_permission() != label {
         window.set_storage_permission(label);
@@ -99,8 +105,23 @@ fn apply_layout_flags(window: &MainWindow, width: f32, height: f32) {
     window.set_short(height < SHORT_HEIGHT);
 }
 
+/// 按系统语言初始化界面文案；启动窗口前的错误提示也用它。
+pub fn init_process_locale() {
+    i18n::set_locale(i18n::resolve(
+        LocalePreference::System,
+        localsync_platform::system_locale().as_deref(),
+    ));
+}
+
+/// 桌面启动失败对话框标题（窗口创建前，无法依赖 Slint 翻译）。
+#[must_use]
+pub fn startup_error_title() -> String {
+    t!("LocalSync failed to start")
+}
+
 /// 桌面入口：数据目录取平台默认值。
 pub fn run_desktop() -> Result<(), Box<dyn std::error::Error>> {
+    init_process_locale();
     run_ui(localsync_platform::default_data_dir()?)
 }
 
@@ -114,6 +135,7 @@ pub fn run_desktop() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub fn android_main(app: slint::android::AndroidApp) {
+    init_process_locale();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_android(app)));
     match result {
         Ok(Ok(())) => {}
@@ -127,13 +149,18 @@ pub fn android_main(app: slint::android::AndroidApp) {
 fn run_android(app: slint::android::AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = app
         .internal_data_path()
-        .ok_or("Android 内部数据目录不可用")?
+        .ok_or(t!("Android internal data folder is unavailable"))?
         .join("localsync");
     slint::android::init(app)?;
     run_ui(data_dir)
 }
 
 fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let initial_preference = LocalePreference::System;
+    i18n::set_locale(i18n::resolve(
+        initial_preference,
+        localsync_platform::system_locale().as_deref(),
+    ));
     let config = HostConfig {
         data_dir,
         peer_name: PeerName::new(default_peer_name())?,
@@ -144,6 +171,10 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let host = Rc::new(RefCell::new(HostHandle::spawn(config)?));
 
     let window = MainWindow::new()?;
+    if let Err(error) = i18n::apply_slint_locale() {
+        eprintln!("[localsync-ui] 加载界面翻译失败：{error}");
+    }
+    window.set_language_index(initial_preference.index());
     // Android 走单栏布局（M8b）；桌面保持两栏。
     window.set_mobile(cfg!(target_os = "android"));
     let state = Rc::new(RefCell::new(UiState::default()));
@@ -169,7 +200,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_summary_stats(ModelRc::from(Rc::clone(&models.summary_stats)));
     window.set_picker_entries(ModelRc::from(Rc::clone(&models.picker_entries)));
     window.set_preview_filters(ModelRc::from(Rc::clone(&models.preview_filters)));
-    window.set_status("正在等待宿主就绪……".into());
+    window.set_status(t!("Waiting for host to become ready…").into());
     sync_storage_permission(&window);
     sync_notification_permission(&window);
 
@@ -283,10 +314,10 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     window.set_connecting(true);
                     window.set_status_error(false);
                     window.set_status_kind(0);
-                    window.set_status("已配对，正在连接……".into());
+                    window.set_status(t!("Paired, connecting…").into());
                 } else {
                     window.set_status_kind(3);
-                    window.set_status("宿主已停止，无法连接".into());
+                    window.set_status(t!("Host stopped; cannot connect").into());
                     window.set_status_error(true);
                 }
             }
@@ -481,6 +512,31 @@ struct UiState {
     picker_path: Option<PathBuf>,
     /// 全量进度起点，用于 UI 计算平均速度与 ETA。
     progress_started_at: Option<Instant>,
+    /// 已发出、等待宿主回应的状态型操作；避免用展示文案判断语言无关的状态。
+    pending_status: Option<PendingStatus>,
+    /// 当前界面语言偏好（持久化值由宿主下发 / 保存）。
+    locale_preference: LocalePreference,
+    /// 最近一次同步汇总；切换语言时据此重算汇总文案。
+    summary_view: Option<SyncSummaryView>,
+}
+
+/// 发送后会立即在状态行显示「进行中」，并在对应事件到达时改成成功提示的操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingStatus {
+    UpdateIgnoreRules,
+    EnableShare,
+    DisableShare,
+    UpdateShareScope,
+    UpdateNameFilters,
+}
+
+fn take_pending_status(state: &mut UiState, expected: PendingStatus) -> bool {
+    if state.pending_status == Some(expected) {
+        state.pending_status = None;
+        true
+    } else {
+        false
+    }
 }
 
 struct PairRequestView {
@@ -524,10 +580,10 @@ impl RemoteFilter {
         }
     }
 
-    fn empty_text(self) -> &'static str {
+    fn empty_text(self) -> String {
         match self {
-            Self::All => "没有可同步的条目",
-            Self::Ignored => "没有已不同步的条目",
+            Self::All => t!("No items available to sync"),
+            Self::Ignored => t!("No excluded items"),
         }
     }
 }
@@ -805,7 +861,7 @@ impl Models {
 fn open_device_name_dialog(window: &MainWindow) {
     window.set_device_name_input(window.get_device_name());
     window.set_dialog("rename-device".into());
-    window.set_dialog_title("设备名".into());
+    window.set_dialog_title(t!("Device name").into());
     window.set_dialog_hint("".into());
     window.set_dialog_error("".into());
     window.set_dialog_busy(false);
@@ -817,6 +873,27 @@ fn wire_callbacks(
     state: &Rc<RefCell<UiState>>,
     models: &Models,
 ) {
+    window.on_language_changed({
+        let weak = window.as_weak();
+        let host = Rc::clone(host);
+        let state = Rc::clone(state);
+        let models = models.clone();
+        move |index| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let preference = LocalePreference::from_index(index);
+            apply_ui_locale(&window, &mut state.borrow_mut(), &models, preference);
+            if !host.borrow().send(HostCommand::SetUiLocale {
+                locale: preference.as_setting().to_owned(),
+            }) {
+                window.set_status_error(true);
+                window.set_status_kind(3);
+                window.set_status(t!("Host stopped").into());
+            }
+        }
+    });
+
     window.on_export_logs({
         let weak = window.as_weak();
         let host = Rc::clone(host);
@@ -826,10 +903,10 @@ fn wire_callbacks(
             };
             if host.borrow_mut().send(HostCommand::ExportLogs) {
                 window.set_status_error(false);
-                window.set_status("正在导出会话日志…".into());
+                window.set_status(t!("Exporting session logs…").into());
             } else {
                 window.set_status_error(true);
-                window.set_status("宿主已停止，无法导出日志".into());
+                window.set_status(t!("Host stopped; cannot export logs").into());
             }
         }
     });
@@ -843,11 +920,15 @@ fn wire_callbacks(
             match localsync_platform::request_notification_access() {
                 Ok(()) => {
                     window.set_status_error(false);
-                    window.set_status("已申请通知权限，允许后会在同步时显示进度".into());
+                    window.set_status(
+                        t!("Notification access requested; allow it to show sync progress").into(),
+                    );
                 }
                 Err(error) => {
                     window.set_status_error(true);
-                    window.set_status(format!("无法申请通知权限：{error}").into());
+                    window.set_status(
+                        t!("Cannot request notification access: {error}", error).into(),
+                    );
                 }
             }
         }
@@ -862,11 +943,14 @@ fn wire_callbacks(
             match localsync_platform::request_storage_access() {
                 Ok(()) => {
                     window.set_status_error(false);
-                    window.set_status("已打开存储权限设置，返回后自动刷新".into());
+                    window
+                        .set_status(t!("Storage access settings opened; refresh on return").into());
                 }
                 Err(error) => {
                     window.set_status_error(true);
-                    window.set_status(format!("无法打开存储权限设置：{error}").into());
+                    window.set_status(
+                        t!("Cannot open storage access settings: {error}", error).into(),
+                    );
                 }
             }
         }
@@ -883,7 +967,7 @@ fn wire_callbacks(
             return;
         }
         let Some(target) = HostTarget::parse(prefix.as_str()) else {
-            window.set_status("设备地址无效，无法配对".into());
+            window.set_status(t!("Invalid device address; cannot pair").into());
             window.set_status_error(true);
             return;
         };
@@ -895,12 +979,14 @@ fn wire_callbacks(
             window.set_pair_busy(false);
             window.set_pair_cancelling(false);
             window.set_pair_code("".into());
-            window.set_pair_title(format!("与 {title} 配对").into());
-            window.set_pair_hint("已发起请求；等对方在「添加设备」中接受。".into());
+            window.set_pair_title(t!("Pair with {title}", title).into());
+            window.set_pair_hint(
+                t!("Request sent; wait for the remote device to accept in Add device.").into(),
+            );
             window.set_status_error(false);
-            window.set_status(format!("正在与 {title} 配对").into());
+            window.set_status(t!("Pairing with {title}", title).into());
         } else {
-            window.set_status("宿主已停止，无法配对".into());
+            window.set_status(t!("Host stopped; cannot pair").into());
             window.set_status_error(true);
         }
     });
@@ -913,7 +999,7 @@ fn wire_callbacks(
             return;
         };
         if !handle.borrow().send(HostCommand::PairRespond { accept }) {
-            window.set_status("宿主已停止，无法回复配对".into());
+            window.set_status(t!("Host stopped; cannot answer pairing request").into());
             window.set_status_error(true);
             return;
         }
@@ -921,9 +1007,9 @@ fn wire_callbacks(
         window.set_pair_request_busy(true);
         window.set_pair_busy(true);
         window.set_pair_hint(if accept {
-            "已确认，等待对端确认……".into()
+            t!("Confirmed; waiting for remote confirmation…").into()
         } else {
-            "正在取消配对……".into()
+            t!("Cancelling pairing…").into()
         });
     });
 
@@ -950,9 +1036,9 @@ fn wire_callbacks(
         if sent || responded {
             window.set_pair_cancelling(true);
             window.set_pair_busy(true);
-            window.set_pair_hint("正在取消配对……".into());
+            window.set_pair_hint(t!("Cancelling pairing…").into());
         } else {
-            window.set_status("宿主已停止，无法取消配对".into());
+            window.set_status(t!("Host stopped; cannot cancel pairing").into());
             window.set_status_error(true);
         }
     });
@@ -966,13 +1052,13 @@ fn wire_callbacks(
         };
         if shared.borrow().syncing {
             window.set_status_kind(2);
-            window.set_status("正在同步，完成后再断开连接。".into());
+            window.set_status(t!("Syncing; disconnect after it finishes.").into());
             return;
         }
         if handle.borrow().send(HostCommand::Disconnect) {
-            window.set_status("正在断开……".into());
+            window.set_status(t!("Disconnecting…").into());
         } else {
-            window.set_status("宿主已停止".into());
+            window.set_status(t!("Host stopped").into());
             window.set_status_error(true);
         }
     });
@@ -1225,7 +1311,7 @@ fn wire_callbacks(
             HostTarget::parse(addr.as_str())
         };
         let Some(target) = target else {
-            window.set_status("设备离线且无可用地址；让对端上线后重试。".into());
+            window.set_status(t!("Device is offline with no available address; bring it online and try again.").into());
             window.set_status_error(true);
             return;
         };
@@ -1234,10 +1320,10 @@ fn wire_callbacks(
             window.set_status_error(false);
             // 上一次失败留下的红条不能带进新一轮连接：回到无通知状态。
             window.set_status_kind(0);
-            window.set_status(format!("正在连接：{title}").into());
+            window.set_status(t!("Connecting: {title}", title).into());
         } else {
             window.set_status_kind(3);
-            window.set_status("宿主已停止，无法连接".into());
+            window.set_status(t!("Host stopped; cannot connect").into());
             window.set_status_error(true);
         }
     });
@@ -1279,8 +1365,8 @@ fn wire_callbacks(
         st.selected_directory = None;
         window.set_mapping_root(current.into());
         window.set_dialog("change-root".into());
-        window.set_dialog_title("更换本机目录".into());
-        window.set_dialog_hint("从「我的目录」中选择".into());
+        window.set_dialog_title(t!("Change local folder").into());
+        window.set_dialog_hint(t!("Choose from My folders").into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -1315,12 +1401,12 @@ fn wire_callbacks(
         st.selected_directory = None;
         window.set_mapping_root("".into());
         window.set_dialog("delete".into());
-        window.set_dialog_title("删除共享目录".into());
+        window.set_dialog_title(t!("Delete shared folder").into());
         window.set_dialog_hint(
             if created_locally {
-                "从所有设备删除该共享并撤销授权；不删除任何文件。"
+                t!("Delete this share from all devices and revoke access; no files are deleted.")
             } else {
-                "删除该共享并撤销本机授权；不删除任何文件。"
+                t!("Delete this share and revoke local access; no files are deleted.")
             }
             .into(),
         );
@@ -1358,7 +1444,7 @@ fn wire_callbacks(
         window.set_mapping_root(root.into());
         window.set_mapping_name(name.into());
         window.set_dialog("change-share".into());
-        window.set_dialog_title("修改目录".into());
+        window.set_dialog_title(t!("Edit folder").into());
         window.set_dialog_hint("".into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
@@ -1391,8 +1477,10 @@ fn wire_callbacks(
         st.selected_directory = Some(directory_id);
         window.set_mapping_root("".into());
         window.set_dialog("remove-directory".into());
-        window.set_dialog_title("移除目录".into());
-        window.set_dialog_hint("仅从「我的目录」移除记录，不删除磁盘文件。".into());
+        window.set_dialog_title(t!("Remove folder").into());
+        window.set_dialog_hint(
+            t!("Remove the record from My folders only; disk files are not deleted.").into(),
+        );
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         drop(st);
@@ -1421,18 +1509,23 @@ fn wire_callbacks(
             directory_id,
             shared: shared_flag,
         }) {
+            shared.borrow_mut().pending_status = Some(if shared_flag {
+                PendingStatus::EnableShare
+            } else {
+                PendingStatus::DisableShare
+            });
             window.set_status_error(false);
             window.set_status(
                 if shared_flag {
-                    "正在开启共享……"
+                    t!("Enabling sharing…")
                 } else {
-                    "正在关闭共享……"
+                    t!("Disabling sharing…")
                 }
                 .into(),
             );
         } else {
             window.set_status_kind(3);
-            window.set_status("宿主已停止，无法更新共享设置".into());
+            window.set_status(t!("Host stopped; cannot update sharing settings").into());
             window.set_status_error(true);
         }
     });
@@ -1586,7 +1679,7 @@ fn wire_callbacks(
         if name.is_empty() {
             window.set_status_error(true);
             window.set_status_kind(3);
-            window.set_status("请输入要过滤的文件名".into());
+            window.set_status(t!("Enter a file name to filter").into());
             return;
         }
         if !prepare_name_filter_edit(&window, &handle, &shared, &filter_models) {
@@ -1598,13 +1691,14 @@ fn wire_callbacks(
             window.set_name_filter_input("".into());
             window.set_name_filter_editing(false);
             refresh_name_filter_chips(&window, &shared.borrow(), &filter_models);
+            shared.borrow_mut().pending_status = Some(PendingStatus::UpdateNameFilters);
             window.set_status_error(false);
             window.set_status_kind(0);
-            window.set_status("正在更新过滤名称……".into());
+            window.set_status(t!("Updating filter names…").into());
         } else {
             window.set_status_error(true);
             window.set_status_kind(3);
-            window.set_status("宿主已停止，无法更新过滤名称".into());
+            window.set_status(t!("Host stopped; cannot update filter names").into());
         }
     });
 
@@ -1626,13 +1720,14 @@ fn wire_callbacks(
         if handle.borrow().send(HostCommand::RemoveNameFilter {
             name: name.to_owned(),
         }) {
+            shared.borrow_mut().pending_status = Some(PendingStatus::UpdateNameFilters);
             window.set_status_error(false);
             window.set_status_kind(0);
-            window.set_status("正在更新过滤名称……".into());
+            window.set_status(t!("Updating filter names…").into());
         } else {
             window.set_status_error(true);
             window.set_status_kind(3);
-            window.set_status("宿主已停止，无法更新过滤名称".into());
+            window.set_status(t!("Host stopped; cannot update filter names").into());
         }
     });
 
@@ -1704,8 +1799,8 @@ fn wire_callbacks(
             return;
         }
         window.set_dialog("pick-root".into());
-        window.set_dialog_title("选择本机目录".into());
-        window.set_dialog_hint("从「我的目录」中选择".into());
+        window.set_dialog_title(t!("Choose local folder").into());
+        window.set_dialog_hint(t!("Choose from My folders").into());
         window.set_dialog_error("".into());
         window.set_dialog_busy(false);
         refresh_views(&window, &shared.borrow(), &picker_models);
@@ -1759,7 +1854,7 @@ fn wire_callbacks(
         };
         if st.connected_peer != Some(mapping.peer) {
             drop(st);
-            window.set_status("请先连接该共享目录所属的设备".into());
+            window.set_status(t!("Connect the device that owns this shared folder first").into());
             window.set_status_error(true);
             return;
         }
@@ -1788,9 +1883,9 @@ fn wire_callbacks(
             st.previewing = true;
             create_preview_placeholder(&window, &mut st, &preview_models);
             window.set_status_error(false);
-            window.set_status("正在检查变化……".into());
+            window.set_status(t!("Checking for changes…").into());
         } else {
-            window.set_status("宿主已停止，无法检查变化".into());
+            window.set_status(t!("Host stopped; cannot check for changes").into());
             window.set_status_error(true);
         }
     });
@@ -1838,9 +1933,9 @@ fn wire_callbacks(
             window.set_stopping(true);
             window.set_status_kind(0);
             window.set_status_error(false);
-            window.set_status("正在停止……".into());
+            window.set_status(t!("Stopping…").into());
         } else {
-            window.set_status("宿主已停止，无法取消同步".into());
+            window.set_status(t!("Host stopped; cannot cancel sync").into());
             window.set_status_error(true);
         }
     });
@@ -2190,6 +2285,10 @@ fn wire_callbacks(
         window.set_trash_detail_meta(row.detail);
         window.set_trash_detail_badge(row.badge);
         window.set_trash_detail_badge_tone(row.badge_tone);
+        window.set_trash_detail_missing(entry.state == TrashStateView::Missing);
+        window.set_trash_detail_expired(
+            entry.state == TrashStateView::Expired || entry.expires_at <= now,
+        );
         window.set_trash_detail_countdown(row.countdown);
         window.set_trash_detail_countdown_tone(row.countdown_tone);
         window.set_trash_detail_selectable(row.selectable);
@@ -2223,7 +2322,7 @@ fn wire_callbacks(
             show_toast(
                 &window,
                 &mut st,
-                "当前不可恢复；请先移走原位置的同名文件",
+                t!("Not restorable; move the item with the same name away first"),
                 true,
             );
             return;
@@ -2247,13 +2346,14 @@ fn wire_callbacks(
         };
         let mut st = shared.borrow_mut();
         let now = now_ms();
-        let Some((missing, name, path, countdown)) = st
+        let Some((missing, expired, name, path, countdown)) = st
             .trash
             .iter()
             .find(|entry| entry.trash_id == trash_id)
             .map(|entry| {
                 (
                     entry.state == TrashStateView::Missing,
+                    entry.state == TrashStateView::Expired || entry.expires_at <= now,
                     trash_entry_name(entry),
                     trash_entry_full_path(entry),
                     trash_countdown(entry.expires_at, now).text,
@@ -2263,13 +2363,14 @@ fn wire_callbacks(
             return;
         };
         if missing {
-            show_toast(&window, &mut st, "副本已缺失，无法删除", true);
+            show_toast(&window, &mut st, t!("Copy is missing; cannot delete"), true);
             return;
         }
         st.trash_delete_ids = vec![trash_id];
         window.set_trash_delete_name(name.into());
         window.set_trash_delete_path(path.into());
         window.set_trash_delete_countdown(countdown.into());
+        window.set_trash_delete_expired(expired);
         window.set_trash_delete_count(1);
         window.set_trash_delete_open(true);
     });
@@ -2460,7 +2561,7 @@ fn wire_callbacks(
         };
         if window.get_dialog() == "pick-root" {
             if window.get_mapping_root().trim().is_empty() {
-                window.set_dialog_error("请选择本机目录".into());
+                window.set_dialog_error(t!("Choose a local folder").into());
             } else {
                 window.set_dialog("".into());
                 window.set_dialog_error("".into());
@@ -2486,16 +2587,16 @@ fn wire_callbacks(
             window.set_dialog_error("".into());
             window.set_dialog_busy(true);
             let status = if clearing {
-                "正在清理应用数据……"
+                t!("Clearing app data…")
             } else if window.get_dialog() == "rename-device" {
-                "正在保存设备名……"
+                t!("Saving device name…")
             } else {
-                "正在保存目录设置……"
+                t!("Saving folder settings…")
             };
             window.set_status_kind(0);
             window.set_status(status.into());
         } else {
-            window.set_dialog_error("宿主已停止".into());
+            window.set_dialog_error(t!("Host stopped").into());
         }
     });
 
@@ -2554,7 +2655,7 @@ fn wire_callbacks(
         {
             let start = default_picker_start(&window);
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("选择目录")
+                .set_title(t!("Choose folder"))
                 .set_directory(start)
                 .pick_folder()
             {
@@ -2838,13 +2939,13 @@ fn load_picker_directory(
 ) {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !canonical.is_dir() {
-        window.set_picker_error("目录不存在或不可访问。".into());
+        window.set_picker_error(t!("Folder does not exist or is not accessible.").into());
         return;
     }
     let mut entries = Vec::new();
     if let Some(parent) = canonical.parent() {
         entries.push(DirRow {
-            name: "上级目录".into(),
+            name: t!("Parent folder").into(),
             path: parent.display().to_string().into(),
             parent: true,
         });
@@ -2878,7 +2979,7 @@ fn load_picker_directory(
             }));
         }
         Err(error) => {
-            window.set_picker_error(format!("无法读取目录：{error}").into());
+            window.set_picker_error(t!("Cannot read folder: {error}", error).into());
             return;
         }
     }
@@ -2902,13 +3003,13 @@ fn select_picker_directory(window: &MainWindow, state: &mut UiState, models: &Mo
     state.picker_path = None;
 }
 
-fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &'static str> {
+fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, String> {
     let root_text = window.get_mapping_root().trim().to_owned();
     let selected = state.selected;
     match window.get_dialog().as_str() {
         "create" => {
             if root_text.is_empty() {
-                return Err("请输入本机目录");
+                return Err(t!("Enter a local folder path"));
             }
             Ok(HostCommand::AddDirectory {
                 root: PathBuf::from(root_text),
@@ -2918,9 +3019,9 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
         }
         "change-root" => {
             if root_text.is_empty() {
-                return Err("请选择本机目录");
+                return Err(t!("Choose a local folder"));
             }
-            let mapping_id = selected.ok_or("请选择一个映射")?;
+            let mapping_id = selected.ok_or(t!("Choose a mapping"))?;
             Ok(HostCommand::ChangeMappingRoot {
                 mapping_id,
                 root: PathBuf::from(root_text),
@@ -2928,9 +3029,9 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
         }
         "change-share" => {
             if root_text.is_empty() {
-                return Err("请输入本机目录");
+                return Err(t!("Enter a local folder path"));
             }
-            let directory_id = state.selected_directory.ok_or("请选择一个目录")?;
+            let directory_id = state.selected_directory.ok_or(t!("Choose a folder"))?;
             Ok(HostCommand::UpdateDirectory {
                 directory_id,
                 root: PathBuf::from(root_text),
@@ -2938,27 +3039,29 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
             })
         }
         "remove-directory" => {
-            let directory_id = state.selected_directory.ok_or("请选择一个目录")?;
+            let directory_id = state.selected_directory.ok_or(t!("Choose a folder"))?;
             Ok(HostCommand::RemoveDirectory { directory_id })
         }
         "delete" => Ok(HostCommand::DeleteMapping {
-            mapping_id: selected.ok_or("请选择一个映射")?,
+            mapping_id: selected.ok_or(t!("Choose a mapping"))?,
         }),
         "revoke" => Ok(HostCommand::RevokeGrant {
-            mapping_id: selected.ok_or("请选择一个映射")?,
+            mapping_id: selected.ok_or(t!("Choose a mapping"))?,
         }),
         "rename-device" => {
             let name = window.get_device_name_input().trim().to_owned();
             if name.is_empty() {
-                return Err("请输入设备名");
+                return Err(t!("Enter a device name"));
             }
             match PeerName::new(name) {
                 Ok(name) => Ok(HostCommand::SetDeviceName { name }),
-                Err(_) => Err("设备名最多 64 字节，且不能包含控制字符"),
+                Err(_) => Err(t!(
+                    "Device name must be at most 64 bytes and contain no control characters"
+                )),
             }
         }
         "clear-data" => Ok(HostCommand::ClearAppData),
-        _ => Err("未知操作"),
+        _ => Err(t!("Unknown action")),
     }
 }
 
@@ -2966,16 +3069,16 @@ fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, &
 fn default_status(state: &UiState) -> String {
     match (&state.connected_name, &state.connected_addr) {
         (Some(name), Some(addr)) => connection_status(name, addr, state.outbound),
-        _ if state.peers.is_empty() => "正在搜索同一网络下的设备…".to_owned(),
-        _ => format!("已发现 {} 台设备", state.peers.len()),
+        _ if state.peers.is_empty() => t!("Searching for devices on the same network…"),
+        _ => t!("Devices discovered: {}", state.peers.len()),
     }
 }
 
 fn connection_status(name: &str, addr: &str, outbound: bool) -> String {
     if outbound {
-        format!("已连接：{name}（{addr}）")
+        t!("Connected: {name} ({addr})", name, addr)
     } else {
-        format!("对端已连接：{name}（{addr}）")
+        t!("Remote device connected: {name} ({addr})", name, addr)
     }
 }
 
@@ -3062,6 +3165,8 @@ fn reset_initial_views(window: &MainWindow, state: &mut UiState, models: &Models
     state.rule_editor = None;
     state.pending_share_scope = None;
     state.toast_until = None;
+    state.pending_status = None;
+    state.summary_view = None;
     state.preview_filter = 0;
     state.remote_filter = RemoteFilter::All;
     state.picker_path = None;
@@ -3168,7 +3273,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_listen(listen.to_string().into());
             window.set_protection(protection_label(key_protection).into());
             reset_initial_views(window, state, models);
-            window.set_status("正在搜索同一网络下的设备…".into());
+            window.set_status(t!("Searching for devices on the same network…").into());
         }
         HostEvent::AppDataCleared {
             peer_name,
@@ -3179,16 +3284,26 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_device_name_input(peer_name.to_string().into());
             reset_initial_views(window, state, models);
             if trash_failed > 0 {
-                let detail = trash_error.unwrap_or_else(|| "回收站副本清理失败".to_owned());
+                let detail = trash_error
+                    .map(|error| i18n::localize_host_detail(&error))
+                    .unwrap_or_else(|| t!("Failed to remove a trash copy"));
                 window.set_status_kind(2);
                 window.set_status(
-                    format!("应用数据已清理，但有 {trash_failed} 项回收站副本未删除：{detail}")
+                    t!("App data cleared, but {trash_failed} trash copies could not be deleted: {detail}", trash_failed, detail)
                         .into(),
                 );
             } else {
                 window.set_status_kind(1);
-                window.set_status("应用数据已清理；目录内容未删除".into());
+                window.set_status(t!("App data cleared; folder contents were not deleted").into());
             }
+        }
+        HostEvent::UiLocale { locale } => {
+            apply_ui_locale(
+                window,
+                state,
+                models,
+                LocalePreference::from_setting(locale.as_deref()),
+            );
         }
         HostEvent::DeviceName(name) => {
             window.set_device_name(name.to_string().into());
@@ -3200,7 +3315,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_dialog_error("".into());
                 let status = default_status(state);
                 window.set_status(status.into());
-                show_toast(window, state, "设备名已保存", false);
+                show_toast(window, state, t!("Device name saved"), false);
             }
         }
         HostEvent::Peers(list) => {
@@ -3216,9 +3331,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_status_kind(0);
                 window.set_status(
                     if state.peers.is_empty() {
-                        "正在搜索同一网络下的设备…".to_owned()
+                        t!("Searching for devices on the same network…")
                     } else {
-                        format!("已发现 {} 台设备", state.peers.len())
+                        t!("Devices discovered: {}", state.peers.len())
                     }
                     .into(),
                 );
@@ -3277,9 +3392,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_connected_name(connection.name.clone().into());
             window.set_connected_addr(connection.address.to_string().into());
             window.set_session_direction(if connection.outbound {
-                "本机发起".into()
+                t!("Local initiated").into()
             } else {
-                "对方发起".into()
+                t!("Remote initiated").into()
             });
             window.set_status_kind(0);
             if let Some(mapping_id) = state.selected
@@ -3301,6 +3416,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status(default_status(state).into());
         }
         HostEvent::Disconnected { detail, .. } => {
+            let detail = i18n::localize_host_detail(&detail);
             state.connected_peer = None;
             state.connected_name = None;
             state.connected_addr = None;
@@ -3326,25 +3442,27 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 state.pending_remote = Some(mapping_id);
                 state.remote = Some(RemoteBrowse {
                     mapping_id: Some(mapping_id),
-                    error: Some("设备未连接；连接后可查看对方文件结构。".to_owned()),
+                    error: Some(t!(
+                        "Device is not connected; connect to view the remote file tree."
+                    )),
                     ..RemoteBrowse::default()
                 });
             }
             refresh_remote_view(window, state, models);
             refresh_views(window, state, models);
             window.set_status_kind(2);
-            window.set_status(format!("已断开：{detail}").into());
-            show_toast(window, state, &format!("已断开：{detail}"), false);
+            window.set_status(t!("Disconnected: {detail}", detail).into());
+            show_toast(window, state, t!("Disconnected: {detail}", detail), false);
         }
         HostEvent::PairCode { name, code, .. } => {
             let code = format_code(&code);
             window.set_pairing(true);
             window.set_pair_busy(false);
-            window.set_pair_title(format!("与 {name} 配对").into());
+            window.set_pair_title(t!("Pair with {name}", name).into());
             window.set_pair_code(code.clone().into());
-            window.set_pair_hint("等待双方确认。".into());
+            window.set_pair_hint(t!("Waiting for both sides to confirm.").into());
             window.set_status_kind(0);
-            window.set_status(format!("配对短码：{code}").into());
+            window.set_status(t!("Pairing code: {code}", code).into());
         }
         HostEvent::PairRequest { peer, name, code } => {
             let formatted = format_code(&code);
@@ -3370,12 +3488,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 show_toast(
                     window,
                     state,
-                    &format!("{name} 请求配对；核对短码后接受。"),
+                    t!("{name} requests pairing; check the code and accept.", name),
                     false,
                 );
             }
         }
         HostEvent::PairRequestClosed { peer, detail } => {
+            let detail = i18n::localize_host_detail(&detail);
             state.pair_requests.retain(|request| request.peer != peer);
             state.pair_request_busy = false;
             window.set_pair_request_busy(false);
@@ -3405,16 +3524,17 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.pair_requests.retain(|request| request.peer != peer);
             window.set_connecting(false);
             window.set_status_kind(1);
-            window.set_status(format!("已配对：{name}").into());
+            window.set_status(t!("Paired: {name}", name).into());
             refresh_views(window, state, models);
             show_toast(
                 window,
                 state,
-                &format!("已配对：{name}；现在可以连接"),
+                t!("Paired: {name}; you can connect now", name),
                 false,
             );
         }
         HostEvent::PairFailed { detail } => {
+            let detail = i18n::localize_host_detail(&detail);
             state.pair_connect_after = None;
             state.auto_connect_peer = None;
             state.pending_auto_connect = None;
@@ -3424,15 +3544,15 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_pairing(false);
             window.set_pair_cancelling(false);
             state.pair_request_busy = false;
-            let cancelled = detail.contains("取消");
+            let cancelled = detail.contains("取消") || detail.contains("cancel");
             if cancelled {
                 window.set_status_error(false);
                 window.set_status_kind(0);
                 window.set_status("".into());
-                show_toast(window, state, "已取消配对", false);
+                show_toast(window, state, t!("Pairing cancelled"), false);
             } else {
                 window.set_status_kind(3);
-                window.set_status(format!("配对失败：{detail}").into());
+                window.set_status(t!("Pairing failed: {detail}", detail).into());
                 // 红色通知条常驻「配对失败」，不再叠同文 Toast（规则同 `Error`）。
             }
         }
@@ -3457,14 +3577,18 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 state.pending_remote = None;
                 state.remote = Some(RemoteBrowse {
                     mapping_id: Some(mapping_id),
-                    error: Some("授权已撤销；不能再查看对方目录。".to_owned()),
+                    error: Some(t!(
+                        "Access revoked; the remote folder can no longer be viewed."
+                    )),
                     ..RemoteBrowse::default()
                 });
                 refresh_remote_view(window, state, models);
             }
-            if window.get_status() == "正在更新不同步规则……" {
+            if take_pending_status(state, PendingStatus::UpdateIgnoreRules) {
                 window.set_status_kind(1);
-                window.set_status("不同步规则已更新；下次预演时生效".into());
+                window.set_status(
+                    t!("Exclusion rules updated; effective on the next preview").into(),
+                );
             }
             sync_mapping_rule_editor_from_mappings(window, state, models);
             refresh_views(window, state, models);
@@ -3480,14 +3604,16 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 let status = match dialog.as_str() {
                     "create" => {
                         if window.get_add_shared() {
-                            "已添加到我的目录并开启共享".to_owned()
+                            t!("Added to My folders and sharing enabled")
                         } else {
-                            "已添加到我的目录".to_owned()
+                            t!("Added to My folders")
                         }
                     }
-                    "change-root" => "本机目录已修改；下次同步会重新扫描".to_owned(),
-                    "change-share" => "目录已修改".to_owned(),
-                    "remove-directory" => "已从我的目录移除".to_owned(),
+                    "change-root" => {
+                        t!("Local folder changed; it will be rescanned on the next sync")
+                    }
+                    "change-share" => t!("Folder updated"),
+                    "remove-directory" => t!("Removed from My folders"),
                     _ => default_status(state),
                 };
                 window.set_status_kind(1);
@@ -3507,16 +3633,21 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 state.selected_directory = None;
                 clear_selected(window);
             }
-            let status = window.get_status();
-            if status == "正在开启共享……" {
+            if take_pending_status(state, PendingStatus::EnableShare) {
                 window.set_status_kind(1);
-                window.set_status("已开启共享，所有已配对设备可见".into());
-            } else if status == "正在关闭共享……" {
+                window.set_status(t!("Sharing enabled; visible to all paired devices").into());
+            } else if take_pending_status(state, PendingStatus::DisableShare) {
                 window.set_status_kind(1);
-                window.set_status("已关闭共享；映射保留，设备将看到授权已撤销".into());
-            } else if status == "正在更新共享范围……" {
+                window.set_status(
+                    t!("Sharing disabled; the mapping remains and devices will see access revoked")
+                        .into(),
+                );
+            } else if take_pending_status(state, PendingStatus::UpdateShareScope) {
                 window.set_status_kind(1);
-                window.set_status("共享范围已更新；对端下次检查变化时生效".into());
+                window.set_status(
+                    t!("Share scope updated; effective when the remote checks for changes next")
+                        .into(),
+                );
             }
             sync_share_scope_editor_from_directories(window, state, models);
             refresh_views(window, state, models);
@@ -3529,7 +3660,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             if matches {
                 let entries = rule_entries_from_scope(&view.entries);
                 let rules = view.rules;
-                let error = view.error;
+                let error = view.error.as_deref().map(i18n::localize_host_detail);
                 if let Some(editor) = state.rule_editor.as_mut() {
                     editor.entries = entries;
                     editor.rules = rules;
@@ -3565,9 +3696,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             if let Some(remote) = state.remote.as_mut() {
                 remote.selection.clear();
             }
-            if window.get_status() == "正在更新过滤名称……" {
+            if take_pending_status(state, PendingStatus::UpdateNameFilters) {
                 window.set_status_kind(1);
-                window.set_status("过滤名称已更新；下次同步时生效".into());
+                window.set_status(t!("Filter names updated; effective on the next sync").into());
             }
             refresh_views(window, state, models);
             refresh_remote_view(window, state, models);
@@ -3579,12 +3710,12 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             }
             let mapping_id = view.mapping_id;
             let editor_entries = rule_entries_from_remote(&view.entries);
-            let editor_error = view.error.clone();
+            let editor_error = view.error.as_deref().map(i18n::localize_host_detail);
             state.remote = Some(RemoteBrowse {
                 mapping_id: Some(view.mapping_id),
                 entries: view.entries,
                 loading: false,
-                error: view.error,
+                error: view.error.as_deref().map(i18n::localize_host_detail),
                 ..RemoteBrowse::default()
             });
             state.pending_remote = None;
@@ -3609,6 +3740,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             let confirmation = preview.confirmation.is_some();
             window.set_preview_title(title.into());
             window.set_preview_mode(mode_label(preview.mode).into());
+            window.set_preview_mirror(preview.mode == SyncMode::Strict);
             window.set_preview_open(true);
             window.set_summary_open(false);
             window.set_summary_text("".into());
@@ -3649,6 +3781,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_needs_delete_confirm(confirmation);
             window.set_delete_dialog_open(false);
             models.delete_paths.set_vec(Vec::new());
+            state.summary_view = None;
             state.preview = Some(PreviewState {
                 view: preview,
                 executed: false,
@@ -3668,15 +3801,15 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             #[allow(clippy::cast_possible_truncation)]
             window.set_progress(ratio as f32);
             let resumed = if progress.resumed_from > 0 {
-                format!(" · 续传自 {}", format_bytes(progress.resumed_from))
+                t!(" · Resumed from {}", format_bytes(progress.resumed_from))
             } else {
                 String::new()
             };
             window.set_progress_label(format!("{}{resumed}", progress.path.display()).into());
             window.set_progress_count(
                 if progress.files_total > 0 {
-                    format!(
-                        "{} / {} 个文件",
+                    t!(
+                        "Files: {} / {}",
                         progress
                             .file_index
                             .saturating_add(1)
@@ -3722,8 +3855,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             );
             window.set_progress_eta(
                 if progress.bytes_total > done && speed > 0.0 {
-                    format!(
-                        "预计 {}",
+                    t!(
+                        "ETA {}",
                         format_seconds(((progress.bytes_total - done) as f64 / speed).ceil() as u64)
                     )
                 } else {
@@ -3732,11 +3865,11 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 .into(),
             );
             window.set_status_kind(0);
-            window.set_status(format!("同步中：{}", progress.path.display()).into());
+            window.set_status(t!("Syncing: {}", progress.path.display()).into());
         }
         HostEvent::LogsExported { path } => {
             window.set_status_error(false);
-            window.set_status(format!("会话日志已导出：{}", path.display()).into());
+            window.set_status(t!("Session logs exported: {}", path.display()).into());
         }
         HostEvent::Finished(summary) => {
             state.syncing = false;
@@ -3748,14 +3881,15 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             if let Some(preview) = state.preview.as_mut() {
                 preview.executed = true;
             }
+            state.summary_view = Some(summary.clone());
             window.set_summary_open(true);
             window.set_summary_text(summary_text(&summary).into());
             let stats = summary_stats(&summary);
             models.summary_stats.set_vec(stats);
             window.set_summary_title(
                 match summary.terminal {
-                    SyncTerminalView::Cancelled => "同步已停止".to_owned(),
-                    _ => format!("同步完成 · {}", terminal_label(summary.terminal)),
+                    SyncTerminalView::Cancelled => t!("Sync stopped"),
+                    _ => t!("Sync complete · {}", terminal_label(summary.terminal)),
                 }
                 .into(),
             );
@@ -3786,8 +3920,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             });
             window.set_status(
                 match summary.terminal {
-                    SyncTerminalView::Cancelled => "同步已停止".to_owned(),
-                    _ => format!("同步结束：{}", terminal_label(summary.terminal)),
+                    SyncTerminalView::Cancelled => t!("Sync stopped"),
+                    _ => t!("Sync ended: {}", terminal_label(summary.terminal)),
                 }
                 .into(),
             );
@@ -3803,7 +3937,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             // 新的临期条目仍会更新统计，由「⋯ → 筛选」查看。
             if state.trash_refresh_toast {
                 state.trash_refresh_toast = false;
-                show_toast(window, state, "回收站已刷新", false);
+                show_toast(window, state, t!("Trash refreshed"), false);
             }
             let active: HashSet<i64> = state.trash.iter().map(|entry| entry.trash_id).collect();
             state.trash_selection.retain(|id| active.contains(id));
@@ -3845,15 +3979,23 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
         } => {
             if failed == 0 {
                 let message = if restored <= 1 {
-                    "已恢复回收站条目".to_owned()
+                    t!("Trash items restored")
                 } else {
-                    format!("已恢复 {restored} 项回收站条目")
+                    t!("Trash items restored: {restored}", restored)
                 };
                 show_toast(window, state, &message, false);
             } else {
                 let message = match detail {
-                    Some(detail) => format!("已恢复 {restored} 项，{failed} 项失败：{detail}"),
-                    None => format!("已恢复 {restored} 项，{failed} 项失败"),
+                    Some(detail) => {
+                        let detail = i18n::localize_host_detail(&detail);
+                        t!(
+                            "Restored: {restored} · Failed: {failed} · {detail}",
+                            restored,
+                            failed,
+                            detail
+                        )
+                    }
+                    None => t!("Restored: {restored} · Failed: {failed}", restored, failed),
                 };
                 show_toast(window, state, &message, true);
             }
@@ -3867,22 +4009,29 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             refresh_trash_view(window, state, models);
             if failed == 0 {
                 let message = if deleted <= 1 {
-                    "已删除回收站条目".to_owned()
+                    t!("Trash items deleted")
                 } else {
-                    format!("已删除 {deleted} 项回收站条目")
+                    t!("Trash items deleted: {deleted}", deleted)
                 };
                 show_toast(window, state, &message, false);
             } else {
                 let message = match detail {
                     Some(detail) => {
-                        format!("已删除 {deleted} 项，{failed} 项失败：{detail}")
+                        let detail = i18n::localize_host_detail(&detail);
+                        t!(
+                            "Deleted: {deleted} · Failed: {failed} · {detail}",
+                            deleted,
+                            failed,
+                            detail
+                        )
                     }
-                    None => format!("已删除 {deleted} 项，{failed} 项失败"),
+                    None => t!("Deleted: {deleted} · Failed: {failed}", deleted, failed),
                 };
                 show_toast(window, state, &message, true);
             }
         }
         HostEvent::Error { detail } => {
+            let detail = i18n::localize_host_detail(&detail);
             window.set_connecting(false);
             window.set_previewing(false);
             window.set_syncing(false);
@@ -3901,7 +4050,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                     preview.executed = true;
                 }
                 window.set_summary_open(true);
-                window.set_summary_text(format!("同步失败：{detail}").into());
+                window.set_summary_text(t!("Sync failed: {detail}", detail).into());
                 window.set_can_execute(false);
             }
             state.trash_refresh_toast = false;
@@ -3911,7 +4060,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_status_kind(3);
             window.set_status(detail.clone().into());
             models.summary_stats.set_vec(Vec::new());
-            window.set_summary_title("同步失败".into());
+            window.set_summary_title(t!("Sync failed").into());
             window.set_summary_subtitle(detail.clone().into());
             window.set_summary_tone(3);
             // 页内通知条（status-kind 3）已常驻同一句话；再弹 Toast 就是两次提示。
@@ -3957,7 +4106,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_dialog_busy(false);
             window.set_dialog_error("".into());
             window.set_status_kind(3);
-            window.set_status("宿主已停止".into());
+            window.set_status(t!("Host stopped").into());
         }
     }
 
@@ -3971,7 +4120,8 @@ fn clear_pair_requests(window: &MainWindow, state: &mut UiState) {
     window.set_pair_request_busy(false);
 }
 
-fn show_toast(window: &MainWindow, state: &mut UiState, text: &str, error: bool) {
+fn show_toast(window: &MainWindow, state: &mut UiState, text: impl AsRef<str>, error: bool) {
+    let text = text.as_ref();
     window.set_toast(text.into());
     window.set_toast_error(error);
     state.toast_until = Some(Instant::now() + Duration::from_secs(4));
@@ -3983,45 +4133,50 @@ fn summary_subtitle(summary: &SyncSummaryView) -> String {
     match summary.terminal {
         SyncTerminalView::Consistent => {
             let basis = if name_only {
-                "按名称判断一致（未校验内容）"
+                t!("Identical by name (contents not verified)")
             } else {
-                "所有条目已一致"
+                t!("All items are in sync")
             };
             if summary.pulled_files == 0 {
-                format!("{basis}，无需传输。")
+                t!("{basis}; no transfer needed.", basis)
             } else {
-                format!(
-                    "{basis}；本次传输 {} 个文件 / {}。",
+                t!(
+                    "{basis}; file(s) transferred: {} / {} this time.",
+                    basis,
                     summary.pulled_files,
                     format_bytes(summary.pulled_bytes)
                 )
             }
         }
         SyncTerminalView::Pending => {
-            let mut text = format!(
-                "有 {} 项暂不处理，下次连接后可以继续；本次传输 {} 个文件。",
-                summary.pending, summary.pulled_files
+            let mut text = t!(
+                "Pending items: {}; continue after reconnecting. Files transferred: {} this time.",
+                summary.pending,
+                summary.pulled_files
             );
             if name_only {
-                text.push_str(" 按名称比较，未校验内容。");
+                text.push_str(&t!(" Compared by name; contents not verified."));
             }
             text
         }
         SyncTerminalView::Inconsistent => {
-            let mut text = format!("校验有 {} 处差异；请重新检查。", summary.verify_diff);
+            let mut text = t!(
+                "Verification differences: {}; check again.",
+                summary.verify_diff
+            );
             if name_only {
-                text.push_str(" 按名称比较，未校验内容。");
+                text.push_str(&t!(" Compared by name; contents not verified."));
             }
             text
         }
         SyncTerminalView::Cancelled => {
-            let mut text = format!(
-                "已停止；本次传输 {} 个文件 / {}。重新检查变化可继续。",
+            let mut text = t!(
+                "Stopped; file(s) transferred: {} / {} this time. Check for changes to continue.",
                 summary.pulled_files,
                 format_bytes(summary.pulled_bytes)
             );
             if name_only {
-                text.push_str(" 按名称比较，未校验内容。");
+                text.push_str(&t!(" Compared by name; contents not verified."));
             }
             text
         }
@@ -4033,49 +4188,49 @@ fn summary_stats(summary: &SyncSummaryView) -> Vec<SummaryStat> {
     if summary.pulled_files > 0 {
         stats.push(SummaryStat {
             value: summary.pulled_files.to_string().into(),
-            label: "下载文件".into(),
+            label: t!("Files downloaded").into(),
             tone: 1,
         });
     }
     if summary.pulled_bytes > 0 {
         stats.push(SummaryStat {
             value: format_bytes(summary.pulled_bytes).into(),
-            label: "传输流量".into(),
+            label: t!("Data transferred").into(),
             tone: 0,
         });
     }
     if summary.deleted_files > 0 {
         stats.push(SummaryStat {
             value: summary.deleted_files.to_string().into(),
-            label: "删除文件".into(),
+            label: t!("Files deleted").into(),
             tone: 3,
         });
     }
     if summary.conflicts_resolved > 0 {
         stats.push(SummaryStat {
             value: summary.conflicts_resolved.to_string().into(),
-            label: "冲突处理".into(),
+            label: t!("Conflicts handled").into(),
             tone: 1,
         });
     }
     if summary.pending > 0 {
         stats.push(SummaryStat {
             value: summary.pending.to_string().into(),
-            label: "暂不处理".into(),
+            label: t!("Pending").into(),
             tone: 2,
         });
     }
     if summary.verify_diff > 0 {
         stats.push(SummaryStat {
             value: summary.verify_diff.to_string().into(),
-            label: "校验差异".into(),
+            label: t!("Verification differences").into(),
             tone: 3,
         });
     }
     if stats.is_empty() {
         stats.push(SummaryStat {
             value: "0".into(),
-            label: "无变化".into(),
+            label: t!("No changes").into(),
             tone: 1,
         });
     }
@@ -4084,11 +4239,11 @@ fn summary_stats(summary: &SyncSummaryView) -> Vec<SummaryStat> {
 
 fn format_seconds(seconds: u64) -> String {
     if seconds < 60 {
-        format!("{seconds} 秒")
+        t!("{seconds}s", seconds)
     } else if seconds < 3600 {
-        format!("{} 分 {} 秒", seconds / 60, seconds % 60)
+        t!("{}m {}s", seconds / 60, seconds % 60)
     } else {
-        format!("{} 小时 {} 分", seconds / 3600, (seconds % 3600) / 60)
+        t!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
     }
 }
 
@@ -4284,29 +4439,29 @@ fn sort_trash_entries(entries: &mut [&TrashView], sort: TrashSort) {
 /// 倒计时拆成前缀 / 数值 / 单位：数值固定槽位右对齐，1 小时与 23 小时不再参差。
 struct TrashCountdownParts {
     text: String,
-    prefix: &'static str,
+    prefix: String,
     value: String,
-    unit: &'static str,
+    unit: String,
     tone: i32,
 }
 
 fn trash_countdown(expires_at: i64, now: i64) -> TrashCountdownParts {
     if expires_at <= now {
         return TrashCountdownParts {
-            text: "已过期".to_owned(),
-            prefix: "已过期",
+            text: t!("Expired"),
+            prefix: t!("Expired"),
             value: String::new(),
-            unit: "",
+            unit: String::new(),
             tone: 4,
         };
     }
     let remaining = expires_at - now;
     if remaining < 3_600_000 {
         return TrashCountdownParts {
-            text: "不足 1 小时".to_owned(),
-            prefix: "不足",
+            text: t!("Less than 1 hour"),
+            prefix: t!("Under"),
             value: "1".to_owned(),
-            unit: "小时",
+            unit: t!("h"),
             tone: 4,
         };
     }
@@ -4314,20 +4469,20 @@ fn trash_countdown(expires_at: i64, now: i64) -> TrashCountdownParts {
         let hours = remaining.saturating_add(3_600_000 - 1) / 3_600_000;
         if hours < 24 {
             return TrashCountdownParts {
-                text: format!("剩余 {hours} 小时"),
-                prefix: "剩余",
+                text: t!("{hours} h left", hours),
+                prefix: t!("Left"),
                 value: hours.to_string(),
-                unit: "小时",
+                unit: t!("h"),
                 tone: 4,
             };
         }
     }
     let days = remaining.saturating_add(86_400_000 - 1) / 86_400_000;
     TrashCountdownParts {
-        text: format!("剩余 {days} 天"),
-        prefix: "剩余",
+        text: t!("{days} days left", days),
+        prefix: t!("Left"),
         value: days.to_string(),
-        unit: "天",
+        unit: t!("d"),
         tone: if days <= 7 { 3 } else { 0 },
     }
 }
@@ -4336,7 +4491,7 @@ fn trash_countdown(expires_at: i64, now: i64) -> TrashCountdownParts {
 fn trash_entry_meta(entry: &TrashView) -> String {
     match entry.kind {
         EntryKind::File => format_bytes(entry.size),
-        EntryKind::Dir => "目录".to_owned(),
+        EntryKind::Dir => t!("Folder"),
     }
 }
 
@@ -4436,11 +4591,11 @@ fn trash_section(entry: &TrashView, now: i64) -> i32 {
     }
 }
 
-fn trash_section_title(section: i32) -> &'static str {
+fn trash_section_title(section: i32) -> String {
     match section {
-        0 => "已过期",
-        1 => "即将到期",
-        _ => "保留中",
+        0 => t!("Expired"),
+        1 => t!("Expiring soon"),
+        _ => t!("Retained"),
     }
 }
 
@@ -4461,20 +4616,20 @@ fn trash_entry_row(
     section_closed: bool,
 ) -> TrashRow {
     let (badge, tone) = match entry.state {
-        TrashStateView::Unknown => ("", 0),
-        TrashStateView::Restorable => ("", 0),
-        TrashStateView::TargetOccupied => ("目标已存在", 3),
-        TrashStateView::Missing => ("副本缺失", 4),
+        TrashStateView::Unknown => (String::new(), 0),
+        TrashStateView::Restorable => (String::new(), 0),
+        TrashStateView::TargetOccupied => (t!("Target exists"), 3),
+        TrashStateView::Missing => (t!("Copy missing"), 4),
         // 已过期由分段与倒计时文案表达，避免右侧出现两个“已过期”。
-        TrashStateView::Expired => ("", 0),
+        TrashStateView::Expired => (String::new(), 0),
     };
     // 目录条目不再展示到期时间：目录的保留期由分段标题统一说明。
     let countdown = if entry.kind == EntryKind::Dir {
         TrashCountdownParts {
             text: String::new(),
-            prefix: "",
+            prefix: String::new(),
             value: String::new(),
-            unit: "",
+            unit: String::new(),
             tone: 0,
         }
     } else {
@@ -4589,8 +4744,8 @@ fn trash_mobile_rows(
                 section,
                 section_header: true,
                 section_title: trash_section_title(section).into(),
-                section_count: format!(
-                    "{} 项",
+                section_count: t!(
+                    "Items: {}",
                     counts
                         .get(section.clamp(0, 2) as usize)
                         .copied()
@@ -4699,19 +4854,23 @@ fn trash_group_rows(
             TrashGroupRow {
                 id: group.directory_id.to_string().into(),
                 title: group.name.into(),
-                detail: format!(
-                    "{location} · {} · 已知大小 {}",
+                detail: t!(
+                    "{location} · {} · Known size {}",
+                    location,
                     if filter.sort == TrashSort::Expiring {
-                        format!("最快 {}", trash_countdown(group.earliest_expires, now).text)
+                        t!(
+                            "Soonest {}",
+                            trash_countdown(group.earliest_expires, now).text
+                        )
                     } else {
-                        format!("最近 {}", relative_time(now, group.latest))
+                        t!("Latest {}", relative_time(now, group.latest))
                     },
                     format_bytes(group.size)
                 )
                 .into(),
-                count: format!("{} 条", group.count).into(),
+                count: t!("Entries: {}", group.count).into(),
                 badge: if group.expired > 0 {
-                    format!("{} 条已过期", group.expired)
+                    t!("Expired entries: {}", group.expired)
                 } else {
                     String::new()
                 }
@@ -4742,19 +4901,19 @@ fn trash_summary(state: &UiState, now: i64) -> String {
             .filter(|entry| entry.deleted_at < since)
             .count()
     });
-    let mut text = format!(
-        "{} 条 · 已知大小 {}",
+    let mut text = t!(
+        "Entries: {} · Known size {}",
         state.trash_pending,
         format_bytes(size)
     );
     if expiring > 0 {
-        text.push_str(&format!(" · {expiring} 项 7 天内到期"));
+        text.push_str(&t!(" · Expiring within 7 days: {expiring}", expiring));
     }
     if expired > 0 {
-        text.push_str(&format!(" · 已过期 {expired}"));
+        text.push_str(&t!(" · {expired} expired", expired));
     }
     if older > 0 {
-        text.push_str(&format!(" · 更早 {older} 条"));
+        text.push_str(&t!(" · {older} older entries", older));
     }
     text
 }
@@ -4792,6 +4951,8 @@ fn reset_trash_state(window: &MainWindow, state: &mut UiState, models: &Models) 
     window.set_trash_detail_reason("".into());
     window.set_trash_detail_meta("".into());
     window.set_trash_detail_badge("".into());
+    window.set_trash_detail_missing(false);
+    window.set_trash_detail_expired(false);
     window.set_trash_detail_countdown("".into());
     window.set_trash_detail_location_open(false);
     window.set_trash_detail_menu_open(false);
@@ -4866,7 +5027,7 @@ fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
             .iter()
             .find(|entry| entry.directory_id == directory_id)
             .map(|entry| entry.directory_name.clone())
-            .unwrap_or_else(|| "目录".to_owned());
+            .unwrap_or_else(|| t!("Folder"));
         let root = state
             .trash
             .iter()
@@ -4889,22 +5050,27 @@ fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
         } else {
             format!("{}/{prefix_label}", root.trim_end_matches('/'))
         };
-        let detail = format!("{total} 条 · {}", format_bytes(group_size));
+        let detail = t!("Entries: {} · {}", total, format_bytes(group_size));
         if group_expiring > 0 || group_expired > 0 {
             let short = match (group_expiring, group_expired) {
-                (0, expired) => format!("{expired} 已过期"),
-                (expiring, 0) => format!("{expiring} 临期"),
-                (expiring, expired) => format!("{expiring} 临期 · {expired} 已过期"),
+                (0, expired) => t!("{expired} expired", expired),
+                (expiring, 0) => t!("{expiring} expiring", expiring),
+                (expiring, expired) => {
+                    t!("{expiring} expiring · {expired} expired", expiring, expired)
+                }
             };
             let mut full = String::new();
             if group_expiring > 0 {
-                full.push_str(&format!("{group_expiring} 项将在 7 天内到期"));
+                full.push_str(&t!(
+                    "Expiring within 7 days: {group_expiring}",
+                    group_expiring
+                ));
             }
             if group_expired > 0 {
                 if !full.is_empty() {
                     full.push('；');
                 }
-                full.push_str(&format!("{group_expired} 项已过期"));
+                full.push_str(&t!("Expired items: {group_expired}", group_expired));
             }
             window.set_trash_warning_short(short.into());
             window.set_trash_warning_full(full.into());
@@ -4997,19 +5163,21 @@ fn refresh_trash_view(window: &MainWindow, state: &UiState, models: &Models) {
         if expired > 0 || expiring > 0 {
             let mut full = String::new();
             if expiring > 0 {
-                full.push_str(&format!("{expiring} 项将在 7 天内到期"));
+                full.push_str(&t!("Expiring within 7 days: {expiring}", expiring));
             }
             if expired > 0 {
                 if !full.is_empty() {
                     full.push('；');
                 }
-                full.push_str(&format!("{expired} 项已过期"));
+                full.push_str(&t!("Expired items: {expired}", expired));
             }
             window.set_trash_warning_short(
                 match (expiring, expired) {
-                    (0, expired) => format!("{expired} 已过期"),
-                    (expiring, 0) => format!("{expiring} 临期"),
-                    (expiring, expired) => format!("{expiring} 临期 · {expired} 已过期"),
+                    (0, expired) => t!("{expired} expired", expired),
+                    (expiring, 0) => t!("{expiring} expiring", expiring),
+                    (expiring, expired) => {
+                        t!("{expiring} expiring · {expired} expired", expiring, expired)
+                    }
                 }
                 .into(),
             );
@@ -5142,7 +5310,7 @@ fn trash_restore_plan(state: &UiState) -> (Vec<i64>, Vec<TrashRestoreRow>, usize
         .iter()
         .map(|entry| TrashRestoreRow {
             title: entry.original.display().to_string().into(),
-            detail: format!("将恢复 · {}", trash_entry_meta(entry)).into(),
+            detail: t!("To restore · {}", trash_entry_meta(entry)).into(),
             skip: false,
         })
         .collect();
@@ -5159,16 +5327,16 @@ fn trash_restore_plan(state: &UiState) -> (Vec<i64>, Vec<TrashRestoreRow>, usize
             continue;
         }
         let reason = match entry.state {
-            TrashStateView::TargetOccupied => "目标已存在",
-            TrashStateView::Missing => "副本缺失",
-            TrashStateView::Expired => "已过期",
-            TrashStateView::Unknown => "状态未校验",
+            TrashStateView::TargetOccupied => t!("Target exists"),
+            TrashStateView::Missing => t!("Copy missing"),
+            TrashStateView::Expired => t!("Expired"),
+            TrashStateView::Unknown => t!("Status not checked"),
             TrashStateView::Restorable => continue,
         };
         skipped += 1;
         rows.push(TrashRestoreRow {
             title: entry.original.display().to_string().into(),
-            detail: format!("跳过 · {reason}").into(),
+            detail: t!("Skip · {reason}", reason).into(),
             skip: true,
         });
     }
@@ -5181,10 +5349,11 @@ fn clear_trash_delete(window: &MainWindow, state: &mut UiState) {
     state.trash_empty_scope = None;
     window.set_trash_delete_open(false);
     window.set_trash_delete_count(0);
-    window.set_trash_delete_title("删除回收站条目？".into());
+    window.set_trash_delete_title(t!("Delete trash items?").into());
     window.set_trash_delete_name("".into());
     window.set_trash_delete_path("".into());
     window.set_trash_delete_countdown("".into());
+    window.set_trash_delete_expired(false);
     window.set_trash_delete_scope("".into());
     window.set_trash_delete_size("".into());
 }
@@ -5208,21 +5377,21 @@ fn open_trash_empty(window: &MainWindow, state: &mut UiState, scope: TrashEmptyS
         TrashEmptyScope::Directory(_) => entries.len(),
     };
     if count == 0 {
-        show_toast(window, state, "回收站已为空", false);
+        show_toast(window, state, t!("Trash is now empty"), false);
         return;
     }
     let loaded = entries.len();
     let size: u64 = entries.iter().map(|entry| entry.size).sum();
     let (title, label) = match scope {
-        TrashEmptyScope::All => ("清空回收站？", "全部目录".to_owned()),
+        TrashEmptyScope::All => (t!("Empty trash?"), t!("All folders")),
         TrashEmptyScope::Directory(directory_id) => {
             let name = state
                 .trash
                 .iter()
                 .find(|entry| entry.directory_id == directory_id)
                 .map(|entry| entry.directory_name.clone())
-                .unwrap_or_else(|| format!("目录 {directory_id}"));
-            ("清空本目录？", name)
+                .unwrap_or_else(|| t!("Folder {directory_id}", directory_id));
+            (t!("Empty this folder?"), name)
         }
     };
     let single = entries
@@ -5258,17 +5427,17 @@ fn confirm_trash_delete(
     let (command, message) = match empty_scope {
         Some(TrashEmptyScope::All) => (
             HostCommand::TrashEmpty { directory_id: None },
-            "正在清空回收站……",
+            t!("Emptying trash…"),
         ),
         Some(TrashEmptyScope::Directory(directory_id)) => (
             HostCommand::TrashEmpty {
                 directory_id: Some(directory_id),
             },
-            "正在清空本目录……",
+            t!("Emptying this folder…"),
         ),
         None if !trash_ids.is_empty() => (
             HostCommand::TrashDelete { trash_ids },
-            "正在删除回收站条目……",
+            t!("Deleting trash items…"),
         ),
         None => return,
     };
@@ -5280,7 +5449,7 @@ fn confirm_trash_delete(
         window.set_status_error(false);
         window.set_status(message.into());
     } else {
-        window.set_status("宿主已停止，无法删除".into());
+        window.set_status(t!("Host stopped; cannot delete").into());
         window.set_status_error(true);
     }
 }
@@ -5330,14 +5499,14 @@ fn confirm_restore_trash(
         window.set_status_error(false);
         window.set_status(
             if count == 1 {
-                "正在恢复回收站条目……".to_owned()
+                t!("Restoring trash items…")
             } else {
-                format!("正在恢复 {count} 项回收站条目……")
+                t!("Restoring trash items: {count}…", count)
             }
             .into(),
         );
     } else {
-        window.set_status("宿主已停止，无法恢复".into());
+        window.set_status(t!("Host stopped; cannot restore").into());
         window.set_status_error(true);
     }
 }
@@ -5403,7 +5572,9 @@ fn switch_tab(
     }
     if state.borrow().syncing || state.borrow().previewing {
         window.set_status_kind(2);
-        window.set_status("同步或检查进行中；完成后再切换页面。".into());
+        window.set_status(
+            t!("Sync or checking is in progress; switch pages after it finishes.").into(),
+        );
         return;
     }
     // 再次点击当前页：回到该页根视图（设备页即设备列表），不重建会话状态。
@@ -5457,6 +5628,7 @@ fn nav_pops_to_root(window: &MainWindow, state: &UiState, index: i32) -> bool {
 /// 预演请求已发出、结果尚未到达：清空旧结果，避免误执行上一轮。
 fn create_preview_placeholder(window: &MainWindow, state: &mut UiState, models: &Models) {
     state.preview = None;
+    state.summary_view = None;
     state.preview_filter = 0;
     models.preview.set_vec(Vec::new());
     models.preview_filters.set_vec(Vec::new());
@@ -5696,6 +5868,60 @@ fn refresh_name_filter_chips(window: &MainWindow, state: &UiState, models: &Mode
 }
 
 /// 刷新所有由宿主事件派生的视图：设备列表、设备详情、公开目录、映射与回收站。
+/// 应用语言偏好并重建所有由 Rust 生成的界面文案；Slint 的 `@tr` 由
+/// `select_bundled_translation` 自动刷新绑定。
+fn apply_ui_locale(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+    preference: LocalePreference,
+) {
+    state.locale_preference = preference;
+    let locale = i18n::resolve(preference, localsync_platform::system_locale().as_deref());
+    i18n::set_locale(locale);
+    if let Err(error) = i18n::apply_slint_locale() {
+        eprintln!("[localsync-ui] 加载界面翻译失败：{error}");
+    }
+    window.set_language_index(preference.index());
+    sync_storage_permission(window);
+    sync_notification_permission(window);
+    refresh_views(window, state, models);
+    refresh_remote_view(window, state, models);
+    refresh_rule_editor_view(window, state, models);
+    if let Some(preview) = &state.preview {
+        let title = preview_title(&preview.view, &state.mappings, &state.trusted);
+        window.set_preview_title(title.into());
+        window.set_preview_mode(mode_label(preview.view.mode).into());
+        window.set_preview_mirror(preview.view.mode == SyncMode::Strict);
+        if window.get_preview_open() {
+            refresh_preview_state(window, state, models);
+        }
+    }
+    if window.get_summary_open()
+        && let Some(summary) = &state.summary_view
+    {
+        window.set_summary_text(summary_text(summary).into());
+        models.summary_stats.set_vec(summary_stats(summary));
+        window.set_summary_title(
+            match summary.terminal {
+                SyncTerminalView::Cancelled => t!("Sync stopped"),
+                _ => t!("Sync complete · {}", terminal_label(summary.terminal)),
+            }
+            .into(),
+        );
+        window.set_summary_subtitle(summary_subtitle(summary).into());
+    }
+    if state.syncing {
+        window.set_status(t!("Syncing…").into());
+    } else if state.previewing {
+        window.set_status(t!("Checking for changes…").into());
+    } else {
+        window.set_status_kind(0);
+        window.set_status_error(false);
+        window.set_status(default_status(state).into());
+    }
+}
+
 fn refresh_views(window: &MainWindow, state: &UiState, models: &Models) {
     models.trusted.set_vec(trusted_rows(state, now_ms()));
     models.trusted_names.set_vec(
@@ -5783,8 +6009,8 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
             .join("  ")
     } else {
         last_addr.clone().map_or_else(
-            || "尚无可用地址".to_owned(),
-            |addr| format!("上次地址：{addr}"),
+            || t!("No available address"),
+            |addr| t!("Last address: {addr}", addr),
         )
     };
     let mapping_count = state
@@ -5921,7 +6147,7 @@ fn update_selected(window: &MainWindow, state: &UiState) {
             .root
             .as_ref()
             .map_or_else(
-                || "未选择本机目录".to_owned(),
+                || t!("No local folder selected"),
                 |root| root.display().to_string(),
             )
             .into(),
@@ -5944,25 +6170,25 @@ fn refresh_can_execute(window: &MainWindow, state: &UiState) {
     window.set_can_execute(executable);
     window.set_can_execute_reason(
         if executable {
-            ""
+            String::new()
         } else if state.syncing {
-            "同步进行中。"
+            t!("Sync is in progress.")
         } else if state
             .conflicts
             .iter()
             .any(|conflict| conflict.choice.is_none())
         {
-            "还有冲突未解决。"
+            t!("Some conflicts are unresolved.")
         } else if state
             .preview
             .as_ref()
             .is_some_and(|preview| preview.executed)
         {
-            "请重新检查变化。"
+            t!("Check for changes again.")
         } else if state.connected_peer.is_none() {
-            "设备未连接。"
+            t!("Device is not connected.")
         } else {
-            "当前不能执行同步。"
+            t!("Cannot run sync right now.")
         }
         .into(),
     );
@@ -5995,7 +6221,7 @@ fn execute_with_choices(
     models: &Models,
 ) -> bool {
     if !can_execute(state) {
-        window.set_status("当前不能同步；请确认连接与冲突选择。".into());
+        window.set_status(t!("Cannot sync now; check the connection and conflict choices.").into());
         window.set_status_error(true);
         return false;
     }
@@ -6017,12 +6243,12 @@ fn execute_with_choices(
         window.set_can_execute(false);
         window.set_summary_open(false);
         window.set_progress(0.0);
-        window.set_progress_label("准备传输……".into());
-        window.set_status("同步中……".into());
+        window.set_progress_label(t!("Preparing transfer…").into());
+        window.set_status(t!("Syncing…").into());
         refresh_views(window, state, models);
         true
     } else {
-        window.set_status("宿主已停止，无法执行".into());
+        window.set_status(t!("Host stopped; cannot run sync").into());
         window.set_status_error(true);
         false
     }
@@ -6043,13 +6269,13 @@ fn open_delete_dialog(
         .iter()
         .find(|mapping| mapping.mapping_id == preview.view.mapping_id);
     let peer = mapping.map_or_else(
-        || "对端".to_owned(),
+        || t!("Remote device"),
         |mapping| peer_label(mapping.peer, &state.trusted),
     );
     let root = mapping
         .and_then(|mapping| mapping.root.as_ref())
         .map_or_else(
-            || "（未选择目录）".to_owned(),
+            || t!("(No folder selected)"),
             |root| root.display().to_string(),
         );
     models.delete_paths.set_vec(
@@ -6125,12 +6351,12 @@ fn request_trash(
         .send(HostCommand::TrashList { mapping_id: None })
     {
         if manual {
-            show_toast(window, state, "正在刷新回收站…", false);
+            show_toast(window, state, t!("Refreshing trash…"), false);
         }
     } else {
         state.trash_refresh_toast = false;
         window.set_status_kind(3);
-        window.set_status("宿主已停止，无法刷新回收站".into());
+        window.set_status(t!("Host stopped; cannot refresh trash").into());
         window.set_status_error(true);
     }
 }
@@ -6142,7 +6368,7 @@ fn preview_commands(
     mode: SyncMode,
     compare: CompareMode,
     root: &str,
-) -> Result<Vec<HostCommand>, &'static str> {
+) -> Result<Vec<HostCommand>, String> {
     let preview = HostCommand::SyncPreview {
         mapping_id,
         mode,
@@ -6153,7 +6379,7 @@ fn preview_commands(
     }
     let root = root.trim();
     if root.is_empty() {
-        return Err("请先选择本机目录。");
+        return Err(t!("Choose a local folder first."));
     }
     Ok(vec![
         HostCommand::AcceptMapping {
@@ -6192,14 +6418,14 @@ fn mapping_folder(mapping: &MappingView) -> String {
         .and_then(|root| root.file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "未选择本机目录".to_owned())
+        .unwrap_or_else(|| t!("No local folder selected"))
 }
 
-fn mapping_role(mapping: &MappingView) -> &'static str {
+fn mapping_role(mapping: &MappingView) -> String {
     if mapping.created_locally {
-        "我共享给对方"
+        t!("I share with remote")
     } else {
-        "对方共享给我"
+        t!("Remote shares with me")
     }
 }
 
@@ -6208,8 +6434,8 @@ fn mapping_meta(mapping: &MappingView) -> String {
 }
 
 fn mapping_tech(mapping: &MappingView) -> String {
-    format!(
-        "本机 代数 {} · 摘要 {} · 对方 代数 {} · 摘要 {}",
+    t!(
+        "Local generation {} · digest {} · Remote generation {} · digest {}",
         mapping.generation,
         mapping.digest.as_deref().unwrap_or("—"),
         mapping.peer_generation,
@@ -6282,9 +6508,9 @@ fn trusted_rows(state: &UiState, now: i64) -> Vec<TrustedRow> {
                 .filter(|mapping| mapping.peer == device.device_id && !mapping.created_locally)
                 .count();
             let summary = if mapping_count == 0 {
-                "还没有共享目录".to_owned()
+                t!("No shared folders yet")
             } else {
-                format!("{mapping_count} 个共享目录")
+                t!("Shared folders: {mapping_count}", mapping_count)
             };
             let title = if connected {
                 state
@@ -6303,37 +6529,37 @@ fn trusted_rows(state: &UiState, now: i64) -> Vec<TrustedRow> {
                 paired: device
                     .paired_at
                     .map_or_else(
-                        || "配对时间未知".to_owned(),
-                        |at| format!("配对：{}", relative_time(now, at)),
+                        || t!("Pairing time unknown"),
+                        |at| t!("Paired: {}", relative_time(now, at)),
                     )
                     .into(),
                 seen: device
                     .last_seen_at
                     .map_or_else(
-                        || "从未连接".to_owned(),
-                        |at| format!("最近连接：{}", relative_time(now, at)),
+                        || t!("Never connected"),
+                        |at| t!("Last connected: {}", relative_time(now, at)),
                     )
                     .into(),
                 addr: device.last_addr.clone().unwrap_or_default().into(),
                 online,
                 connected,
                 state: if connected {
-                    "已连接"
+                    t!("Connected")
                 } else if online {
-                    "在线"
+                    t!("Online")
                 } else {
-                    "离线"
+                    t!("Offline")
                 }
                 .into(),
                 summary: summary.into(),
                 direction: if connected {
                     if state.outbound {
-                        "本机发起"
+                        t!("Local initiated")
                     } else {
-                        "对方发起"
+                        t!("Remote initiated")
                     }
                 } else {
-                    ""
+                    String::new()
                 }
                 .into(),
                 hint: "".into(),
@@ -6368,12 +6594,13 @@ fn device_mapping_rows(
                 .root
                 .as_ref()
                 .map_or_else(
-                    || "未选择本机目录".to_owned(),
+                    || t!("No local folder selected"),
                     |root| root.display().to_string(),
                 )
                 .into(),
             meta: mapping_meta(mapping).into(),
-            state: state_label(mapping).to_owned().into(),
+            state: state_label(mapping).into(),
+            state_tone: if mapping.grant_revoked { 0 } else { 2 },
             tech: mapping_tech(mapping).into(),
             selected: selected == Some(mapping.mapping_id),
             ignored_count: i32::try_from(mapping.ignored_paths.len()).unwrap_or(i32::MAX),
@@ -6504,7 +6731,7 @@ fn remote_tree_rows(
         exact_ignores,
         selection,
         filter,
-        "目录中未找到",
+        &t!("Not found in folder"),
     )
 }
 
@@ -6623,7 +6850,7 @@ fn rule_tree_rows(
         let detail = if entry.rule_only {
             rule_only_detail.to_owned()
         } else if is_dir {
-            format!("{} 项", children.get(&entry.path).map_or(0, Vec::len))
+            t!("Items: {}", children.get(&entry.path).map_or(0, Vec::len))
         } else {
             format_bytes(entry.size)
         };
@@ -6704,7 +6931,7 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
     window.set_remote_has_entries(!remote.entries.is_empty());
     window.set_remote_empty_text(
         if remote.entries.is_empty() {
-            "对方目录为空"
+            t!("Remote folder is empty")
         } else {
             state.remote_filter.empty_text()
         }
@@ -6727,21 +6954,26 @@ fn refresh_remote_view(window: &MainWindow, state: &UiState, models: &Models) {
             String::new()
         } else {
             let ignored = if tree.ignored_count > 0 {
-                format!(" · 已不同步 {} 项", tree.ignored_count)
+                t!(" · Excluded: {}", tree.ignored_count)
             } else {
                 String::new()
             };
-            let summary = format!(
-                "{} 个目录 · {} 个文件 · {}{ignored}",
+            let summary = t!(
+                "Folders: {} · Files: {} · {}{ignored}",
                 tree.dir_count,
                 tree.file_count,
-                format_bytes(tree.total_bytes)
+                format_bytes(tree.total_bytes),
+                ignored
             );
             // 选择数量放进标题汇总，操作栏不再单独占一行文字。
             if selected_count == 0 {
                 summary
             } else {
-                format!("已选 {selected_count} 项 · {summary}")
+                t!(
+                    "{selected_count} selected · {summary}",
+                    selected_count,
+                    summary
+                )
             }
         }
         .into(),
@@ -6794,9 +7026,13 @@ fn request_remote_browse(
     };
 
     let error = if mapping.grant_revoked {
-        Some("授权已撤销；不能再查看对方目录。")
+        Some(t!(
+            "Access revoked; the remote folder can no longer be viewed."
+        ))
     } else if state.connected_peer != Some(mapping.peer) {
-        Some("设备未连接；连接后可查看对方文件结构。")
+        Some(t!(
+            "Device is not connected; connect to view the remote file tree."
+        ))
     } else {
         None
     };
@@ -6829,7 +7065,7 @@ fn request_remote_browse(
         state.pending_remote = None;
         state.remote = Some(RemoteBrowse {
             mapping_id: Some(mapping_id),
-            error: Some("宿主已停止，无法读取对方目录。".to_owned()),
+            error: Some(t!("Host stopped; cannot read the remote folder.")),
             ..RemoteBrowse::default()
         });
     }
@@ -7073,18 +7309,32 @@ fn apply_remote_ignore(
             .unwrap_or_default();
         let message = if ignored {
             if selected_count == 1 {
-                format!("已设为不同步 {label}（仅本机）。可在“已不同步”中恢复。")
+                t!("Excluded {label} locally. Restore it in Excluded.", label)
             } else {
-                format!("已设为不同步 {selected_count} 项（仅本机）。可在“已不同步”中恢复。")
+                t!(
+                    "Excluded locally: {selected_count} item(s). Restore them in Excluded.",
+                    selected_count
+                )
             }
         } else if selected_count == 1 {
-            format!("已恢复 {label} 的同步；下次预演会重新包含。")
+            t!(
+                "Restored sync for {label}; it will return on the next preview.",
+                label
+            )
         } else {
-            format!("已恢复 {selected_count} 项的同步；下次预演会重新包含。")
+            t!(
+                "Sync restored for selected items: {selected_count}; they will return on the next preview.",
+                selected_count
+            )
         };
         show_toast(window, state, &message, false);
     } else {
-        show_toast(window, state, "宿主已停止，规则未保存", true);
+        show_toast(
+            window,
+            state,
+            t!("Host stopped; rules were not saved"),
+            true,
+        );
     }
 }
 
@@ -7157,19 +7407,19 @@ fn rule_editor_sets(state: &UiState, editor: &RuleEditor) -> (IgnoreRules, HashS
     (ignores, exact)
 }
 
-fn rule_editor_missing_hint(mode: RuleEditorMode) -> &'static str {
+fn rule_editor_missing_hint(mode: RuleEditorMode) -> String {
     match mode {
-        RuleEditorMode::ShareScope => "本机目录中未找到",
-        RuleEditorMode::MappingRules => "对方目录中未找到",
+        RuleEditorMode::ShareScope => t!("Not found in local folder"),
+        RuleEditorMode::MappingRules => t!("Not found in remote folder"),
     }
 }
 
-fn rule_editor_empty_text(mode: RuleEditorMode, filter: RemoteFilter) -> &'static str {
+fn rule_editor_empty_text(mode: RuleEditorMode, filter: RemoteFilter) -> String {
     match (mode, filter) {
-        (RuleEditorMode::ShareScope, RemoteFilter::All) => "没有可共享的条目",
-        (RuleEditorMode::ShareScope, RemoteFilter::Ignored) => "没有已不共享的条目",
-        (RuleEditorMode::MappingRules, RemoteFilter::All) => "没有可同步的条目",
-        (RuleEditorMode::MappingRules, RemoteFilter::Ignored) => "没有已不同步的条目",
+        (RuleEditorMode::ShareScope, RemoteFilter::All) => t!("No items available to share"),
+        (RuleEditorMode::ShareScope, RemoteFilter::Ignored) => t!("No not-shared items"),
+        (RuleEditorMode::MappingRules, RemoteFilter::All) => t!("No items available to sync"),
+        (RuleEditorMode::MappingRules, RemoteFilter::Ignored) => t!("No excluded items"),
     }
 }
 
@@ -7187,7 +7437,7 @@ fn rule_editor_selected_paths(
         exact,
         &editor.selection,
         editor.filter,
-        rule_editor_missing_hint(editor.mode),
+        &rule_editor_missing_hint(editor.mode),
     );
     tree.rows
         .iter()
@@ -7215,8 +7465,16 @@ fn refresh_rule_editor_view(window: &MainWindow, state: &UiState, models: &Model
 
     let mode = editor.mode;
     let (filters, action_all, action_restore) = match mode {
-        RuleEditorMode::ShareScope => (vec!["全部", "不共享"], "不共享", "恢复共享"),
-        RuleEditorMode::MappingRules => (vec!["全部", "已不同步"], "不同步", "恢复"),
+        RuleEditorMode::ShareScope => (
+            vec![t!("All"), t!("Don't share")],
+            t!("Don't share"),
+            t!("Restore sharing"),
+        ),
+        RuleEditorMode::MappingRules => (
+            vec![t!("All"), t!("Excluded")],
+            t!("Exclude"),
+            t!("Restore"),
+        ),
     };
     models.rule_editor_filters.set_vec(
         filters
@@ -7231,16 +7489,18 @@ fn refresh_rule_editor_view(window: &MainWindow, state: &UiState, models: &Model
     };
     let action_hint = match (mode, editor.filter) {
         (RuleEditorMode::ShareScope, RemoteFilter::All) => {
-            "不共享选中的文件和文件夹；它们不会出现在对端的共享目录中。"
+            t!(
+                "Stop sharing the selected files and folders; they will disappear from the remote shared folder."
+            )
         }
         (RuleEditorMode::ShareScope, RemoteFilter::Ignored) => {
-            "恢复共享；对端下次检查变化时重新包含这些条目。"
+            t!("Restore sharing; the remote includes these items again on the next check.")
         }
         (RuleEditorMode::MappingRules, RemoteFilter::All) => {
-            "仅在本机不同步这些文件 / 文件夹；不修改对方目录。"
+            t!("Exclude these files / folders locally only; the remote folder is unchanged.")
         }
         (RuleEditorMode::MappingRules, RemoteFilter::Ignored) => {
-            "移除不同步规则；下次预演会重新包含这些条目。"
+            t!("Remove exclusion rules; these items return on the next preview.")
         }
     };
     window.set_rule_editor_open(true);
@@ -7250,8 +7510,8 @@ fn refresh_rule_editor_view(window: &MainWindow, state: &UiState, models: &Model
     });
     window.set_rule_editor_title(
         match mode {
-            RuleEditorMode::ShareScope => "不共享的内容",
-            RuleEditorMode::MappingRules => "不同步的内容",
+            RuleEditorMode::ShareScope => t!("Not shared content"),
+            RuleEditorMode::MappingRules => t!("Excluded content"),
         }
         .into(),
     );
@@ -7296,12 +7556,16 @@ fn refresh_rule_editor_view(window: &MainWindow, state: &UiState, models: &Model
         &exact,
         &editor.selection,
         editor.filter,
-        rule_editor_missing_hint(mode),
+        &rule_editor_missing_hint(mode),
     );
     let selected_count = tree.rows.iter().filter(|row| row.selected).count();
     let selectable_count = tree.rows.iter().filter(|row| row.selectable).count();
     let subtitle = if selected_count > 0 {
-        format!("{base_subtitle} · 已选 {selected_count} 项")
+        t!(
+            "{base_subtitle} · {selected_count} selected",
+            base_subtitle,
+            selected_count
+        )
     } else {
         base_subtitle
     };
@@ -7357,7 +7621,7 @@ fn open_share_scope_editor(
         && let Some(editor) = state.rule_editor.as_mut()
     {
         editor.loading = false;
-        editor.error = Some("宿主已停止，无法读取共享范围".into());
+        editor.error = Some(t!("Host stopped; cannot read share scope"));
         refresh_rule_editor_view(window, state, models);
     }
 }
@@ -7394,10 +7658,12 @@ fn open_mapping_rule_editor(window: &MainWindow, state: &mut UiState, models: &M
         Some(remote) if remote.loading => None,
         Some(remote) => remote.error.clone(),
         None if loading => None,
-        None if state.connected_peer != Some(mapping.peer) => {
-            Some("设备未连接；可先移除已有规则，连接后刷新目录。".to_owned())
-        }
-        None => Some("尚未读取对方目录；连接后可选择要不同步的条目。".to_owned()),
+        None if state.connected_peer != Some(mapping.peer) => Some(t!(
+            "Device is not connected; you can remove existing rules and refresh the folder after connecting."
+        )),
+        None => Some(t!(
+            "Remote folder not loaded yet; connect to choose items to exclude."
+        )),
     };
     let filter = if entries.is_empty() && !mapping.ignored_paths.is_empty() {
         RemoteFilter::Ignored
@@ -7542,7 +7808,7 @@ fn rule_editor_select_all(window: &MainWindow, state: &mut UiState, models: &Mod
             &exact,
             &editor.selection,
             editor.filter,
-            rule_editor_missing_hint(editor.mode),
+            &rule_editor_missing_hint(editor.mode),
         );
         let mut selectable = Vec::new();
         let mut selected_count = 0_usize;
@@ -7620,11 +7886,17 @@ fn send_share_exclusions(
         paths,
         excluded,
     }) {
+        state.pending_status = Some(PendingStatus::UpdateShareScope);
         window.set_status_error(false);
         window.set_status_kind(0);
-        window.set_status("正在更新共享范围……".into());
+        window.set_status(t!("Updating share scope…").into());
     } else {
-        show_toast(window, state, "宿主已停止，共享范围未保存", true);
+        show_toast(
+            window,
+            state,
+            t!("Host stopped; share scope was not saved"),
+            true,
+        );
     }
 }
 
@@ -7738,11 +8010,17 @@ fn apply_rule_editor_selected(
                 paths,
                 ignored: excluded,
             }) {
+                state.pending_status = Some(PendingStatus::UpdateIgnoreRules);
                 window.set_status_error(false);
                 window.set_status_kind(0);
-                window.set_status("正在更新不同步规则……".into());
+                window.set_status(t!("Updating exclusion rules…").into());
             } else {
-                show_toast(window, state, "宿主已停止，规则未保存", true);
+                show_toast(
+                    window,
+                    state,
+                    t!("Host stopped; rules were not saved"),
+                    true,
+                );
             }
         }
     }
@@ -7776,48 +8054,58 @@ fn cancel_share_scope_pending(window: &MainWindow, state: &mut UiState, models: 
 }
 
 /// 目录的状态：未共享 / 已暂停 / 已共享。
-fn directory_state_label(directory: &DirectoryView) -> &'static str {
+fn directory_state_label(directory: &DirectoryView) -> String {
     if !directory.published {
-        "未共享"
+        t!("Not shared")
     } else if directory.paused {
-        "已暂停"
+        t!("Paused")
     } else {
-        "已共享"
+        t!("Shared")
+    }
+}
+
+fn directory_state_tone(directory: &DirectoryView) -> i32 {
+    if !directory.published {
+        0
+    } else if directory.paused {
+        3
+    } else {
+        2
     }
 }
 
 fn directory_role(directory: &DirectoryView) -> String {
     if directory.published && !directory.paused {
         if directory.peer_count == 0 {
-            "尚未共享给任何设备".to_owned()
+            t!("Not shared with any device yet")
         } else {
-            format!("共享给所有已配对设备（{} 台）", directory.peer_count)
+            t!("Shared with all paired devices: {}", directory.peer_count)
         }
     } else if directory.published && directory.paused {
-        "重新开启后沿用原映射".to_owned()
+        t!("Reuses the same mapping when re-enabled")
     } else if directory.mirror_count > 0 {
-        "作为对方目录的本机同步目标".to_owned()
+        t!("Local sync target for a remote folder")
     } else {
-        "仅保存在本机".to_owned()
+        t!("Stored on this device only")
     }
 }
 
 fn directory_meta(directory: &DirectoryView) -> String {
     let mut parts = Vec::new();
     if directory.mapping_count > 0 {
-        parts.push(format!("{} 条映射", directory.mapping_count));
+        parts.push(t!("Mappings: {}", directory.mapping_count));
     }
     if directory.mirror_count > 0 {
-        parts.push(format!("{} 个镜像", directory.mirror_count));
+        parts.push(t!("Mirrors: {}", directory.mirror_count));
     }
     parts.join(" · ")
 }
 
 fn directory_scope_label(directory: &DirectoryView) -> String {
     if directory.excluded_count == 0 {
-        "共享范围 · 全部共享".to_owned()
+        t!("Share scope · All shared")
     } else {
-        format!("共享范围 · 不共享 {} 项", directory.excluded_count)
+        t!("Share scope · {} not shared", directory.excluded_count)
     }
 }
 
@@ -7834,19 +8122,21 @@ fn directory_title(directory: &DirectoryView) -> String {
 }
 
 fn directory_tech(directory: &DirectoryView) -> String {
-    format!(
-        "目录 #{} · {} 条共享映射 · {} 台已配对设备",
-        directory.directory_id, directory.mapping_count, directory.peer_count
+    t!(
+        "Folder #{} · Shared mappings: {} · Paired devices: {}",
+        directory.directory_id,
+        directory.mapping_count,
+        directory.peer_count
     )
 }
 
 fn directory_remove_hint(directory: &DirectoryView) -> String {
     if directory.published && !directory.paused {
-        "先关闭共享".to_owned()
+        t!("Disable sharing first")
     } else if directory.mirror_count > 0 {
-        "正在作为本机目录使用，不能移除".to_owned()
+        t!("In use as a local folder; cannot remove")
     } else if directory.pending_trash > 0 {
-        "回收站还有该目录的条目".to_owned()
+        t!("Trash still has items for this folder")
     } else {
         String::new()
     }
@@ -7868,7 +8158,8 @@ fn directory_rows(directories: &[DirectoryView], selected: Option<i64>) -> Vec<D
             root: directory.root.display().to_string().into(),
             role: directory_role(directory).into(),
             meta: directory_meta(directory).into(),
-            state: directory_state_label(directory).to_owned().into(),
+            state: directory_state_label(directory).into(),
+            state_tone: directory_state_tone(directory),
             tech: directory_tech(directory).into(),
             selected: selected == Some(directory.directory_id),
             shared: directory.published && !directory.paused,
@@ -7895,14 +8186,14 @@ fn directory_option_rows(
             let hint = if current.is_some_and(|mapping| {
                 mapping.accepted && mapping.root.as_deref() == Some(directory.root.as_path())
             }) {
-                "正在使用".to_owned()
+                t!("In use")
             } else if mappings.iter().any(|mapping| {
                 !mapping.created_locally
                     && mapping.accepted
                     && Some(mapping.mapping_id) != current.map(|item| item.mapping_id)
                     && mapping.root.as_deref() == Some(directory.root.as_path())
             }) {
-                "已被使用".to_owned()
+                t!("Already in use")
             } else {
                 String::new()
             };
@@ -7912,7 +8203,8 @@ fn directory_option_rows(
                 root: root.clone().into(),
                 role: directory_role(directory).into(),
                 meta: directory_meta(directory).into(),
-                state: directory_state_label(directory).to_owned().into(),
+                state: directory_state_label(directory).into(),
+                state_tone: directory_state_tone(directory),
                 tech: directory_tech(directory).into(),
                 selected: hint.is_empty() && current_root.trim() == root,
                 shared: directory.published && !directory.paused,
@@ -7989,7 +8281,7 @@ fn preview_group(path: &std::path::Path) -> String {
         .and_then(|parent| parent.components().next())
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .filter(|group| !group.is_empty())
-        .unwrap_or_else(|| "根目录".to_owned())
+        .unwrap_or_else(|| t!("Root folder"))
 }
 
 /// 生成全部差异行；同一目录组的条目排在一起，便于连续阅读。
@@ -8038,12 +8330,12 @@ fn preview_rows(items: &[PreviewItemView], conflicts: &[ConflictState]) -> Vec<P
 
 fn preview_filter_labels(tally: PreviewTally) -> Vec<SharedString> {
     vec![
-        format!("全部 {}", tally.total).into(),
-        format!("待处理 {}", tally.attention()).into(),
-        format!("新增 {}", tally.added).into(),
-        format!("更新 {}", tally.updated).into(),
-        format!("删除 {}", tally.deleted).into(),
-        format!("冲突 {}", tally.conflicts).into(),
+        t!("All {}", tally.total).into(),
+        t!("Pending {}", tally.attention()).into(),
+        t!("Added {}", tally.added).into(),
+        t!("Updated {}", tally.updated).into(),
+        t!("Deleted {}", tally.deleted).into(),
+        t!("Conflicts {}", tally.conflicts).into(),
     ]
 }
 
@@ -8058,7 +8350,7 @@ fn item_detail(item: &PreviewItemView, conflicts: &[ConflictState]) -> String {
             .find(|conflict| conflict.key == item.path_key)
             .and_then(|conflict| conflict.choice)
         {
-            detail.push_str(&format!(" · 已选：{}", conflict_choice_label(choice)));
+            detail.push_str(&t!(" · Chosen: {}", conflict_choice_label(choice)));
         }
         return detail;
     }
@@ -8068,16 +8360,16 @@ fn item_detail(item: &PreviewItemView, conflicts: &[ConflictState]) -> String {
         action_label(item.action)
     );
     if item.kind == Some(EntryKind::Dir) {
-        detail.push_str(" · 目录");
+        detail.push_str(&t!(" · Folder"));
     }
     detail
 }
 
-fn conflict_choice_label(choice: ConflictChoice) -> &'static str {
+fn conflict_choice_label(choice: ConflictChoice) -> String {
     match choice {
-        ConflictChoice::KeepRemote => "保留对方",
-        ConflictChoice::KeepBoth => "两边都留",
-        ConflictChoice::KeepLocal => "保留本地",
+        ConflictChoice::KeepRemote => t!("Keep remote"),
+        ConflictChoice::KeepBoth => t!("Keep both"),
+        ConflictChoice::KeepLocal => t!("Keep local"),
     }
 }
 
@@ -8101,9 +8393,11 @@ fn preview_warning(state: &UiState) -> String {
     }
     let mut warning = String::new();
     if preview.view.compare == CompareMode::NameOnly {
-        warning.push_str("按名称比较已开启：同名同路径视为一致，不校验内容");
+        warning.push_str(&t!("Compare by name is on: same name and path counts as identical without checking contents"));
         if preview.view.mode == SyncMode::Strict {
-            warning.push_str("；镜像模式仍会删除仅本机存在的条目");
+            warning.push_str(&t!(
+                "; mirror mode still deletes items that exist only locally"
+            ));
         }
         warning.push('。');
     }
@@ -8111,8 +8405,8 @@ fn preview_warning(state: &UiState) -> String {
         if !warning.is_empty() {
             warning.push(' ');
         }
-        warning.push_str(&format!(
-            "镜像模式有 {} 项将被删除；同步前会确认删除清单。",
+        warning.push_str(&t!(
+            "Mirror mode deletion count: {}; the deletion list is confirmed before syncing.",
             confirmation.deletions.len()
         ));
     }
@@ -8121,8 +8415,9 @@ fn preview_warning(state: &UiState) -> String {
         if !warning.is_empty() {
             warning.push(' ');
         }
-        warning.push_str(&format!(
-            "有 {unresolved} 个冲突待解决；可以逐项选择，或应用到全部。"
+        warning.push_str(&t!(
+            "Conflicts remaining: {unresolved}; choose per item or apply to all.",
+            unresolved
         ));
     }
     warning
@@ -8137,10 +8432,15 @@ fn preview_status(state: &UiState, tally: PreviewTally) -> Option<String> {
     let actionable = tally.actionable();
     let unresolved = unresolved_conflicts(state);
     if unresolved == 0 {
-        Some(format!("检查完成：{actionable} 项待处理，冲突已全部选择"))
+        Some(t!(
+            "Check complete: pending items: {actionable}; all conflicts chosen",
+            actionable
+        ))
     } else {
-        Some(format!(
-            "检查完成：{actionable} 项待处理，{unresolved} 个冲突待解决"
+        Some(t!(
+            "Check complete: pending items: {actionable}; conflicts remaining: {unresolved}",
+            actionable,
+            unresolved
         ))
     }
 }
@@ -8203,8 +8503,8 @@ fn save_conflict_choices(window: &MainWindow, state: &mut UiState, models: &Mode
 ///
 /// 常规窗口（900×600）下头部必须保持单行：完整分类放在悬停提示里。
 fn preview_detail(view: &SyncPreviewView, tally: PreviewTally) -> String {
-    let mut detail = format!(
-        "新增 {} 项 · 更新 {} 项 · 删除 {} 项（先入回收站） · 冲突 {} 项 · 待定 {} 项 · 碰撞 {} 项 · 保留 {} 项 · 无变化 {} 项",
+    let mut detail = t!(
+        "Added {} · Updated {} · Deleted {} (to Trash first) · Conflicts {} · Pending {} · Collisions {} · Retained {} · Unchanged {}",
         tally.added,
         tally.updated,
         tally.deleted,
@@ -8215,7 +8515,9 @@ fn preview_detail(view: &SyncPreviewView, tally: PreviewTally) -> String {
         view.counts.same
     );
     if view.compare == CompareMode::NameOnly {
-        detail.push_str(" · 按名称比较：同名同路径不校验内容");
+        detail.push_str(&t!(
+            " · Compare by name: same name and path, contents not checked"
+        ));
     }
     detail
 }
@@ -8229,14 +8531,14 @@ fn preview_title(
         .iter()
         .find(|mapping| mapping.mapping_id == view.mapping_id)
         .map_or_else(
-            || format!("共享目录 {}", view.mapping_id.short()),
+            || t!("Shared folder {}", view.mapping_id.short()),
             mapping_folder,
         )
 }
 
 fn summary_text(summary: &SyncSummaryView) -> String {
-    format!(
-        "终局：{}\n拉取 {} 个文件 / {}（续传 {}）\n新建目录 {}\n删除 {} 个文件 / {} 个目录 / {}\n冲突归档 {} · 冲突处理 {} · 待定 {} · 碰撞 {} · 校验差异 {} · 口径 {}",
+    t!(
+        "Result: {}\nPulled {} files / {} (resumed {})\nCreated folders {}\nDeleted {} files / {} folders / {}\nConflict archives {} · Conflicts handled {} · Pending {} · Collisions {} · Verification differences {} · Compare mode {}",
         terminal_label(summary.terminal),
         summary.pulled_files,
         format_bytes(summary.pulled_bytes),
@@ -8255,10 +8557,10 @@ fn summary_text(summary: &SyncSummaryView) -> String {
 }
 
 /// 判等口径的用户面文案。
-fn compare_label(compare: CompareMode) -> &'static str {
+fn compare_label(compare: CompareMode) -> String {
     match compare {
-        CompareMode::Hash => "按内容（哈希）",
-        CompareMode::NameOnly => "按名称（未校验内容）",
+        CompareMode::Hash => t!("By content (hash)"),
+        CompareMode::NameOnly => t!("By name (contents not verified)"),
     }
 }
 
@@ -8267,15 +8569,15 @@ fn peer_label(peer: DeviceId, trusted: &[TrustedDeviceView]) -> String {
         .iter()
         .find(|device| device.device_id == peer)
         .map_or_else(
-            || format!("设备 {}", peer.short()),
+            || t!("Device {}", peer.short()),
             |device| device.name.clone(),
         )
 }
 
-fn mode_label(mode: SyncMode) -> &'static str {
+fn mode_label(mode: SyncMode) -> String {
     match mode {
-        SyncMode::Loose => "合并",
-        SyncMode::Strict => "镜像",
+        SyncMode::Loose => t!("Merge"),
+        SyncMode::Strict => t!("Mirror"),
     }
 }
 
@@ -8294,46 +8596,46 @@ fn mode_from_index(index: i32) -> SyncMode {
     }
 }
 
-fn state_label(mapping: &MappingView) -> &'static str {
+fn state_label(mapping: &MappingView) -> String {
     if mapping.grant_revoked {
-        "已暂停"
+        t!("Paused")
     } else {
         // 对端共享目录是否存在本机目录属于内部状态，界面统一显示为已共享。
-        "已共享"
+        t!("Shared")
     }
 }
 
-fn class_label(class: PreviewClass) -> &'static str {
+fn class_label(class: PreviewClass) -> String {
     match class {
-        PreviewClass::Same => "一致",
-        PreviewClass::RemoteOnly => "对方新增",
-        PreviewClass::LocalOnly => "本机独有",
-        PreviewClass::PathCollision => "同名冲突",
-        PreviewClass::DifferentBoth => "双方都有修改",
-        PreviewClass::LocalChanged => "本机已修改",
-        PreviewClass::RemoteChanged => "对方已更新",
+        PreviewClass::Same => t!("In sync"),
+        PreviewClass::RemoteOnly => t!("Added remotely"),
+        PreviewClass::LocalOnly => t!("Local only"),
+        PreviewClass::PathCollision => t!("Name collision"),
+        PreviewClass::DifferentBoth => t!("Changed on both sides"),
+        PreviewClass::LocalChanged => t!("Changed locally"),
+        PreviewClass::RemoteChanged => t!("Updated remotely"),
     }
 }
 
-fn action_label(action: PreviewAction) -> &'static str {
+fn action_label(action: PreviewAction) -> String {
     match action {
-        PreviewAction::Skip => "跳过",
-        PreviewAction::Pull => "下载到本机",
-        PreviewAction::Trash => "移入回收站",
-        PreviewAction::KeepLocal => "保留本机",
-        PreviewAction::PullOverwrite => "用对方版本替换",
-        PreviewAction::ArchiveAndPull => "归档旧版本后下载",
-        PreviewAction::Conflict => "需要你选择",
-        PreviewAction::MarkPending => "暂不处理",
-        PreviewAction::SkipCollision => "跳过同名冲突",
+        PreviewAction::Skip => t!("Skip"),
+        PreviewAction::Pull => t!("Download locally"),
+        PreviewAction::Trash => t!("Move to Trash"),
+        PreviewAction::KeepLocal => t!("Keep local item"),
+        PreviewAction::PullOverwrite => t!("Replace with remote"),
+        PreviewAction::ArchiveAndPull => t!("Archive old version and download"),
+        PreviewAction::Conflict => t!("Needs your choice"),
+        PreviewAction::MarkPending => t!("Pending"),
+        PreviewAction::SkipCollision => t!("Skip name collision"),
     }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn kind_label(kind: Option<EntryKind>) -> Option<&'static str> {
+fn kind_label(kind: Option<EntryKind>) -> Option<String> {
     match kind {
-        Some(EntryKind::File) => Some("文件"),
-        Some(EntryKind::Dir) => Some("目录"),
+        Some(EntryKind::File) => Some(t!("File")),
+        Some(EntryKind::Dir) => Some(t!("Folder")),
         None => None,
     }
 }
@@ -8341,14 +8643,14 @@ fn kind_label(kind: Option<EntryKind>) -> Option<&'static str> {
 fn size_label(local: Option<u64>, remote: Option<u64>) -> String {
     match (local, remote) {
         (Some(local), Some(remote)) => {
-            format!(
-                "本机 {} → 对方 {}",
+            t!(
+                "Local {} → Remote {}",
                 format_bytes(local),
                 format_bytes(remote)
             )
         }
-        (Some(local), None) => format!("本机 {}", format_bytes(local)),
-        (None, Some(remote)) => format!("对方 {}", format_bytes(remote)),
+        (Some(local), None) => t!("Local {}", format_bytes(local)),
+        (None, Some(remote)) => t!("Remote {}", format_bytes(remote)),
         (None, None) => String::new(),
     }
 }
@@ -8428,13 +8730,13 @@ fn format_code(code: &str) -> String {
 fn relative_time(now: i64, then: i64) -> String {
     let elapsed = now.saturating_sub(then).max(0);
     if elapsed < 60_000 {
-        "刚刚".to_owned()
+        t!("Just now")
     } else if elapsed < 3_600_000 {
-        format!("{} 分钟前", elapsed / 60_000)
+        t!("{} min ago", elapsed / 60_000)
     } else if elapsed < 86_400_000 {
-        format!("{} 小时前", elapsed / 3_600_000)
+        t!("{} h ago", elapsed / 3_600_000)
     } else {
-        format!("{} 天前", elapsed / 86_400_000)
+        t!("{}d ago", elapsed / 86_400_000)
     }
 }
 
@@ -8451,7 +8753,7 @@ fn exact_time(ms: i64) -> String {
         .timestamp_millis_opt(ms)
         .single()
         .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "未知时间".to_owned())
+        .unwrap_or_else(|| t!("Unknown time"))
 }
 
 fn trash_entry_name(entry: &TrashView) -> String {
@@ -8469,46 +8771,48 @@ fn trash_entry_full_path(entry: &TrashView) -> String {
     )
 }
 
-fn trash_state_reason(state: TrashStateView) -> &'static str {
+fn trash_state_reason(state: TrashStateView) -> String {
     match state {
-        TrashStateView::Restorable => "",
-        TrashStateView::TargetOccupied => "原位置已有同名文件",
-        TrashStateView::Missing => "回收站副本缺失",
-        TrashStateView::Expired => "已超过保留期",
-        TrashStateView::Unknown => "状态尚未校验",
+        TrashStateView::Restorable => String::new(),
+        TrashStateView::TargetOccupied => {
+            t!("An item with the same name exists at the original location")
+        }
+        TrashStateView::Missing => t!("Trash copy missing"),
+        TrashStateView::Expired => t!("Past retention"),
+        TrashStateView::Unknown => t!("Status not checked yet"),
     }
 }
 
 /// 条目产生时的映射对端；没有映射的本地条目显示为本机。
 fn trash_source_label(state: &UiState, entry: &TrashView) -> String {
     let Some(mapping_id) = entry.mapping_id else {
-        return "本机".to_owned();
+        return t!("This device");
     };
     state
         .mappings
         .iter()
         .find(|mapping| mapping.mapping_id == mapping_id)
         .map_or_else(
-            || "未知设备".to_owned(),
+            || t!("Unknown device"),
             |mapping| peer_label(mapping.peer, &state.trusted),
         )
 }
 
-fn protection_label(protection: KeyProtectionView) -> &'static str {
+fn protection_label(protection: KeyProtectionView) -> String {
     match protection {
-        KeyProtectionView::Dpapi => "DPAPI",
-        KeyProtectionView::SecretService => "Secret Service",
-        KeyProtectionView::Keystore => "Android Keystore",
-        KeyProtectionView::FilePermissions => "文件权限（0600）",
+        KeyProtectionView::Dpapi => "DPAPI".to_owned(),
+        KeyProtectionView::SecretService => "Secret Service".to_owned(),
+        KeyProtectionView::Keystore => "Android Keystore".to_owned(),
+        KeyProtectionView::FilePermissions => t!("File permissions (0600)"),
     }
 }
 
-fn terminal_label(terminal: SyncTerminalView) -> &'static str {
+fn terminal_label(terminal: SyncTerminalView) -> String {
     match terminal {
-        SyncTerminalView::Consistent => "一致",
-        SyncTerminalView::Pending => "有未决项",
-        SyncTerminalView::Inconsistent => "校验未通过",
-        SyncTerminalView::Cancelled => "已停止",
+        SyncTerminalView::Consistent => t!("In sync"),
+        SyncTerminalView::Pending => t!("Pending items"),
+        SyncTerminalView::Inconsistent => t!("Verification failed"),
+        SyncTerminalView::Cancelled => t!("Stopped"),
     }
 }
 
@@ -8555,6 +8859,14 @@ mod tests {
             )));
     }
 
+    /// 测试默认使用中文（与既有可见文案断言一致）；需要英文的用例显式切换。
+    fn new_test_window() -> MainWindow {
+        i18n::set_locale(i18n::Locale::ZhCn);
+        let window = MainWindow::new().unwrap();
+        let _ = i18n::apply_slint_locale();
+        window
+    }
+
     struct Harness {
         window: MainWindow,
         models: Models,
@@ -8563,7 +8875,7 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
-            let window = MainWindow::new().unwrap();
+            let window = new_test_window();
             let models = Models::new();
             window.set_peers(ModelRc::from(Rc::clone(&models.peers)));
             window.set_pair_requests(ModelRc::from(Rc::clone(&models.pair_requests)));
@@ -9037,7 +9349,7 @@ mod tests {
     #[test]
     fn back_layer_walks_from_innermost_view_outward() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         let state = back_state();
         let peer = DeviceId::from_bytes([0xab; 32]);
         let mapping_id = MappingId::from_bytes([0x03; 16]);
@@ -9064,7 +9376,7 @@ mod tests {
     #[test]
     fn back_layer_skips_navigation_while_sync_or_preview_is_running() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         let state = back_state();
         {
             let mut st = state.borrow_mut();
@@ -9087,7 +9399,7 @@ mod tests {
     #[test]
     fn back_layer_pops_trash_layers_before_leaving_the_tab() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         let state = back_state();
         window.set_tab(3);
         assert_eq!(back_layer(&window, &state.borrow()), BackLayer::Tab);
@@ -9114,7 +9426,7 @@ mod tests {
     #[test]
     fn back_layer_ignores_selection_kept_by_other_tabs() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         let state = back_state();
         let mut st = state.borrow_mut();
         st.selected_device = Some(DeviceId::from_bytes([0xab; 32]));
@@ -9135,7 +9447,7 @@ mod tests {
     #[test]
     fn back_step_invokes_the_action_of_the_innermost_layer() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         show_sized(&window, 900.0, 600.0);
         let calls = wire_back_calls(&window);
         let state = back_state();
@@ -9193,7 +9505,7 @@ mod tests {
     #[test]
     fn request_quit_confirms_while_sync_or_preview_is_running() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         let state = back_state();
         state.borrow_mut().syncing = true;
         request_quit(&window, &state);
@@ -9210,7 +9522,7 @@ mod tests {
     #[test]
     fn title_bar_sync_is_a_no_op_without_native_window() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         sync_title_bar(&window, true);
         sync_title_bar(&window, false);
     }
@@ -9220,7 +9532,7 @@ mod tests {
     #[test]
     fn native_close_confirms_while_sync_or_preview_is_running() {
         init_headless_backend();
-        let window = MainWindow::new().unwrap();
+        let window = new_test_window();
         let state = Rc::new(RefCell::new(UiState::default()));
         wire_close_request(&window, &state);
         show_sized(&window, 900.0, 600.0);
@@ -11058,6 +11370,7 @@ mod tests {
         );
 
         // 操作中的状态提示在列表事件到达后收敛为可读结果。
+        h.state.pending_status = Some(PendingStatus::UpdateNameFilters);
         h.window.set_status("正在更新过滤名称……".into());
         h.apply(HostEvent::NameFilters(vec!["Thumbs.db".to_owned()]));
         assert_eq!(h.models.name_filters.row_count(), 1);
@@ -14616,8 +14929,8 @@ mod tests {
         assert_eq!(action_label(PreviewAction::Conflict), "需要你选择");
         assert_eq!(action_label(PreviewAction::MarkPending), "暂不处理");
         assert_eq!(action_label(PreviewAction::SkipCollision), "跳过同名冲突");
-        assert_eq!(kind_label(Some(EntryKind::File)), Some("文件"));
-        assert_eq!(kind_label(Some(EntryKind::Dir)), Some("目录"));
+        assert_eq!(kind_label(Some(EntryKind::File)).as_deref(), Some("文件"));
+        assert_eq!(kind_label(Some(EntryKind::Dir)).as_deref(), Some("目录"));
         assert_eq!(kind_label(None), None);
     }
 
@@ -14817,6 +15130,7 @@ mod tests {
 
         // 目录事件刷新共享范围计数与状态。
         directory.excluded_count = 1;
+        h.state.pending_status = Some(PendingStatus::UpdateShareScope);
         h.window.set_status("正在更新共享范围……".into());
         h.apply(HostEvent::Directories(vec![directory]));
         assert_eq!(
@@ -15024,5 +15338,82 @@ mod tests {
             "规则编辑面的树列表必须获得可见高度：{}",
             h.window.get_rule_editor_list_height()
         );
+    }
+
+    #[test]
+    fn language_switch_relocalizes_static_and_dynamic_text() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Directories(vec![share(
+            7,
+            "docs",
+            "D:/sync/docs",
+            false,
+            1,
+            1,
+        )]));
+        assert_eq!(h.window.get_status(), "正在搜索同一网络下的设备…");
+        assert_eq!(
+            h.models.directories.row_data(0).unwrap().scope_label,
+            "共享范围 · 全部共享"
+        );
+        assert_eq!(h.window.get_picker_title(), "选择目录");
+
+        apply_ui_locale(&h.window, &mut h.state, &h.models, LocalePreference::En);
+        assert_eq!(i18n::current_locale(), i18n::Locale::En);
+        assert_eq!(h.window.get_language_index(), 2);
+        assert_eq!(
+            h.window.get_status(),
+            "Searching for devices on the same network…"
+        );
+        assert_eq!(
+            h.models.directories.row_data(0).unwrap().scope_label,
+            "Share scope · All shared"
+        );
+        assert_eq!(h.window.get_picker_title(), "Choose folder");
+
+        apply_ui_locale(&h.window, &mut h.state, &h.models, LocalePreference::ZhCn);
+        assert_eq!(i18n::current_locale(), i18n::Locale::ZhCn);
+        assert_eq!(h.window.get_language_index(), 1);
+        assert_eq!(h.window.get_status(), "正在搜索同一网络下的设备…");
+        assert_eq!(
+            h.models.directories.row_data(0).unwrap().scope_label,
+            "共享范围 · 全部共享"
+        );
+        assert_eq!(h.window.get_picker_title(), "选择目录");
+    }
+
+    #[test]
+    fn english_ui_renders_at_mobile_width() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.apply(HostEvent::Directories(vec![share(
+            7,
+            "docs",
+            "D:/sync/docs",
+            false,
+            1,
+            1,
+        )]));
+        apply_ui_locale(&h.window, &mut h.state, &h.models, LocalePreference::En);
+        h.window.set_tab(1);
+        show_sized(&h.window, 360.0, 720.0);
+        let snapshot = h.window.window().take_snapshot().unwrap();
+        assert!(snapshot.width() > 0 && snapshot.height() > 0);
+        assert_eq!(h.window.get_language_index(), 2);
+        assert_eq!(
+            h.window.get_status(),
+            "Searching for devices on the same network…"
+        );
+        assert_eq!(
+            h.models.directories.row_data(0).unwrap().scope_label,
+            "Share scope · All shared"
+        );
+        assert_eq!(h.window.get_picker_title(), "Choose folder");
+        show_sized(&h.window, 960.0, 640.0);
+        let snapshot = h.window.window().take_snapshot().unwrap();
+        assert!(snapshot.width() > 0 && snapshot.height() > 0);
     }
 }

@@ -26,7 +26,7 @@ fn report_startup_error(error: &dyn std::error::Error) {
     {
         let _ = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
-            .set_title("LocalSync 启动失败")
+            .set_title(localsync_ui_app::startup_error_title())
             .set_description(error.to_string())
             .set_buttons(rfd::MessageButtons::Ok)
             .show();

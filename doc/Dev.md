@@ -42,6 +42,7 @@ scripts\package.bat --target android --offline
 - Android 构建需要「Android 构建」一节列出的 SDK / NDK / JDK 环境，产物命名为 `localsync-<版本>-android-arm64-v8a.apk`；Windows 原生组装由 `tools/android/build-apk.ps1` 完成，与 `tools/android/build-apk.sh` 同流程；
 - Windows 的 `*.bat` 只调用系统自带的 `powershell.exe` 执行同目录 `*.ps1`，不查找或依赖 bash；
 - 应用图标以 `crates/ui/assets/icon.svg` 为设计源：桌面窗口图标由 `crates/ui/ui/main.slint` 的 `MainWindow.icon` 直接引用；Windows exe 文件图标由 `assets/app.rc` + `icon.ico` 经 `build.rs` 的 `embed-resource` 嵌入（仅 Windows 主机且目标为 Windows 时执行，交叉构建 Android 等非 Windows 目标不参与链接）；Android 启动器图标在 `crates/ui/android/res`（自适应背景 / 前景 / 单色三层），构建脚本先 `aapt2 compile --dir`，再把编译包作为位置参数传给 `aapt2 link`（`-R` 是 overlay 语义，不能用于普通资源包）；
+- 界面文案多语言：英文是源文与默认回退，简体中文在 `crates/ui/i18n/zh-CN/LC_MESSAGES/localsync-ui.po`；Slint 静态文案用 `@tr(...)`，Rust 文案用 `t!(...)`，`build.rs` 同时生成 Slint 打包翻译与 Rust 静态表。新增文案必须走这两者，并更新 zh-CN 翻译；缺失文案由 `crates/ui/src/i18n.rs` 的目录覆盖测试拦截。只覆盖应用界面，CLI、会话日志与文档不本地化；
 - Windows 桌面入口 `localsync-ui.exe` 在 release 下用 GUI 子系统链接（`crates/ui/src/main.rs` 的 `windows_subsystem` 属性）：双击只打开应用窗口，不附带控制台终端；启动失败（数据目录 / 宿主初始化失败等窗口未创建的错误）用原生对话框提示原因后以失败码退出。debug 构建保留控制台子系统，便于从终端查看日志与 panic；`localsync.exe` 是命令行工具，始终是控制台子系统。
 
 ### 许可合规检查
@@ -169,6 +170,8 @@ Windows 下使用 `scripts\build.bat --target android --release`（或 `scripts\
 | `secret-service` | `platform`（Linux 桌面） | Secret Service 私钥存储；阻塞 API，不引入 tokio；Android / Windows 不编译 |
 | `slint` / `slint-build` | `ui` | GPLv3 UI；精确版本 1.18.1，`default-features = false` + winit + software |
 | `embed-resource` | `ui`（Windows 构建脚本） | 把 `assets/app.rc` 与多尺寸 `icon.ico` 编译进 `localsync-ui.exe`，供资源管理器 / 快捷方式显示应用图标；只影响 Windows 构建 |
+| `sys-locale` | `platform` | 读取当前系统首选语言标签（Windows / Debian / Android）；界面语言协商的唯一系统入口 |
+| `rspolib` | `ui`（构建脚本） | `build.rs` 解析 `crates/ui/i18n/zh-CN/LC_MESSAGES/localsync-ui.po` 生成 Rust 文案表；与 Slint 打包翻译共用同一份 `.po`（Slint 编译器已依赖） |
 | `localsync-testkit` | `engine` / `proto`（dev-only） | T2 夹具；`publish = false`，不进入发布产物 |
 
 **坑位**：`rustls` 默认后端是 `aws-lc-rs`，需要 cmake / nasm，当前环境没有。`quinn` 必须这样接入：

@@ -48,6 +48,8 @@ slint = { workspace = true, features = [
 
 [build-dependencies]
 slint-build.workspace = true
+# 构建期把 zh-CN 的 .po 编译成 Rust 静态文案表；与 Slint 打包翻译共用同一份目录。
+rspolib = "0.1.2"
 
 # Windows exe 的文件图标（资源管理器 / 快捷方式）；仅 Windows 主机、Windows 目标
 # 时由 build.rs 编译，交叉构建 Android 时不参与链接。

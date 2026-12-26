@@ -34,6 +34,7 @@ rustls-pki-types = "1.16.0"
 socket2 = "0.6.5"
 mdns-sd = "0.22.1"
 if-addrs = "0.15.0"
+sys-locale = "0.3.2"
 pico-args = "0.5.0"
 ring = "0.17.14"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }

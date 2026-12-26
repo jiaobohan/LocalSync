@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 localsync-identity = { path = "../identity" }
 localsync-proto = { path = "../proto" }
+sys-locale = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]

@@ -40,6 +40,12 @@ M0–M9 期间的关键决策见「决策节点」；M1 的 UDP 实测结论见�
 
 Debian 私钥保护验收（2026-12-18，Debian 13 x86_64 桌面）：真实桌面 KDE 会话 Secret Service 新身份入钥匙环、重启复用、旧文件迁移与界面保护级别显示通过；无会话总线与无钥匙环服务两条回退路径生成 `0700` 目录 + `0600` 文件、CLI 告警、界面保护级别显示与重启复用通过；无会话总线连接失败回退回归用例 `crates/platform/src/keyring.rs::tests::initial_bus_connection_failure_is_unavailable`。
 
+### M10 界面多语言（自动化完成，真机验收待做）
+
+**退出标准**：简体中文与英文覆盖全部应用界面文案；本机页可切换「跟随系统 / 简体中文 / English」并持久化；英文界面已知宿主说明不夹中文；目录覆盖、语言切换与持久化测试通过；三端真机完成中英文与长文案布局核验。
+
+**自动化证据**：`cargo test -p localsync-ui --offline --lib language_switch`、`cargo test -p localsync-ui --offline --lib i18n`、`cargo test -p localsync-engine --test m7_host --offline ui_locale` 通过（2026-12-26）。真机视觉核验尚未执行，不标记完成。
+
 ## 三、并行轨道
 
 T1 Android 前置验证（2026-12-04）与 T2 测试基建（2026-12-06）已完成：Slint 上真机、中文 IME、通知 / 前台服务、纳秒 mtime、全文件权限、跨进程 inotify、16 KB ELF 对齐通过；双引擎夹具、可控时钟、故障注入、模型对照器与恶意语料保留为持续回归（见 `doc/Testing.md`）。`tools/t1-spike` 为独立 workspace，不参与主门禁。
@@ -68,6 +74,7 @@ v0.1 只作为引擎完成标记，不对外发布。M7 首轮验收必须用真
 | Debian 私钥保护 | **Secret Service**，无钥匙环时回退 `0600` + 告警（2026-12-04） | 私钥静态保护 |
 | Android 打包链 | 不走 Gradle：`cargo-ndk` 出 `.so`，build-tools 直接组 APK，胶水用 Java（2026-12-13） | 构建链与胶水实现语言 |
 | 0-RTT early data | v1 不启用；局域网 RTT < 1 ms，先做会话恢复（PSK）（2026-12-04） | 握手轮次 |
+| 界面多语言 | 英文为源文与默认回退，简体中文由 `zh-CN` PO 提供；仅应用界面，本机页可切换并持久化（2026-12-26） | UI 文案、`settings.ui_locale`、依赖 `sys-locale` / `rspolib` |
 
 ## 六、风险与缓冲
 

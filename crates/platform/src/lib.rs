@@ -163,3 +163,11 @@ pub fn default_data_dir() -> Result<PathBuf> {
         Err(PlatformError::UnsupportedOs)
     }
 }
+
+/// 当前系统首选语言标签（BCP 47，例如 `zh-CN`、`en-US`）。
+///
+/// 平台差异集中在这里：业务层只拿标签做语言协商，不直接调用系统 API。
+#[must_use]
+pub fn system_locale() -> Option<String> {
+    sys_locale::get_locale()
+}

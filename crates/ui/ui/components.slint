@@ -713,7 +713,7 @@ export component Notice inherits Rectangle {
 
         if root.dismissible : IconButton {
             icon: "close";
-            label: "关闭提示";
+            label: @tr("Dismiss notice");
             clicked => { root.dismissed(); }
         }
     }
@@ -942,7 +942,7 @@ export component SelectBox inherits Rectangle {
     forward-focus: focus;
 
     accessible-role: checkbox;
-    accessible-label: root.indeterminate ? root.label + "，部分选中" : root.label;
+    accessible-label: root.indeterminate ? @tr("{0}, partially selected", root.label) : root.label;
     accessible-enabled: root.enabled;
     accessible-checked: root.checked;
     accessible-action-default => { if (root.enabled) { root.toggled(); } }
@@ -1219,7 +1219,7 @@ export component DialogShell inherits Rectangle {
     in property <string> title-action-label: "";
     in property <length> panel-height: 460px;
     in property <string> confirm-text;
-    in property <string> cancel-text: "取消";
+    in property <string> cancel-text: @tr("Cancel");
     in property <bool> confirm-enabled: true;
     callback cancel;
     callback confirm;

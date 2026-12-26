@@ -112,7 +112,15 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 
 线缆语料覆盖：绝对路径、`..`、空段、`.` 段、反斜杠、尾随分隔符、控制字符、NUL、文件缺哈希、目录带 `size`、单块 513 条、尾部多余字节、截断帧、声明长度超上限。
 
-## 六、模型对照器
+## 六、界面多语言回归
+
+- 目录覆盖：`crates/ui/src/i18n.rs::tests::zh_cn_catalog_covers_every_ui_message` 扫描 Slint `@tr` 与 Rust `t!` 用到的全部文案，断言 `zh-CN` 译文存在且占位符数量一致；
+- 语言协商：`crates/ui/src/i18n.rs::tests::locale_tags_are_normalized` 与 `preference_overrides_system_locale` 覆盖系统标签规范化、偏好覆盖与不支持语言回退英文；
+- 界面切换：`crates/ui/src/lib.rs::tests::language_switch_relocalizes_static_and_dynamic_text` 断言 Slint 静态文案、Rust 动态文案与语言分段下标同步刷新；
+- 持久化：`crates/engine/tests/m7_host.rs::ui_locale_setting_round_trips_through_host` 覆盖保存后重启恢复；清理应用数据后 `UiLocale` 回到 `None`（跟随系统）；
+- 英文界面验收补充真机视觉项：英文长文案在最小窗口与移动端不重叠 / 截断，切换语言后当前页可见文案同步变化。
+
+## 七、模型对照器
 
 `testkit::model` 是测试专用参考实现：
 

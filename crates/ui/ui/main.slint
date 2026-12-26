@@ -50,6 +50,7 @@ export struct MappingRow {
     root: string,
     meta: string,
     state: string,
+    state-tone: int,
     tech: string,
     selected: bool,
     ignored-count: int,
@@ -62,6 +63,7 @@ export struct DirectoryRow {
     role: string,
     meta: string,
     state: string,
+    state-tone: int,
     tech: string,
     selected: bool,
     shared: bool,
@@ -188,7 +190,7 @@ component WarningPill inherits Rectangle {
     forward-focus: focus;
 
     accessible-role: button;
-    accessible-label: root.expanded ? "收起预警详情" : "展开预警详情";
+    accessible-label: root.expanded ? @tr("Hide warning details") : @tr("Show warning details");
     accessible-action-default => { root.clicked(); }
 
     measure := Text {
@@ -348,7 +350,7 @@ component TrashPullHandle inherits Rectangle {
         width: 100%;
         height: 100%;
         visible: root.pulling;
-        text: root.pull >= 36px ? "松开刷新" : "下拉刷新";
+        text: root.pull >= 36px ? @tr("Release to refresh") : @tr("Pull to refresh");
         font-size: Theme.font-meta;
         color: Theme.text-secondary;
         horizontal-alignment: center;
@@ -417,7 +419,7 @@ component TrashWarningBar inherits Rectangle {
             Text {
                 width: 100%;
                 height: 100%;
-                text: "只看临期";
+                text: @tr("Expiring only");
                 font-size: Theme.font-meta;
                 font-weight: 600;
                 color: Theme.warning;
@@ -429,14 +431,14 @@ component TrashWarningBar inherits Rectangle {
                 height: 100%;
                 mouse-cursor: pointer;
                 accessible-role: button;
-                accessible-label: "只看临期";
+                accessible-label: @tr("Expiring only");
                 accessible-action-default => { root.action(); }
                 clicked => { root.action(); }
             }
         }
         IconButton {
             icon: "close";
-            label: "关闭临期提示";
+            label: @tr("Dismiss expiry notice");
             size: 28px;
             clicked => { root.dismissed(); }
         }
@@ -493,7 +495,7 @@ component TrashMobileRow inherits Rectangle {
         x: root.offset < 0px ? parent.width - self.width - 18px : 18px;
         y: (parent.height - self.height) / 2;
         width: 52px;
-        text: root.offset < 0px ? "恢复" : root.offset > 0px ? "删除" : "";
+        text: root.offset < 0px ? @tr("Restore") : root.offset > 0px ? @tr("Delete") : "";
         font-size: Theme.font-small;
         font-weight: 600;
         color: root.offset < 0px ? Theme.success : Theme.danger;
@@ -538,7 +540,7 @@ component TrashMobileRow inherits Rectangle {
                     checked: root.entry.selected;
                     enabled: root.enabled && root.entry.selectable;
                     label: root.entry.title;
-                    tooltip: root.entry.selectable ? "" : "当前不可恢复；原因见行内状态。";
+                    tooltip: root.entry.selectable ? "" : @tr("Not restorable; see the inline status.");
                     toggled => { root.toggle-select(root.entry.id); }
                 }
                 if !root.selection-mode : Icon {
@@ -753,8 +755,12 @@ component SelfDetails inherits VerticalBox {
     // Android 全文件权限与通知权限：桌面恒为 false，不渲染这两行。
     in property <bool> show-storage;
     in property <string> storage-permission;
+    in property <bool> storage-granted;
     in property <bool> show-notifications;
     in property <string> notification-permission;
+    in property <bool> notification-granted;
+    in property <int> language-index;
+    callback language-changed(index: int);
 
     callback edit-name();
     callback grant-storage();
@@ -766,7 +772,7 @@ component SelfDetails inherits VerticalBox {
 
     if !root.compact : HorizontalBox {
         spacing: Theme.space-2;
-        FieldLabel { text: "设备名"; width: 76px; vertical-alignment: center; }
+        FieldLabel { text: @tr("Device name"); width: 76px; vertical-alignment: center; }
         Text {
             text: root.name;
             font-size: Theme.font-small;
@@ -776,10 +782,10 @@ component SelfDetails inherits VerticalBox {
             overflow: elide;
         }
         AppButton {
-            text: "修改";
+            text: @tr("Edit");
             small: true;
             min-control-width: 64px;
-            accessible-label: "修改本机设备名";
+            accessible-label: @tr("Edit this device's name");
             clicked => { root.edit-name(); }
         }
     }
@@ -788,7 +794,7 @@ component SelfDetails inherits VerticalBox {
         spacing: Theme.space-2xs;
         HorizontalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: "设备名"; width: 76px; vertical-alignment: center; }
+            FieldLabel { text: @tr("Device name"); width: 76px; vertical-alignment: center; }
             Text {
                 text: root.name;
                 font-size: Theme.font-small;
@@ -798,10 +804,10 @@ component SelfDetails inherits VerticalBox {
                 overflow: elide;
             }
             AppButton {
-                text: "修改";
+                text: @tr("Edit");
                 small: true;
                 min-control-width: 64px;
-                accessible-label: "修改本机设备名";
+                accessible-label: @tr("Edit this device's name");
                 clicked => { root.edit-name(); }
             }
         }
@@ -809,7 +815,7 @@ component SelfDetails inherits VerticalBox {
 
     HorizontalBox {
         spacing: Theme.space-2;
-        FieldLabel { text: "设备 ID"; width: 76px; vertical-alignment: center; }
+        FieldLabel { text: @tr("Device ID"); width: 76px; vertical-alignment: center; }
         Text {
             text: root.device-id;
             font-size: Theme.font-small;
@@ -827,7 +833,7 @@ component SelfDetails inherits VerticalBox {
 
     HorizontalBox {
         spacing: Theme.space-2;
-        FieldLabel { text: "监听地址"; width: 76px; vertical-alignment: center; }
+        FieldLabel { text: @tr("Listen address"); width: 76px; vertical-alignment: center; }
         Text {
             text: root.listen;
             font-size: Theme.font-small;
@@ -840,7 +846,7 @@ component SelfDetails inherits VerticalBox {
 
     HorizontalBox {
         spacing: Theme.space-2;
-        FieldLabel { text: "私钥保护"; width: 76px; vertical-alignment: center; }
+        FieldLabel { text: @tr("Key protection"); width: 76px; vertical-alignment: center; }
         Text {
             text: root.protection;
             font-size: Theme.font-small;
@@ -854,20 +860,20 @@ component SelfDetails inherits VerticalBox {
     // 共享存储是只读源：没有全文件权限时只能看内部目录，所以在授权前主动提示。
     if root.show-storage : HorizontalBox {
         spacing: Theme.space-2;
-        FieldLabel { text: "存储权限"; width: 76px; vertical-alignment: center; }
+        FieldLabel { text: @tr("Storage access"); width: 76px; vertical-alignment: center; }
         Text {
             text: root.storage-permission;
             font-size: Theme.font-small;
-            color: root.storage-permission == "已授权" ? Theme.success : Theme.warning;
+            color: root.storage-granted ? Theme.success : Theme.warning;
             horizontal-stretch: 1;
             vertical-alignment: center;
             overflow: elide;
         }
-        if root.storage-permission != "已授权" : AppButton {
-            text: "授权";
+        if !root.storage-granted : AppButton {
+            text: @tr("Grant");
             small: true;
             min-control-width: 64px;
-            accessible-label: "打开系统存储权限设置";
+            accessible-label: @tr("Open storage access settings");
             clicked => { root.grant-storage(); }
         }
     }
@@ -875,21 +881,31 @@ component SelfDetails inherits VerticalBox {
     // 同步期的进度通知需要通知权限；被系统关掉时给一个入口，而不是静默没有通知。
     if root.show-notifications : HorizontalBox {
         spacing: Theme.space-2;
-        FieldLabel { text: "通知权限"; width: 76px; vertical-alignment: center; }
+        FieldLabel { text: @tr("Notifications"); width: 76px; vertical-alignment: center; }
         Text {
             text: root.notification-permission;
             font-size: Theme.font-small;
-            color: root.notification-permission == "已授权" ? Theme.success : Theme.warning;
+            color: root.notification-granted ? Theme.success : Theme.warning;
             horizontal-stretch: 1;
             vertical-alignment: center;
             overflow: elide;
         }
-        if root.notification-permission != "已授权" : AppButton {
-            text: "授权";
+        if !root.notification-granted : AppButton {
+            text: @tr("Grant");
             small: true;
             min-control-width: 64px;
-            accessible-label: "申请通知权限";
+            accessible-label: @tr("Allow notifications");
             clicked => { root.grant-notifications(); }
+        }
+    }
+
+    HorizontalBox {
+        spacing: Theme.space-2;
+        FieldLabel { text: @tr("Language"); width: 76px; vertical-alignment: center; }
+        Segmented {
+            options: [@tr("Follow system"), "简体中文", "English"];
+            current-index: root.language-index;
+            changed(index) => { root.language-changed(index); }
         }
     }
 
@@ -908,20 +924,20 @@ component SelfDetails inherits VerticalBox {
 
             Rectangle { horizontal-stretch: 1; }
             AppButton {
-                text: "导出日志";
+                text: @tr("Export logs");
                 small: true;
                 min-control-width: 80px;
-                accessible-label: "导出最近的会话日志";
+                accessible-label: @tr("Export recent session logs");
                 clicked => { root.export-logs(); }
             }
             AppButton {
-                text: "清除数据";
+                text: @tr("Clear data");
                 small: true;
                 danger: true;
                 min-control-width: 76px;
                 enabled: root.clear-enabled;
-                accessible-label: "清除应用数据";
-                tooltip: "清空设备、目录与回收站记录；不会删除目录内容";
+                accessible-label: @tr("Clear app data");
+                tooltip: @tr("Clears devices, folders, and trash records; folder contents are not deleted");
                 clicked => { root.clear-data(); }
             }
         }
@@ -960,9 +976,9 @@ component Sidebar inherits Rectangle {
     background: Theme.surface;
 
     property <brush> session-dot: root.connected ? Theme.success : root.connecting ? Theme.warning : Theme.text-muted;
-    property <string> session-title: root.connected ? "已连接 " + root.connected-name
-        : root.connecting ? "正在连接…"
-        : "未连接";
+    property <string> session-title: root.connected ? @tr("Connected {0}", root.connected-name)
+        : root.connecting ? @tr("Connecting…")
+        : @tr("Not connected");
 
     Rectangle {
         x: parent.width - 1px;
@@ -1007,7 +1023,7 @@ component Sidebar inherits Rectangle {
                     color: Theme.text;
                 }
                 Text {
-                    text: "局域网点对点同步";
+                    text: @tr("Peer-to-peer LAN sync");
                     font-size: Theme.font-caption;
                     color: Theme.text-muted;
                 }
@@ -1018,18 +1034,18 @@ component Sidebar inherits Rectangle {
 
         // ---- 页面入口 ------------------------------------------------
         device-nav := SideNavItem {
-            text: "设备";
+            text: @tr("Devices");
             icon-name: "device";
             selected: root.tab == 0;
             collapsed: root.collapsed;
-            badge: root.pair-request-count > 0 ? "请求 \{root.pair-request-count}"
+            badge: root.pair-request-count > 0 ? @tr("Requests: {0}", root.pair-request-count)
                 : "\{root.device-count}";
             badge-tone: root.pair-request-count > 0 ? 3 : 0;
             clicked => { root.switch-tab(0); }
             navigate(delta) => { root.switch-tab(root.step(delta)); }
         }
         SideNavItem {
-            text: "本机";
+            text: @tr("This device");
             icon-name: "folder";
             selected: root.tab == 1;
             collapsed: root.collapsed;
@@ -1038,7 +1054,7 @@ component Sidebar inherits Rectangle {
             navigate(delta) => { root.switch-tab(root.step(delta)); }
         }
         SideNavItem {
-            text: "回收站";
+            text: @tr("Trash");
             icon-name: "trash";
             selected: root.tab == 3;
             collapsed: root.collapsed;
@@ -1141,7 +1157,7 @@ component Sidebar inherits Rectangle {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     AppButton {
-                        text: "断开";
+                        text: @tr("Disconnect");
                         small: true;
                         ghost: true;
                         enabled: !root.syncing;
@@ -1164,7 +1180,7 @@ component Sidebar inherits Rectangle {
                 alignment: center;
                 spacing: 0px;
                 Text {
-                    text: "本机";
+                    text: @tr("This device");
                     font-size: Theme.font-caption;
                     color: Theme.text-muted;
                 }
@@ -1185,7 +1201,7 @@ component Sidebar inherits Rectangle {
                 }
             }
             AppButton {
-                text: "退出";
+                text: @tr("Quit");
                 small: true;
                 ghost: true;
                 clicked => { root.request-quit(); }
@@ -1193,7 +1209,7 @@ component Sidebar inherits Rectangle {
         }
 
         if root.collapsed : AppButton {
-            text: "退出";
+            text: @tr("Quit");
             small: true;
             ghost: true;
             clicked => { root.request-quit(); }
@@ -1213,7 +1229,7 @@ component PairRequestBar inherits Rectangle {
     forward-focus: focus;
 
     accessible-role: button;
-    accessible-label: "有 \{root.count} 个配对请求，打开添加设备核对短码";
+    accessible-label: @tr("Pair requests: {0}. Open Add device to compare codes.", root.count);
     accessible-action-default => { root.open(); }
 
     states [
@@ -1237,7 +1253,7 @@ component PairRequestBar inherits Rectangle {
             color: Theme.warning;
         }
         Text {
-            text: "配对请求";
+            text: @tr("Pair requests");
             font-size: Theme.font-small;
             font-weight: 600;
             color: Theme.text;
@@ -1390,7 +1406,7 @@ component FilterChip inherits Rectangle {
             }
 
             accessible-role: button;
-            accessible-label: "移除过滤名称 " + root.name;
+            accessible-label: @tr("Remove filter {0}", root.name);
             accessible-enabled: root.enabled;
             accessible-action-default => { if (root.enabled) { root.removed(); } }
 
@@ -1421,7 +1437,7 @@ component AddFilterChip inherits Rectangle {
     forward-focus: focus;
 
     accessible-role: button;
-    accessible-label: "添加过滤名称";
+    accessible-label: @tr("Add filter name");
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
@@ -1461,7 +1477,7 @@ component AddFilterChip inherits Rectangle {
             color: touch.has-hover && root.enabled ? Theme.accent : Theme.text-secondary;
         }
         Text {
-            text: "添加";
+            text: @tr("Add");
             font-size: Theme.font-caption;
             color: touch.has-hover && root.enabled ? Theme.accent : Theme.text-secondary;
             vertical-alignment: center;
@@ -1524,8 +1540,8 @@ component FilterInputChip inherits Rectangle {
         width: root.width;
         height: root.height;
         text <=> root.text;
-        placeholder-text: "文件名";
-        accessible-label: "要忽略的文件名";
+        placeholder-text: @tr("File name");
+        accessible-label: @tr("File name to ignore");
         enabled: root.enabled;
         font-size: Theme.font-caption;
         init => {
@@ -1565,7 +1581,7 @@ export component MainWindow inherits Window {
     in property <string> listen: "—";
     in property <string> protection: "—";
     in property <int> mapping-count: 0;
-    in property <string> status: "正在启动……";
+    in property <string> status: @tr("Starting…");
     in property <bool> status-error: false;
     in property <int> status-kind: 0;
     in property <bool> connected: false;
@@ -1644,7 +1660,7 @@ export component MainWindow inherits Window {
     in property <bool> remote-loading: false;
     in property <string> remote-error: "";
     in property <string> remote-summary: "";
-    in property <string> remote-empty-text: "对方目录为空";
+    in property <string> remote-empty-text: @tr("Remote folder is empty");
     in property <bool> remote-has-entries: false;
     // 0 = 全部（不含已忽略），1 = 已忽略。
     in property <int> remote-filter: 0;
@@ -1664,7 +1680,7 @@ export component MainWindow inherits Window {
     in property <bool> rule-editor-loading: false;
     in property <string> rule-editor-error: "";
     in property <int> rule-editor-filter: 0;
-    in property <string> rule-editor-action-text: "不共享";
+    in property <string> rule-editor-action-text: @tr("Don't share");
     in property <string> rule-editor-action-hint: "";
     in property <string> rule-editor-empty-text: "";
     in property <bool> rule-editor-has-entries: false;
@@ -1701,6 +1717,7 @@ export component MainWindow inherits Window {
     in property <bool> preview-open: false;
     in property <string> preview-title: "";
     in property <string> preview-mode: "";
+    in property <bool> preview-mirror: false;
     in property <string> preview-counts: "";
     in property <string> preview-counts-detail: "";
     in property <string> preview-warning: "";
@@ -1833,6 +1850,8 @@ export component MainWindow inherits Window {
     in property <string> trash-detail-meta: "";
     in property <string> trash-detail-badge: "";
     in property <int> trash-detail-badge-tone: 0;
+    in property <bool> trash-detail-missing: false;
+    in property <bool> trash-detail-expired: false;
     in property <string> trash-detail-countdown: "";
     in property <int> trash-detail-countdown-tone: 0;
     in property <bool> trash-detail-selectable: true;
@@ -1841,10 +1860,11 @@ export component MainWindow inherits Window {
     in-out property <bool> trash-detail-menu-open: false;
     in property <bool> trash-delete-open: false;
     in property <int> trash-delete-count: 0;
-    in property <string> trash-delete-title: "删除回收站条目？";
+    in property <string> trash-delete-title: @tr("Delete trash items?");
     in property <string> trash-delete-name: "";
     in property <string> trash-delete-path: "";
     in property <string> trash-delete-countdown: "";
+    in property <bool> trash-delete-expired: false;
     // 清空回收站的作用范围（全部目录 / 当前目录）；单项删除时为空。
     in property <string> trash-delete-scope: "";
     in property <string> trash-delete-size: "";
@@ -1867,15 +1887,15 @@ export component MainWindow inherits Window {
     in-out property <string> mapping-root: "";
     in-out property <string> mapping-name: "";
     in-out property <bool> add-shared: false;
-    property <string> dialog-confirm-label: root.dialog == "create" ? "添加"
-        : root.dialog == "change-root" || root.dialog == "change-share" ? "保存"
-        : root.dialog == "pick-root" ? "确定"
-        : root.dialog == "remove-directory" ? "移除"
-        : root.dialog == "rename-device" ? "保存"
-        : root.dialog == "delete" ? "删除"
-        : root.dialog == "revoke" ? "撤销授权"
-        : root.dialog == "clear-data" ? "清理"
-        : "确定";
+    property <string> dialog-confirm-label: root.dialog == "create" ? @tr("Add")
+        : root.dialog == "change-root" || root.dialog == "change-share" ? @tr("Save")
+        : root.dialog == "pick-root" ? @tr("OK")
+        : root.dialog == "remove-directory" ? @tr("Remove")
+        : root.dialog == "rename-device" ? @tr("Save")
+        : root.dialog == "delete" ? @tr("Delete")
+        : root.dialog == "revoke" ? @tr("Revoke access")
+        : root.dialog == "clear-data" ? @tr("Clear all")
+        : @tr("OK");
     property <bool> dialog-confirm-enabled: !root.dialog-busy
         && (root.dialog == "rename-device"
             ? root.device-name-input != ""
@@ -1886,7 +1906,7 @@ export component MainWindow inherits Window {
 
     // 配对。
     in property <bool> pairing: false;
-    in property <string> pair-title: "配对新设备";
+    in property <string> pair-title: @tr("Pair a new device");
     in property <string> pair-code: "";
     in property <string> pair-hint: "";
     in property <bool> pair-busy: false;
@@ -1894,7 +1914,7 @@ export component MainWindow inherits Window {
 
     // 目录选择器（Android / 测试后端走内置浏览器；桌面走系统对话框）。
     in property <bool> picker-open: false;
-    in property <string> picker-title: "选择目录";
+    in property <string> picker-title: @tr("Choose folder");
     in property <string> picker-path: "";
     in property <string> picker-error: "";
     in property <[DirRow]> picker-entries;
@@ -1903,10 +1923,14 @@ export component MainWindow inherits Window {
 
     // Android 全文件权限与通知权限：非 Android 恒为「不适用」，不显示入口。
     in property <bool> show-storage-permission: false;
-    in property <string> storage-permission: "已授权";
+    in property <string> storage-permission: @tr("Granted");
+    in property <bool> storage-granted: false;
     in property <bool> show-notification-permission: false;
-    in property <string> notification-permission: "已授权";
+    in property <string> notification-permission: @tr("Granted");
+    in property <bool> notification-granted: false;
+    in property <int> language-index: 0;
 
+    callback language-changed(index: int);
     callback edit-device-name();
     callback export-logs();
     callback request-storage-permission();
@@ -2142,20 +2166,20 @@ export component MainWindow inherits Window {
                         changed height => { root.device-content-height = self.height; }
 
                         PageHeader {
-                            title: "设备";
+                            title: @tr("Devices");
                             large: root.mobile;
-                            action-text: "添加设备";
+                            action-text: @tr("Add device");
                             action-primary: root.trusted.length == 0;
                             action-enabled: !root.syncing && !root.previewing;
                             action => { root.discovery-open = true; }
 
                             Badge {
-                                text: root.connected ? "已连接" : root.trusted.length > 0 ? "未连接" : "开始使用";
+                                text: root.connected ? @tr("Connected") : root.trusted.length > 0 ? @tr("Not connected") : @tr("Get started");
                                 tone: root.connected ? 2 : root.trusted.length > 0 ? 0 : 1;
                                 cross-axis-self-alignment: center;
                             }
                             if root.mobile && root.connected : AppButton {
-                                text: "断开";
+                                text: @tr("Disconnect");
                                 small: true;
                                 ghost: true;
                                 enabled: !root.syncing;
@@ -2170,13 +2194,13 @@ export component MainWindow inherits Window {
                             spacing: Theme.space-2;
                             StatChip {
                                 value: "\{root.trusted.length}";
-                                label: "已配对设备";
+                                label: @tr("Paired devices");
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                             }
                             StatChip {
                                 value: "\{root.mapping-count}";
-                                label: "共享目录";
+                                label: @tr("Shared folders");
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                             }
@@ -2186,7 +2210,7 @@ export component MainWindow inherits Window {
                             vertical-stretch: 0;
                             spacing: Theme.space-2;
                             Text {
-                                text: "我的设备";
+                                text: @tr("My devices");
                                 font-size: Theme.font-title;
                                 font-weight: 600;
                                 color: Theme.text;
@@ -2199,7 +2223,7 @@ export component MainWindow inherits Window {
                         if root.trusted.length == 0 : EmptyState {
                             vertical-stretch: 1;
                             icon-name: "device";
-                            title: "还没有配对设备";
+                            title: @tr("No paired devices yet");
                         }
 
                         // 持久设备列表：离线也保留，已连接卡片直接承担“当前会话”的角色。
@@ -2279,8 +2303,8 @@ export component MainWindow inherits Window {
                                             }
                                             if !root.short : Text {
                                                 text: device.connected
-                                                    ? (root.compact ? "点击查看共享目录" : device.direction + " · 打开查看共享目录")
-                                                    : device.online ? "在同一网络下，可直接连接" : device.seen;
+                                                    ? (root.compact ? @tr("Open shared folders") : @tr("{0} · Open shared folders", device.direction))
+                                                    : device.online ? @tr("On the same network, connect directly") : device.seen;
                                                 font-size: Theme.font-caption;
                                                 color: device.connected ? Theme.accent : Theme.text-muted;
                                                 overflow: elide;
@@ -2329,7 +2353,7 @@ export component MainWindow inherits Window {
                             vertical-stretch: 0;
                             spacing: Theme.space-2;
                             AppButton {
-                                text: "‹ 设备";
+                                text: @tr("‹ Devices");
                                 small: true;
                                 ghost: true;
                                 enabled: !root.previewing && !root.syncing;
@@ -2344,7 +2368,7 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                                 }
                             Badge {
-                                text: root.peer-connected ? "已连接" : root.peer-online ? "在线" : "离线";
+                                text: root.peer-connected ? @tr("Connected") : root.peer-online ? @tr("Online") : @tr("Offline");
                                 tone: root.peer-connected ? 2 : root.peer-online ? 1 : 0;
                             }
                         }
@@ -2361,7 +2385,7 @@ export component MainWindow inherits Window {
                             }
                             // 已配对设备的连接入口：「添加设备」只列未配对设备。
                             if !root.peer-connected : AppButton {
-                                text: root.connecting ? "连接中…" : "连接";
+                                text: root.connecting ? @tr("Connecting now…") : @tr("Connect");
                                 small: true;
                                 primary: true;
                                 enabled: root.actions-enabled && (root.peer-online || root.peer-last-addr != "");
@@ -2390,7 +2414,7 @@ export component MainWindow inherits Window {
                             vertical-stretch: 0;
                             spacing: Theme.space-2;
                             Text {
-                                text: "共享目录";
+                                text: @tr("Shared folders");
                                 font-size: Theme.font-small;
                                 font-weight: 600;
                                 color: Theme.text;
@@ -2434,7 +2458,7 @@ export component MainWindow inherits Window {
                                                 }
                                                 Badge {
                                                     text: mapping.state;
-                                                    tone: mapping.state == "已共享" ? 2 : 0;
+                                                    tone: mapping.state-tone;
                                                 }
                                             }
                                             Text {
@@ -2458,7 +2482,7 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                             if mapping.ignored-count > 0 : Text {
-                                                text: "不同步 \{mapping.ignored-count} 项";
+                                                text: @tr("Excluded: {0}", mapping.ignored-count);
                                                 font-size: Theme.font-caption;
                                                 color: Theme.warning;
                                                 overflow: elide;
@@ -2500,7 +2524,7 @@ export component MainWindow inherits Window {
                                 HorizontalBox {
                                     spacing: Theme.space-2;
                                     AppButton {
-                                        text: "‹ 目录";
+                                        text: @tr("‹ Folder");
                                         small: true;
                                         ghost: true;
                                         enabled: !root.syncing;
@@ -2516,10 +2540,10 @@ export component MainWindow inherits Window {
                                     }
                                     Badge {
                                         text: root.preview-mode;
-                                        tone: root.preview-mode == "镜像" ? 3 : 1;
+                                        tone: root.preview-mirror ? 3 : 1;
                                     }
                                     if !root.single-pane : Text {
-                                        text: "\{root.preview-total} 项 · 将变化 \{root.preview-counts}";
+                                        text: @tr("Total {0} · Changing {1}", root.preview-total, root.preview-counts);
                                         font-size: Theme.font-caption;
                                         color: Theme.text-secondary;
                                         vertical-alignment: center;
@@ -2575,7 +2599,7 @@ export component MainWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     if root.conflict-total > 0 : AppButton {
-                                        text: "解决冲突";
+                                        text: @tr("Resolve conflicts");
                                         small: true;
                                         ghost: true;
                                         clicked => { root.open-conflicts(); }
@@ -2614,11 +2638,11 @@ export component MainWindow inherits Window {
                                     alignment: end;
                                     spacing: Theme.space-2;
                                     AppButton {
-                                        text: "查看回收站";
+                                        text: @tr("View trash");
                                         clicked => { root.switch-tab(3); }
                                     }
                                     AppButton {
-                                        text: "返回目录";
+                                        text: @tr("Back to folder");
                                         primary: true;
                                         clicked => { root.leave-preview(); }
                                     }
@@ -2691,26 +2715,26 @@ export component MainWindow inherits Window {
                                                     overflow: elide;
                                                 }
                                                 if row.conflict-index >= 0 && root.single-pane : AppButton {
-                                                    text: "选择";
+                                                    text: @tr("Select");
                                                     small: true;
                                                     clicked => { root.open-conflicts(); }
                                                 }
                                                 if row.conflict-index >= 0 && !root.single-pane : HorizontalBox {
                                                     spacing: Theme.space-1;
                                                     AppButton {
-                                                        text: "保留对方";
+                                                        text: @tr("Keep remote");
                                                         small: true;
                                                         checked: row.choice == 1;
                                                         clicked => { root.choose-conflict(row.conflict-index, 1); }
                                                     }
                                                     AppButton {
-                                                        text: "两边都留";
+                                                        text: @tr("Keep both");
                                                         small: true;
                                                         checked: row.choice == 2;
                                                         clicked => { root.choose-conflict(row.conflict-index, 2); }
                                                     }
                                                     AppButton {
-                                                        text: "保留本地";
+                                                        text: @tr("Keep local");
                                                         small: true;
                                                         checked: row.choice == 3;
                                                         clicked => { root.choose-conflict(row.conflict-index, 3); }
@@ -2736,7 +2760,7 @@ export component MainWindow inherits Window {
                                     HorizontalBox {
                                         spacing: Theme.space-2;
                                         Text {
-                                            text: "正在同步";
+                                            text: @tr("Syncing");
                                             font-weight: 600;
                                             color: Theme.text;
                                         }
@@ -2788,7 +2812,7 @@ export component MainWindow inherits Window {
                                     padding-bottom: Theme.space-1;
                                     spacing: Theme.space-1;
                                     if root.single-pane : Text {
-                                        text: root.can-execute ? "检查完成，可以开始同步。" : root.can-execute-reason;
+                                        text: root.can-execute ? @tr("Check complete. Ready to sync.") : root.can-execute-reason;
                                         font-size: Theme.font-caption;
                                         color: root.can-execute ? Theme.success : Theme.warning;
                                         wrap: word-wrap;
@@ -2798,7 +2822,7 @@ export component MainWindow inherits Window {
                                         spacing: Theme.space-2;
                                         if root.single-pane : Rectangle { horizontal-stretch: 1; }
                                         if !root.single-pane : Text {
-                                            text: root.can-execute ? "检查完成，可以开始同步。" : root.can-execute-reason;
+                                            text: root.can-execute ? @tr("Check complete. Ready to sync.") : root.can-execute-reason;
                                             font-size: Theme.font-small;
                                             color: root.can-execute ? Theme.success : Theme.warning;
                                             horizontal-stretch: 1;
@@ -2806,22 +2830,22 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                         if root.short && root.conflict-total > 0 : AppButton {
-                                            text: "解决冲突";
+                                            text: @tr("Resolve conflicts");
                                             small: true;
                                             ghost: true;
                                             clicked => { root.open-conflicts(); }
                                         }
                                         if root.syncing : AppButton {
-                                            text: root.stopping ? "正在停止……" : "停止同步";
+                                            text: root.stopping ? @tr("Stopping…") : @tr("Stop sync");
                                             enabled: root.can-stop-sync;
                                             clicked => { root.cancel-sync(); }
                                         }
                                         if !root.syncing : AppButton {
-                                            text: "取消";
+                                            text: @tr("Cancel");
                                             clicked => { root.leave-preview(); }
                                         }
                                         if !root.syncing : AppButton {
-                                            text: root.needs-delete-confirm ? "确认删除并同步" : "开始同步";
+                                            text: root.needs-delete-confirm ? @tr("Delete and sync") : @tr("Start sync");
                                             primary: true;
                                             danger: root.needs-delete-confirm;
                                             enabled: root.can-execute;
@@ -2843,7 +2867,7 @@ export component MainWindow inherits Window {
                                 color: Theme.text-muted;
                             }
                             Text {
-                                text: "选择一个共享目录";
+                                text: @tr("Choose a shared folder");
                                 font-size: Theme.font-title;
                                 font-weight: 600;
                                 color: Theme.text;
@@ -2865,7 +2889,7 @@ export component MainWindow inherits Window {
                                 HorizontalBox {
                                     spacing: Theme.space-2;
                                     if root.single-pane : AppButton {
-                                        text: "‹ 目录";
+                                        text: @tr("‹ Folder");
                                         small: true;
                                         ghost: true;
                                         clicked => { root.clear-mapping-selection(); }
@@ -2909,7 +2933,7 @@ export component MainWindow inherits Window {
                                                 color: Theme.accent;
                                             }
                                             Text {
-                                                text: "不同步规则";
+                                                text: @tr("Exclusion rules");
                                                 font-size: Theme.font-small;
                                                 font-weight: 600;
                                                 color: Theme.text;
@@ -2917,18 +2941,18 @@ export component MainWindow inherits Window {
                                             }
                                             Badge {
                                                 text: root.selected-ignored-count > 0
-                                                    ? "\{root.selected-ignored-count} 项"
-                                                    : "全部同步";
+                                                    ? @tr("Excluded items: {0}", root.selected-ignored-count)
+                                                    : @tr("Sync all");
                                                 tone: root.selected-ignored-count > 0 ? 1 : 0;
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                             AppButton {
-                                                text: "管理";
+                                                text: @tr("Manage");
                                                 small: true;
                                                 ghost: true;
                                                 enabled: root.mapping-actions-enabled;
-                                                tooltip: "只影响本机从该共享目录的拉取和校验，不改对方目录。";
-                                                accessible-label: "管理该共享目录的不同步规则";
+                                                tooltip: @tr("Only affects local pulls and verification from this shared folder; the remote folder is unchanged.");
+                                                accessible-label: @tr("Manage exclusion rules for this shared folder");
                                                 clicked => { root.open-rule-editor(); }
                                             }
                                         }
@@ -2949,7 +2973,7 @@ export component MainWindow inherits Window {
                                             background: remote-header-touch.has-hover ? Theme.surface-hover : transparent;
                                             forward-focus: remote-header-focus;
                                             accessible-role: button;
-                                            accessible-label: root.remote-open ? "对方目录，收起文件结构" : "对方目录，展开文件结构";
+                                            accessible-label: root.remote-open ? @tr("Remote folder, hide file tree") : @tr("Remote folder, show file tree");
                                             accessible-expanded: root.remote-open;
                                             accessible-action-default => { root.toggle-remote-open(); }
 
@@ -2962,7 +2986,7 @@ export component MainWindow inherits Window {
                                                     color: Theme.text-secondary;
                                                 }
                                                 Text {
-                                                    text: "对方目录";
+                                                    text: @tr("Remote folder");
                                                     font-size: Theme.font-small;
                                                     font-weight: 600;
                                                     color: Theme.text;
@@ -2970,7 +2994,7 @@ export component MainWindow inherits Window {
                                                 }
                                                 Rectangle { horizontal-stretch: 1; }
                                                 if root.remote-loading : Text {
-                                                    text: "读取中…";
+                                                    text: @tr("Reading…");
                                                     min-width: 0px;
                                                     font-size: Theme.font-caption;
                                                     color: Theme.text-muted;
@@ -3027,40 +3051,40 @@ export component MainWindow inherits Window {
                                                 Segmented {
                                                     height: Theme.control-height-sm;
                                                     horizontal-stretch: 1;
-                                                    options: ["全部", "已不同步"];
+                                                    options: [@tr("All"), @tr("Excluded")];
                                                     current-index: root.remote-filter;
                                                     changed(index) => { root.remote-filter-changed(index); }
                                                 }
                                                 AppButton {
-                                                    text: root.remote-all-selected ? "清除" : "全选";
+                                                    text: root.remote-all-selected ? @tr("Clear") : @tr("Select all");
                                                     small: true;
                                                     ghost: true;
                                                     enabled: root.mapping-actions-enabled && root.remote-selectable-count > 0;
-                                                    tooltip: root.remote-all-selected ? "清除当前选择" : "全选当前可见且可操作的条目";
-                                                    accessible-label: root.remote-all-selected ? "清除文件结构选择" : "全选当前文件结构";
+                                                    tooltip: root.remote-all-selected ? @tr("Clear selection") : @tr("Select all visible actionable items");
+                                                    accessible-label: root.remote-all-selected ? @tr("Clear file selection") : @tr("Select all visible files");
                                                     clicked => { root.remote-select-all(); }
                                                 }
                                                 // 固定动作位：按过滤器只显示当前语义的一个动作，避免空格和永久禁用按钮。
                                                 if root.remote-filter == 0 : AppButton {
-                                                    text: "不同步";
+                                                    text: @tr("Exclude");
                                                     small: true;
                                                     enabled: root.mapping-actions-enabled && root.remote-selected-count > 0;
-                                                    tooltip: "仅在本机不同步；选择目录会覆盖整棵子树，对方文件不会被修改。";
-                                                    accessible-label: "将选中的文件和文件夹设为不同步";
+                                                    tooltip: @tr("Excluded locally only; selecting a folder covers its whole subtree, and remote files are untouched.");
+                                                    accessible-label: @tr("Exclude selected files and folders");
                                                     clicked => { root.remote-ignore-selected(); }
                                                 }
                                                 if root.remote-filter == 1 : AppButton {
-                                                    text: "恢复";
+                                                    text: @tr("Restore");
                                                     small: true;
                                                     enabled: root.mapping-actions-enabled && root.remote-selected-count > 0;
-                                                    tooltip: "移除不同步规则并恢复同步；下次预演会重新包含这些条目。";
-                                                    accessible-label: "恢复选中条目的同步";
+                                                    tooltip: @tr("Remove exclusion rules and restore sync; these items return on the next preview.");
+                                                    accessible-label: @tr("Restore sync for selected items");
                                                     clicked => { root.remote-unignore-selected(); }
                                                 }
                                             }
 
                                             if root.remote-loading : Text {
-                                                text: "正在读取对方共享目录…";
+                                                text: @tr("Reading remote shared folder…");
                                                 font-size: Theme.font-small;
                                                 color: Theme.text-muted;
                                             }
@@ -3152,7 +3176,7 @@ export component MainWindow inherits Window {
                                                             width: 64px;
                                                             // 已忽略视图不再重复“已忽略”；只有“全部”视图里
                                                             // 通向规则子树的父目录需要提示“含忽略项”。
-                                                            text: row.contains-ignored && !row.ignored ? "含不同步项" : "";
+                                                            text: row.contains-ignored && !row.ignored ? @tr("Contains excluded items") : "";
                                                             font-size: Theme.font-caption;
                                                             color: Theme.text-muted;
                                                             horizontal-alignment: right;
@@ -3172,7 +3196,7 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                             if root.remote-truncated : Text {
-                                                text: "仅显示前 5000 项；收起部分目录后再查看。";
+                                                text: @tr("Showing the first 5000 items; collapse some folders to see the rest.");
                                                 font-size: Theme.font-caption;
                                                 color: Theme.text-muted;
                                             }
@@ -3187,10 +3211,10 @@ export component MainWindow inherits Window {
                                         spacing: Theme.space-2;
                                         HorizontalBox {
                                             spacing: Theme.space-2;
-                                            FieldLabel { text: "本机目录"; vertical-alignment: center; }
+                                            FieldLabel { text: @tr("Local folder"); vertical-alignment: center; }
                                             Rectangle { horizontal-stretch: 1; }
                                             if root.selected-ready : AppButton {
-                                                text: "更换目录";
+                                                text: @tr("Change folder");
                                                 small: true;
                                                 enabled: root.mapping-actions-enabled;
                                                 clicked => { root.edit-mapping-root(root.selected-mapping); }
@@ -3220,17 +3244,17 @@ export component MainWindow inherits Window {
                                         spacing: Theme.space-2;
                                         HorizontalBox {
                                             spacing: Theme.space-2;
-                                            FieldLabel { text: "本机目录"; vertical-alignment: center; }
+                                            FieldLabel { text: @tr("Local folder"); vertical-alignment: center; }
                                             Rectangle { horizontal-stretch: 1; }
                                             AppButton {
-                                                text: root.mapping-root == "" ? "选择目录" : "重新选择";
+                                                text: root.mapping-root == "" ? @tr("Choose folder") : @tr("Choose again");
                                                 small: true;
                                                 enabled: root.mapping-actions-enabled;
                                                 clicked => { root.open-root-picker(); }
                                             }
                                         }
                                         Text {
-                                            text: root.mapping-root == "" ? "从「我的目录」中选择" : root.mapping-root;
+                                            text: root.mapping-root == "" ? @tr("Choose from My folders") : root.mapping-root;
                                             color: root.mapping-root == "" ? Theme.text-muted : Theme.text;
                                             font-size: Theme.font-small;
                                             wrap: word-wrap;
@@ -3245,16 +3269,16 @@ export component MainWindow inherits Window {
                                         spacing: Theme.space-2;
                                         HorizontalBox {
                                             spacing: Theme.space-2;
-                                            FieldLabel { text: "同步方式"; vertical-alignment: center; }
+                                            FieldLabel { text: @tr("Sync mode"); vertical-alignment: center; }
                                             Rectangle { horizontal-stretch: 1; }
                                             Text {
-                                                text: root.selected-needs-root ? "默认" : "仅本次";
+                                                text: root.selected-needs-root ? @tr("Default") : @tr("This time only");
                                                 font-size: Theme.font-caption;
                                                 color: Theme.text-muted;
                                                     }
                                         }
                                         Segmented {
-                                            options: ["合并（只增不删）", "镜像（与对方一致）"];
+                                            options: [@tr("Merge (add only)"), @tr("Mirror (match remote)")];
                                             current-index: root.sync-mode-index;
                                             changed(index) => { root.sync-mode-index = index; }
                                         }
@@ -3263,8 +3287,8 @@ export component MainWindow inherits Window {
 
 
                                 if root.selected-ready || root.selected-needs-root : SwitchRow {
-                                    text: "按名称判断变化";
-                                    hint: "同名同路径即视为一致，不比较内容";
+                                    text: @tr("Compare by name");
+                                    hint: @tr("Same name and path counts as identical; contents are not compared");
                                     checked <=> root.name-only-compare;
                                     enabled: root.selected-can-preview;
                                 }
@@ -3275,7 +3299,7 @@ export component MainWindow inherits Window {
                                     background: transparent;
                                     AppButton {
                                         width: parent.width;
-                                        text: root.previewing ? "正在检查…" : "检查变化";
+                                        text: root.previewing ? @tr("Checking…") : @tr("Check for changes");
                                         primary: true;
                                         enabled: root.selected-can-preview && (root.selected-ready || root.mapping-root != "");
                                         clicked => { root.preview-mapping(); }
@@ -3287,27 +3311,27 @@ export component MainWindow inherits Window {
                                 HorizontalBox {
                                     spacing: Theme.space-2;
                                     AppButton {
-                                        text: root.tech-open ? "收起技术详情" : "技术详情";
+                                        text: root.tech-open ? @tr("Hide technical details") : @tr("Technical details");
                                         small: true;
                                         ghost: true;
                                         clicked => { root.toggle-tech(); }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
                                     if root.selected-created : AppButton {
-                                        text: "撤销授权";
+                                        text: @tr("Revoke access");
                                         small: true;
                                         ghost: true;
                                         enabled: root.mapping-actions-enabled;
                                         clicked => {
                                             root.dialog = "revoke";
-                                            root.dialog-title = "撤销授权";
-                                            root.dialog-hint = "撤销后该目录不能再同步；本机文件不受影响。";
+                                            root.dialog-title = @tr("Revoke access");
+                                            root.dialog-hint = @tr("After revoking, this folder can no longer sync; local files are untouched.");
                                             root.dialog-error = "";
                                             root.dialog-busy = false;
                                         }
                                     }
                                     if root.selected-created : AppButton {
-                                        text: "删除";
+                                        text: @tr("Delete");
                                         small: true;
                                         danger: true;
                                         ghost: true;
@@ -3357,7 +3381,7 @@ export component MainWindow inherits Window {
                     changed height => { root.local-content-height = self.height; }
 
                     PageHeader {
-                        title: "本机";
+                        title: @tr("This device");
                         large: root.mobile;
                     }
 
@@ -3376,15 +3400,19 @@ export component MainWindow inherits Window {
                                 clear-enabled: !root.syncing && !root.previewing;
                                 show-storage: root.show-storage-permission;
                                 storage-permission: root.storage-permission;
+                                storage-granted: root.storage-granted;
                                 show-notifications: root.show-notification-permission;
                                 notification-permission: root.notification-permission;
+                                notification-granted: root.notification-granted;
+                                language-index: root.language-index;
+                                language-changed(index) => { root.language-changed(index); }
                                 edit-name => { root.edit-device-name(); }
                                 grant-storage => { root.request-storage-permission(); }
                                 export-logs => { root.export-logs(); }
                                 grant-notifications => { root.request-notification-permission(); }
                                 clear-data => {
                                     root.dialog = "clear-data";
-                                    root.dialog-title = "清除应用数据？";
+                                    root.dialog-title = @tr("Clear app data?");
                                     root.dialog-hint = "";
                                     root.mapping-root = "";
                                     root.mapping-name = "";
@@ -3418,7 +3446,7 @@ export component MainWindow inherits Window {
                                     color: Theme.accent;
                                 }
                                 Text {
-                                    text: "同步过滤";
+                                    text: @tr("Sync filters");
                                     font-size: Theme.font-body;
                                     font-weight: 600;
                                     color: Theme.text;
@@ -3429,7 +3457,7 @@ export component MainWindow inherits Window {
                                     tone: root.name-filters.length > 0 ? 1 : 0;
                                 }
                                 Text {
-                                    text: "同步时忽略名称相同的文件或文件夹（所有目录生效，仅本机）。";
+                                    text: @tr("Ignore files or folders with matching names during sync (all folders, this device only).");
                                     horizontal-stretch: 1;
                                     overflow: elide;
                                     font-size: Theme.font-caption;
@@ -3438,7 +3466,7 @@ export component MainWindow inherits Window {
 
                                     Tooltip {
                                         Text {
-                                            text: "同步时忽略名称相同的文件或文件夹（所有目录生效，仅本机）。";
+                                            text: @tr("Ignore files or folders with matching names during sync (all folders, this device only).");
                                             font-size: Theme.font-small;
                                             color: Theme.text;
                                             wrap: word-wrap;
@@ -3487,13 +3515,13 @@ export component MainWindow inherits Window {
                                     spacing: Theme.space-2;
                                     cross-axis-alignment: center;
                                     if root.name-filters-expanded : AppButton {
-                                        text: "收起";
+                                        text: @tr("Collapse");
                                         small: true;
                                         ghost: true;
                                         clicked => { root.toggle-name-filters(); }
                                     }
                                     if !root.name-filters-expanded : AppButton {
-                                        text: "展开更多（\{root.name-filters-overflow}）";
+                                        text: @tr("Show more ({0})", root.name-filters-overflow);
                                         small: true;
                                         ghost: true;
                                         clicked => { root.toggle-name-filters(); }
@@ -3508,7 +3536,7 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         Text {
-                            text: "我的目录";
+                            text: @tr("My folders");
                             font-size: Theme.font-title;
                             font-weight: 600;
                             color: Theme.text;
@@ -3519,13 +3547,13 @@ export component MainWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         create-button := AppButton {
-                            text: "添加目录";
+                            text: @tr("Add folder");
                             primary: true;
                             enabled: !root.syncing && !root.previewing;
                             changed height => { root.create-button-height = self.height; }
                             clicked => {
                                 root.dialog = "create";
-                                root.dialog-title = "添加目录";
+                                root.dialog-title = @tr("Add folder");
                                 root.dialog-hint = "";
                                 root.mapping-root = "";
                                 root.mapping-name = "";
@@ -3541,7 +3569,7 @@ export component MainWindow inherits Window {
                         padding: Theme.space-3;
                         spacing: Theme.space-2;
                         icon-name: "folder";
-                        title: "还没有目录";
+                        title: @tr("No folders yet");
                     }
 
                     // 目录卡片：宽屏两行（信息 + 状态与操作），紧凑布局三行；
@@ -3596,7 +3624,7 @@ export component MainWindow inherits Window {
                                                 }
                                                 if row.state != "" : Badge {
                                                     text: row.state;
-                                                    tone: row.state == "已共享" ? 2 : row.state == "已暂停" ? 3 : 0;
+                                                    tone: row.state-tone;
                                                 }
                                             }
                                             Text {
@@ -3625,7 +3653,7 @@ export component MainWindow inherits Window {
                                             small: true;
                                             ghost: true;
                                             enabled: root.mapping-actions-enabled;
-                                            tooltip: "只影响本目录对外共享的内容；不删除本机文件。";
+                                            tooltip: @tr("Only affects what is shared from this folder; local files are not deleted.");
                                             accessible-label: row.scope-label;
                                             clicked => { root.open-share-scope(row.id); }
                                         }
@@ -3659,20 +3687,20 @@ export component MainWindow inherits Window {
                                             cross-axis-alignment: center;
                                             SwitchRow {
                                                 width: 76px;
-                                                text: "共享";
+                                                text: @tr("Share");
                                                 checked: row.shared;
                                                 enabled: root.mapping-actions-enabled;
                                                 toggled(checked) => { root.toggle-directory-shared(row.id, checked); }
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                             AppButton {
-                                                text: "修改";
+                                                text: @tr("Edit");
                                                 small: true;
                                                 enabled: root.mapping-actions-enabled;
                                                 clicked => { root.edit-directory(row.id); }
                                             }
                                             AppButton {
-                                                text: "移除";
+                                                text: @tr("Remove");
                                                 small: true;
                                                 enabled: root.mapping-actions-enabled && row.can-remove;
                                                 tooltip: row.remove-hint;
@@ -3702,19 +3730,19 @@ export component MainWindow inherits Window {
                                         }
                                         SwitchRow {
                                             width: 76px;
-                                            text: "共享";
+                                            text: @tr("Share");
                                             checked: row.shared;
                                             enabled: root.mapping-actions-enabled;
                                             toggled(checked) => { root.toggle-directory-shared(row.id, checked); }
                                         }
                                         AppButton {
-                                            text: "修改";
+                                            text: @tr("Edit");
                                             small: true;
                                             enabled: root.mapping-actions-enabled;
                                             clicked => { root.edit-directory(row.id); }
                                         }
                                         AppButton {
-                                            text: "移除";
+                                            text: @tr("Remove");
                                             small: true;
                                             enabled: root.mapping-actions-enabled && row.can-remove;
                                             tooltip: row.remove-hint;
@@ -3763,8 +3791,8 @@ export component MainWindow inherits Window {
 
                         LineEdit {
                             text <=> root.trash-search;
-                            placeholder-text: "搜索路径";
-                            accessible-label: "搜索回收站路径";
+                            placeholder-text: @tr("Search paths");
+                            accessible-label: @tr("Search trash paths");
                             min-width: 0px;
                             height: 40px;
                             horizontal-stretch: 1;
@@ -3773,7 +3801,7 @@ export component MainWindow inherits Window {
                         }
                         IconButton {
                             icon: "close";
-                            label: "收起搜索";
+                            label: @tr("Close search");
                             size: 40px;
                             clicked => {
                                 root.trash-search = "";
@@ -3791,14 +3819,14 @@ export component MainWindow inherits Window {
 
                         if root.trash-open : IconButton {
                             icon: "arrow-left";
-                            label: "返回回收站目录总览";
+                            label: @tr("Back to trash overview");
                             size: 40px;
                             clicked => { root.trash-back(); }
                         }
 
                         PageHeader {
                             horizontal-stretch: 1;
-                            title: root.trash-open ? root.trash-open-title : "回收站";
+                            title: root.trash-open ? root.trash-open-title : @tr("Trash");
                             subtitle: root.trash-open ? root.trash-open-path : root.trash-summary;
                             large: true;
                             spread: true;
@@ -3816,12 +3844,12 @@ export component MainWindow inherits Window {
                                     checked: root.trash-all-selected;
                                     indeterminate: root.trash-partial-selected;
                                     enabled: root.mapping-actions-enabled && root.trash-selectable-count > 0;
-                                    label: "全选";
+                                    label: @tr("Select all");
                                     toggled => { root.trash-select-all(); }
                                 }
                             }
                             if root.trash-open && root.trash-selection-mode : AppButton {
-                                text: "完成";
+                                text: @tr("Done");
                                 small: true;
                                 ghost: true;
                                 clicked => {
@@ -3831,7 +3859,7 @@ export component MainWindow inherits Window {
                             }
                             if !root.trash-selection-mode : IconButton {
                                 icon: "search";
-                                label: "搜索回收站";
+                                label: @tr("Search trash");
                                 size: 40px;
                                 clicked => { root.trash-search-open = true; }
                             }
@@ -3840,7 +3868,7 @@ export component MainWindow inherits Window {
                                 height: 40px;
                                 IconButton {
                                     icon: "more";
-                                    label: "更多回收站操作";
+                                    label: @tr("More trash actions");
                                     size: 40px;
                                     clicked => { root.trash-menu-open = !root.trash-menu-open; }
                                 }
@@ -3866,21 +3894,21 @@ export component MainWindow inherits Window {
 
                     if root.trash-open : IconButton {
                         icon: "arrow-left";
-                        label: "返回回收站目录总览";
+                        label: @tr("Back to trash overview");
                         size: 30px;
                         cross-axis-self-alignment: center;
                         clicked => { root.trash-back(); }
                     }
 
                     if root.trash-open : Text {
-                        text: "回收站 /";
+                        text: @tr("Trash /");
                         font-size: Theme.font-caption;
                         color: Theme.text-muted;
                         vertical-alignment: center;
                     }
 
                     Text {
-                        text: root.trash-open ? root.trash-open-title : "回收站";
+                        text: root.trash-open ? root.trash-open-title : @tr("Trash");
                         font-size: root.trash-open ? Theme.font-heading : Theme.font-display;
                         font-weight: 600;
                         color: Theme.text;
@@ -3890,7 +3918,7 @@ export component MainWindow inherits Window {
                     }
 
                     if !root.trash-open : Badge {
-                        text: "\{root.trash-pending-count} 条";
+                        text: @tr("Entries: {0}", root.trash-pending-count);
                         tone: 0;
                         cross-axis-self-alignment: center;
                     }
@@ -3898,21 +3926,21 @@ export component MainWindow inherits Window {
 
                     // 一键彻底删除：总览清空全部目录，目录内只清空当前目录。
                     if !root.trash-open && root.trash-pending-count > 0 : AppButton {
-                        text: "清空回收站";
+                        text: @tr("Empty trash");
                         danger: true;
                         ghost: true;
                         small: true;
                         enabled: root.mapping-actions-enabled;
-                        tooltip: "删除回收站中的全部待恢复条目";
+                        tooltip: @tr("Delete all restorable items in trash");
                         clicked => { root.trash-empty-all(); }
                     }
                     if root.trash-open && root.trash-directory-count > 0 : AppButton {
-                        text: "清空本目录";
+                        text: @tr("Empty this folder");
                         danger: true;
                         ghost: true;
                         small: true;
                         enabled: root.mapping-actions-enabled;
-                        tooltip: "删除当前目录的全部待恢复条目";
+                        tooltip: @tr("Delete all restorable items in this folder");
                         clicked => { root.trash-empty-directory(); }
                     }
                 }
@@ -3949,18 +3977,18 @@ export component MainWindow inherits Window {
                             cross-axis-alignment: center;
                             spacing: 6px;
                             Badge {
-                                text: "仅看 7 天内到期";
+                                text: @tr("Expiring within 7 days");
                                 tone: 1;
                             }
                             Text {
-                                text: "已隐藏其它条目";
+                                text: @tr("Other items hidden");
                                 font-size: Theme.font-caption;
                                 color: Theme.text-secondary;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
                             }
                             AppButton {
-                                text: "退出筛选";
+                                text: @tr("Exit filter");
                                 small: true;
                                 clicked => { root.trash-expiring-filter(); }
                             }
@@ -3972,8 +4000,8 @@ export component MainWindow inherits Window {
 
                         LineEdit {
                             text <=> root.trash-search;
-                            placeholder-text: "搜索路径";
-                            accessible-label: "搜索回收站路径";
+                            placeholder-text: @tr("Search paths");
+                            accessible-label: @tr("Search trash paths");
                             min-width: 0px;
                             height: 30px;
                             horizontal-stretch: 1;
@@ -3987,7 +4015,7 @@ export component MainWindow inherits Window {
 
                             IconButton {
                                 icon: "filter";
-                                label: "筛选时间、状态与排序";
+                                label: @tr("Filter by time, status, and sort");
                                 size: 30px;
                                 clicked => { root.trash-filter-open = true; }
                             }
@@ -4002,7 +4030,7 @@ export component MainWindow inherits Window {
                         }
                         IconButton {
                             icon: "refresh";
-                            label: "刷新回收站";
+                            label: @tr("Refresh trash");
                             size: 30px;
                             enabled: root.mapping-actions-enabled;
                             cross-axis-self-alignment: center;
@@ -4013,8 +4041,8 @@ export component MainWindow inherits Window {
                     if root.trash-groups.length == 0 : EmptyState {
                         vertical-stretch: 1;
                         icon-name: "trash";
-                        title: root.trash-pending-count == 0 ? "回收站为空" : "当前范围内没有条目";
-                        action-text: root.trash-pending-count > 0 && root.trash-filter-preset < 2 ? "查看全部" : "";
+                        title: root.trash-pending-count == 0 ? @tr("Trash is empty") : @tr("No items in this view");
+                        action-text: root.trash-pending-count > 0 && root.trash-filter-preset < 2 ? @tr("View all") : "";
                         action => { root.trash-preset-changed(2); }
                     }
 
@@ -4095,12 +4123,12 @@ export component MainWindow inherits Window {
                         height: root.mobile ? 52px : 0px;
                         vertical-stretch: 0;
                         AppButton {
-                            text: "显示更多目录";
+                            text: @tr("Show more folders");
                             small: true;
                             ghost: true;
                             horizontal-stretch: 0;
-                            tooltip: "继续加载其余有待恢复条目的目录";
-                            accessible-label: "显示更多回收站目录";
+                            tooltip: @tr("Load remaining folders with restorable items");
+                            accessible-label: @tr("Show more trash folders");
                             clicked => { root.trash-load-more-groups(); }
                         }
                     }
@@ -4121,8 +4149,8 @@ export component MainWindow inherits Window {
 
                             LineEdit {
                                 text <=> root.trash-search;
-                                placeholder-text: "搜索路径";
-                                accessible-label: "搜索回收站路径";
+                                placeholder-text: @tr("Search paths");
+                                accessible-label: @tr("Search trash paths");
                                 min-width: 0px;
                                 height: 30px;
                                 horizontal-stretch: 1;
@@ -4136,7 +4164,7 @@ export component MainWindow inherits Window {
 
                                 IconButton {
                                     icon: "filter";
-                                    label: "筛选时间、状态与排序";
+                                    label: @tr("Filter by time, status, and sort");
                                     size: 30px;
                                     clicked => { root.trash-filter-open = true; }
                                 }
@@ -4151,7 +4179,7 @@ export component MainWindow inherits Window {
                             }
                             IconButton {
                                 icon: "refresh";
-                                label: "刷新回收站";
+                                label: @tr("Refresh trash");
                                 size: 30px;
                                 enabled: root.mapping-actions-enabled;
                                 cross-axis-self-alignment: center;
@@ -4168,18 +4196,18 @@ export component MainWindow inherits Window {
                                 cross-axis-alignment: center;
                                 spacing: 6px;
                                 Badge {
-                                    text: "仅看 7 天内到期";
+                                    text: @tr("Expiring within 7 days");
                                     tone: 1;
                                 }
                                 Text {
-                                    text: "已隐藏其它条目";
+                                    text: @tr("Other items hidden");
                                     font-size: Theme.font-caption;
                                     color: Theme.text-secondary;
                                     horizontal-stretch: 1;
                                     vertical-alignment: center;
                                 }
                                 AppButton {
-                                    text: "退出筛选";
+                                    text: @tr("Exit filter");
                                     small: true;
                                     clicked => { root.trash-expiring-filter(); }
                                 }
@@ -4199,12 +4227,12 @@ export component MainWindow inherits Window {
                                 SelectBox {
                                     checked: root.trash-all-selected;
                                     enabled: root.mapping-actions-enabled && root.trash-selectable-count > 0;
-                                    label: "全选";
-                                    tooltip: "全选当前已加载的可恢复条目";
+                                    label: @tr("Select all");
+                                    tooltip: @tr("Select all loaded restorable items");
                                     toggled => { root.trash-select-all(); }
                                 }
                                 Text {
-                                    text: "全选";
+                                    text: @tr("Select all");
                                     font-size: Theme.font-caption;
                                     color: Theme.text-secondary;
                                     vertical-alignment: center;
@@ -4279,20 +4307,20 @@ export component MainWindow inherits Window {
                             padding-right: 24px;
 
                             Text {
-                                text: "当前范围内没有条目";
+                                text: @tr("No items in this view");
                                 font-size: Theme.font-small;
                                 color: Theme.text-secondary;
                                 horizontal-alignment: center;
                                 wrap: word-wrap;
                             }
                             if root.trash-filter-status != 0 : AppButton {
-                                text: "查看全部状态";
+                                text: @tr("View all statuses");
                                 small: true;
                                 ghost: true;
                                 clicked => { root.trash-status-changed(0); }
                             }
                             if root.mobile && root.trash-expiring-only : AppButton {
-                                text: "查看全部条目";
+                                text: @tr("View all items");
                                 small: true;
                                 ghost: true;
                                 clicked => { root.trash-expiring-filter(); }
@@ -4361,7 +4389,7 @@ export component MainWindow inherits Window {
                                             checked: entry.selected;
                                             enabled: root.mapping-actions-enabled && entry.selectable;
                                             label: entry.title;
-                                            tooltip: entry.selectable ? "" : "当前不可恢复；原因见右侧徽标。";
+                                            tooltip: entry.selectable ? "" : @tr("Not restorable; see the badge on the right.");
                                             toggled => { root.trash-toggle-select(entry.id); }
                                         }
                                         HorizontalBox {
@@ -4441,7 +4469,7 @@ export component MainWindow inherits Window {
                             Text {
                                 width: 100%;
                                 height: 100%;
-                                text: "共 " + root.trash-open-detail;
+                                text: @tr("Total: {0}", root.trash-open-detail);
                                 font-size: Theme.font-meta;
                                 color: Theme.text-muted;
                                 horizontal-alignment: center;
@@ -4454,12 +4482,12 @@ export component MainWindow inherits Window {
                             height: root.mobile ? 52px : 0px;
                             vertical-stretch: 0;
                             AppButton {
-                                text: "加载更多";
+                                text: @tr("Load more");
                                 small: true;
                                 ghost: true;
                                 horizontal-stretch: 0;
-                                tooltip: "继续加载当前目录剩余的条目";
-                                accessible-label: "加载更多回收站条目";
+                                tooltip: @tr("Load remaining items in this folder");
+                                accessible-label: @tr("Load more trash items");
                                 clicked => { root.trash-load-more(); }
                             }
                         }
@@ -4491,7 +4519,7 @@ export component MainWindow inherits Window {
                             cross-axis-alignment: center;
 
                             Text {
-                                text: "已选 \{root.trash-selected-count} 项";
+                                text: @tr("Selected: {0}", root.trash-selected-count);
                                 horizontal-stretch: 1;
                                 font-size: Theme.font-small;
                                 font-weight: 600;
@@ -4500,13 +4528,13 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             AppButton {
-                                text: "清除";
+                                text: @tr("Clear");
                                 small: true;
                                 ghost: true;
                                 clicked => { root.trash-clear-selection(); }
                             }
                             AppButton {
-                                text: "恢复";
+                                text: @tr("Restore");
                                 small: true;
                                 primary: true;
                                 clicked => { root.trash-restore-selected(); }
@@ -4543,7 +4571,7 @@ export component MainWindow inherits Window {
                 cross-axis-alignment: center;
 
                 Text {
-                    text: "已选 \{root.trash-selected-count} 项";
+                    text: @tr("Selected: {0}", root.trash-selected-count);
                     horizontal-stretch: 1;
                     font-size: Theme.font-body;
                     font-weight: 600;
@@ -4552,13 +4580,13 @@ export component MainWindow inherits Window {
                     vertical-alignment: center;
                 }
                 AppButton {
-                    text: "清除";
+                    text: @tr("Clear");
                     small: true;
                     ghost: true;
                     clicked => { root.trash-clear-selection(); }
                 }
                 AppButton {
-                    text: "恢复";
+                    text: @tr("Restore");
                     small: true;
                     primary: true;
                     clicked => { root.trash-restore-selected(); }
@@ -4584,10 +4612,10 @@ export component MainWindow inherits Window {
                 padding: 0px;
                 padding-bottom: root.safe-area-insets.bottom;
                 spacing: 0px;
-                NavTab { text: "设备"; icon-name: "device"; selected: root.tab == 0; clicked => { root.switch-tab(0); } }
-                NavTab { text: "本机"; icon-name: "folder"; selected: root.tab == 1; clicked => { root.switch-tab(1); } }
+                NavTab { text: @tr("Devices"); icon-name: "device"; selected: root.tab == 0; clicked => { root.switch-tab(0); } }
+                NavTab { text: @tr("This device"); icon-name: "folder"; selected: root.tab == 1; clicked => { root.switch-tab(1); } }
                 NavTab {
-                    text: "回收站";
+                    text: @tr("Trash");
                     icon-name: "trash";
                     selected: root.tab == 3;
                     badge: root.trash-tab-badge;
@@ -4654,14 +4682,14 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         Text {
-                            text: "添加设备";
+                            text: @tr("Add device");
                             font-size: Theme.font-heading;
                             font-weight: 600;
                             color: Theme.text;
                         }
                         Rectangle { horizontal-stretch: 1; }
                         AppButton {
-                            text: "关闭";
+                            text: @tr("Close");
                             small: true;
                             ghost: true;
                             clicked => { root.discovery-open = false; }
@@ -4685,10 +4713,10 @@ export component MainWindow inherits Window {
                             changed preferred-height => { root.discovery-content-height = self.preferred-height; }
 
                             if root.connected : Notice {
-                                text: "已有会话；请先断开。";
+                                text: @tr("A session is active. Disconnect first.");
                                 vertical-stretch: 0;
                                 tone: 0;
-                                action-text: "断开";
+                                action-text: @tr("Disconnect");
                                 action => { root.disconnect(); }
                             }
 
@@ -4700,7 +4728,7 @@ export component MainWindow inherits Window {
                                     vertical-stretch: 0;
                                     spacing: Theme.space-2;
                                     Text {
-                                        text: "配对请求";
+                                        text: @tr("Pair requests");
                                         font-size: Theme.font-title;
                                         font-weight: 600;
                                         color: Theme.text;
@@ -4754,7 +4782,7 @@ export component MainWindow inherits Window {
                                                         overflow: elide;
                                                     }
                                                     Text {
-                                                        text: "设备 " + request.prefix;
+                                                        text: @tr("Device {0}", request.prefix);
                                                         font-size: Theme.font-caption;
                                                         color: Theme.text-secondary;
                                                         overflow: elide;
@@ -4763,7 +4791,7 @@ export component MainWindow inherits Window {
                                                 VerticalBox {
                                                     spacing: 0px;
                                                     Text {
-                                                        text: "短码";
+                                                        text: @tr("Code");
                                                         font-size: Theme.font-caption;
                                                         color: Theme.text-secondary;
                                                         horizontal-alignment: right;
@@ -4785,14 +4813,14 @@ export component MainWindow inherits Window {
                                                 alignment: end;
                                                 Rectangle { horizontal-stretch: 1; }
                                                 AppButton {
-                                                    text: "拒绝";
+                                                    text: @tr("Decline");
                                                     small: true;
                                                     ghost: true;
                                                     enabled: root.actions-enabled && !root.pair-request-busy;
                                                     clicked => { root.pair-respond(false); }
                                                 }
                                                 AppButton {
-                                                    text: "短码一致，接受";
+                                                    text: @tr("Codes match, accept");
                                                     small: true;
                                                     primary: true;
                                                     enabled: root.actions-enabled && !root.pair-request-busy;
@@ -4800,7 +4828,7 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                             if root.pair-request-busy : Text {
-                                                text: "正在等待对端确认……";
+                                                text: @tr("Waiting for remote confirmation…");
                                                 font-size: Theme.font-caption;
                                                 color: Theme.text-secondary;
                                             }
@@ -4812,7 +4840,7 @@ export component MainWindow inherits Window {
                             if root.pair-requests.length > 0 && root.peers.length > 0 : Divider { }
 
                             if root.peers.length > 0 : Text {
-                                text: "附近设备";
+                                text: @tr("Nearby devices");
                                 vertical-stretch: 0;
                                 font-size: Theme.font-small;
                                 font-weight: 600;
@@ -4822,7 +4850,7 @@ export component MainWindow inherits Window {
                             if root.peers.length == 0 && root.pair-requests.length == 0 : EmptyState {
                                 icon-name: "search";
                                 // 发现结果全部已配对时不能再说“正在搜索”。
-                                title: root.nearby-count > 0 ? "附近的设备都已配对" : "正在搜索附近设备…";
+                                title: root.nearby-count > 0 ? @tr("All nearby devices are paired") : @tr("Searching for nearby devices…");
                             }
 
                             // 设备行按内容取高：多出来的设备交给正文共享滚动条，
@@ -4883,7 +4911,7 @@ export component MainWindow inherits Window {
                                         // 「附近设备」只剩未配对设备，操作固定为配对；
                                         // 已配对设备的连接入口在设备详情。
                                         AppButton {
-                                            text: "配对";
+                                            text: @tr("Pair");
                                             // 紧凑窗口用紧凑按钮：360 宽以下仍要给
                                             // 标题与地址留出宽度。
                                             small: root.compact;
@@ -5004,7 +5032,7 @@ export component MainWindow inherits Window {
                     }
 
                     if root.pair-code == "" : Text {
-                        text: "等待对端短码…";
+                        text: @tr("Waiting for remote code…");
                         font-size: Theme.font-title;
                         font-weight: 600;
                         color: Theme.text-secondary;
@@ -5036,12 +5064,12 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         AppButton {
-                            text: "取消";
+                            text: @tr("Cancel");
                             enabled: !root.pair-busy;
                             clicked => { root.pair-cancel(); }
                         }
                         AppButton {
-                            text: "代码一致，确认";
+                            text: @tr("Codes match, confirm");
                             primary: true;
                             enabled: root.pair-code != "" && !root.pair-busy;
                             clicked => { root.pair-respond(true); }
@@ -5078,14 +5106,14 @@ export component MainWindow inherits Window {
 
         if root.dialog == "rename-device" : VerticalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: "设备名"; }
+            FieldLabel { text: @tr("Device name"); }
             LineEdit {
                 init => {
                     self.focus();
                     self.select-all();
                 }
                 text <=> root.device-name-input;
-                accessible-label: "设备名";
+                accessible-label: @tr("Device name");
                 min-width: 0px;
                 horizontal-stretch: 1;
             }
@@ -5093,12 +5121,12 @@ export component MainWindow inherits Window {
 
         if root.dialog == "create" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: "名称"; }
+            FieldLabel { text: @tr("Name"); }
             HorizontalBox {
                 spacing: Theme.space-2;
                 LineEdit {
                     text <=> root.mapping-name;
-                    accessible-label: "共享目录名称";
+                    accessible-label: @tr("Shared folder name");
                     min-width: 0px;
                     horizontal-stretch: 1;
                 }
@@ -5109,19 +5137,19 @@ export component MainWindow inherits Window {
 
         if root.dialog == "create" || root.dialog == "change-share" : VerticalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: "本机目录"; }
+            FieldLabel { text: @tr("Local folder"); }
             HorizontalBox {
                 spacing: Theme.space-2;
                 LineEdit {
                     init => { self.focus(); }
                     text <=> root.mapping-root;
-                    placeholder-text: "本机目录绝对路径";
-                    accessible-label: "本机目录";
+                    placeholder-text: @tr("Absolute path to local folder");
+                    accessible-label: @tr("Local folder");
                     min-width: 0px;
                     horizontal-stretch: 1;
                 }
                 AppButton {
-                    text: "浏览…";
+                    text: @tr("Browse…");
                     small: true;
                     width: 80px;
                     min-control-width: 80px;
@@ -5131,23 +5159,23 @@ export component MainWindow inherits Window {
         }
 
         if root.dialog == "create" : SwitchRow {
-            text: "立即共享";
-            hint: "对所有已配对设备可见，之后可随时关闭";
+            text: @tr("Share now");
+            hint: @tr("Visible to all paired devices; you can turn it off later");
             checked <=> root.add-shared;
             enabled: !root.dialog-busy;
         }
 
         if root.dialog == "change-root" || root.dialog == "pick-root" : VerticalBox {
             spacing: Theme.space-2;
-            FieldLabel { text: root.dialog == "change-root" ? "选择新的本机目录" : "选择本机目录"; }
+            FieldLabel { text: root.dialog == "change-root" ? @tr("Choose a new local folder") : @tr("Choose local folder"); }
             if root.dialog == "pick-root" && root.directory-options.length > 0 : Text {
-                text: "只能选择「我的目录」中的目录；灰色项表示当前不可选。";
+                text: @tr("Only folders from My folders can be chosen; gray items are unavailable.");
                 font-size: Theme.font-caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
             if root.directory-options.length == 0 : Text {
-                text: "「我的目录」还没有目录；请先在本机页添加。";
+                text: @tr("My folders is empty; add a folder on the This device page first.");
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
@@ -5239,10 +5267,10 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     text: root.dialog == "delete"
-                        ? "删除后，所有已配对设备将不能再读取该目录；本机文件不受影响。"
+                        ? @tr("After deletion, no paired device can read this folder; local files are untouched.")
                         : root.dialog == "remove-directory"
-                        ? "仅从「我的目录」移除记录，不删除磁盘文件；关闭共享会同时撤销对其他设备的共享。"
-                        : "撤销授权后，该目录不能同步；本机文件不受影响。";
+                        ? @tr("Removes the record from My folders only without deleting disk files; turning off sharing also revokes sharing with other devices.")
+                        : @tr("After revoking, this folder cannot sync; local files are untouched.");
                     font-size: Theme.font-caption;
                     color: root.dialog == "delete" || root.dialog == "remove-directory" ? Theme.danger : Theme.text-secondary;
                     wrap: word-wrap;
@@ -5253,31 +5281,31 @@ export component MainWindow inherits Window {
         if root.dialog == "clear-data" : VerticalBox {
             spacing: Theme.space-2;
             Text {
-                text: "将清空";
+                text: @tr("Will be cleared");
                 font-size: Theme.font-small;
                 font-weight: 600;
                 color: Theme.text;
             }
             Text {
-                text: "已配对设备、我的目录与共享、共享范围与不同步规则、映射与授权、名称过滤、同步记录、回收站与缓存，并恢复默认设备名。";
+                text: @tr("Paired devices, My folders and sharing, share scope and exclusion rules, mappings and grants, name filters, sync records, Trash and caches, and resets the default device name.");
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             Text {
-                text: "不会删除";
+                text: @tr("Not deleted");
                 font-size: Theme.font-small;
                 font-weight: 600;
                 color: Theme.text;
             }
             Text {
-                text: "目录中的普通文件；除随回收站一并清理的回收站副本外，目录内容保持不变。";
+                text: @tr("Regular files in folders; folder contents stay intact except trash copies removed with Trash.");
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             Text {
-                text: "设备身份保留；清理后需要重新配对设备。此操作不可撤销。";
+                text: @tr("Device identity is kept; devices must be paired again. This cannot be undone.");
                 font-size: Theme.font-caption;
                 font-weight: 600;
                 color: Theme.danger;
@@ -5319,7 +5347,7 @@ export component MainWindow inherits Window {
                     spacing: Theme.space-2;
 
                     Text {
-                        text: "解决冲突";
+                        text: @tr("Resolve conflicts");
                         vertical-stretch: 0;
                         font-size: Theme.font-heading;
                         font-weight: 600;
@@ -5329,28 +5357,28 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         Text {
-                            text: "批量";
+                            text: @tr("Batch");
                             font-size: Theme.font-caption;
                             color: Theme.text-secondary;
                         }
                         AppButton {
-                            text: "保留对方";
+                            text: @tr("Keep remote");
                             small: true;
                             clicked => { root.choose-all-conflicts(1); }
                         }
                         AppButton {
-                            text: "两边都留";
+                            text: @tr("Keep both");
                             small: true;
                             clicked => { root.choose-all-conflicts(2); }
                         }
                         AppButton {
-                            text: "保留本地";
+                            text: @tr("Keep local");
                             small: true;
                             clicked => { root.choose-all-conflicts(3); }
                         }
                         Rectangle { horizontal-stretch: 1; }
                         Badge {
-                            text: "\{root.conflict-draft-chosen}/\{root.conflict-total} 已选择";
+                            text: @tr("{0}/{1} chosen", root.conflict-draft-chosen, root.conflict-total);
                             tone: root.conflict-draft-chosen == root.conflict-total ? 2 : 0;
                         }
                     }
@@ -5391,21 +5419,21 @@ export component MainWindow inherits Window {
                                     HorizontalBox {
                                         spacing: Theme.space-1;
                                         AppButton {
-                                            text: "保留对方";
+                                            text: @tr("Keep remote");
                                             small: true;
                                             checked: conflict.choice == 1;
                                             horizontal-stretch: 1;
                                             clicked => { root.choose-conflict(index, 1); }
                                         }
                                         AppButton {
-                                            text: "两边都留";
+                                            text: @tr("Keep both");
                                             small: true;
                                             checked: conflict.choice == 2;
                                             horizontal-stretch: 1;
                                             clicked => { root.choose-conflict(index, 2); }
                                         }
                                         AppButton {
-                                            text: "保留本地";
+                                            text: @tr("Keep local");
                                             small: true;
                                             checked: conflict.choice == 3;
                                             horizontal-stretch: 1;
@@ -5422,11 +5450,11 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         AppButton {
-                            text: "取消";
+                            text: @tr("Cancel");
                             clicked => { root.conflict-dialog-cancel(); }
                         }
                         AppButton {
-                            text: "保存选择";
+                            text: @tr("Save choices");
                             primary: true;
                             enabled: root.conflict-draft-chosen == root.conflict-total;
                             clicked => { root.conflict-dialog-save(); }
@@ -5505,7 +5533,7 @@ export component MainWindow inherits Window {
                                 spacing: Theme.space-2;
 
                                 Text {
-                                    text: root.delete-has-items ? "确认删除" : "确认同步方向";
+                                    text: root.delete-has-items ? @tr("Confirm deletion") : @tr("Confirm sync direction");
                                     font-size: Theme.font-heading;
                                     font-weight: 600;
                                     color: Theme.text;
@@ -5513,12 +5541,12 @@ export component MainWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 if root.delete-has-items : Badge {
-                                    text: "危险";
+                                    text: @tr("Danger");
                                     tone: 4;
                                     cross-axis-self-alignment: center;
                                 }
                                 if !root.delete-has-items && root.delete-first-sync : Badge {
-                                    text: "首次镜像";
+                                    text: @tr("First mirror");
                                     tone: 3;
                                     cross-axis-self-alignment: center;
                                 }
@@ -5527,10 +5555,10 @@ export component MainWindow inherits Window {
 
                             Text {
                                 text: root.delete-first-sync
-                                    ? "首次镜像同步：请核对来源、目标与删除清单。"
+                                    ? @tr("First mirror sync: check the source, destination, and deletion list.")
                                     : root.delete-has-items
-                                        ? "镜像模式会移除本机多出的条目，删除前先移入回收站。"
-                                        : "本次没有待删除条目，只需确认同步方向。";
+                                        ? @tr("Mirror mode removes extra local items; they go to Trash first.")
+                                        : @tr("Nothing to delete; just confirm the sync direction.");
                                 font-size: Theme.font-caption;
                                 color: root.delete-first-sync ? Theme.warning : Theme.text-secondary;
                                 wrap: word-wrap;
@@ -5568,7 +5596,7 @@ export component MainWindow inherits Window {
                                         spacing: Theme.space-2;
                                         cross-axis-alignment: center;
                                         Text {
-                                            text: "来源";
+                                            text: @tr("Source");
                                             width: 32px;
                                             font-size: Theme.font-caption;
                                             color: Theme.text-muted;
@@ -5581,7 +5609,7 @@ export component MainWindow inherits Window {
                                             cross-axis-self-alignment: center;
                                         }
                                         Text {
-                                            text: root.delete-peer == "" ? "对端" : root.delete-peer + " 的共享目录";
+                                            text: root.delete-peer == "" ? @tr("Remote device") : @tr("{0}'s shared folder", root.delete-peer);
                                             horizontal-stretch: 1;
                                             font-size: Theme.font-small;
                                             color: Theme.text;
@@ -5595,7 +5623,7 @@ export component MainWindow inherits Window {
                                         spacing: Theme.space-2;
                                         cross-axis-alignment: center;
                                         Text {
-                                            text: "目标";
+                                            text: @tr("Destination");
                                             width: 32px;
                                             font-size: Theme.font-caption;
                                             color: Theme.text-muted;
@@ -5608,7 +5636,7 @@ export component MainWindow inherits Window {
                                             cross-axis-self-alignment: center;
                                         }
                                         Text {
-                                            text: root.delete-root == "" ? "（未选择目录）" : root.delete-root;
+                                            text: root.delete-root == "" ? @tr("(No folder selected)") : root.delete-root;
                                             horizontal-stretch: 1;
                                             font-size: Theme.font-small;
                                             color: Theme.text;
@@ -5648,7 +5676,7 @@ export component MainWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     Text {
-                                        text: "项待删除";
+                                        text: @tr("items to delete");
                                         font-size: Theme.font-caption;
                                         color: root.delete-has-items ? Theme.danger : Theme.text-secondary;
                                         vertical-alignment: center;
@@ -5660,7 +5688,7 @@ export component MainWindow inherits Window {
                                         cross-axis-self-alignment: center;
                                     }
                                     Text {
-                                        text: "占本机 \{root.delete-total} 项的 \{root.delete-percent}";
+                                        text: @tr("{1} of {0} local items", root.delete-total, root.delete-percent);
                                         horizontal-stretch: 1;
                                         font-size: Theme.font-small;
                                         color: Theme.text-secondary;
@@ -5674,7 +5702,7 @@ export component MainWindow inherits Window {
                                         cross-axis-self-alignment: center;
                                     }
                                     Text {
-                                        text: "保留 \{root.delete-remaining} 项";
+                                        text: @tr("Kept: {0}", root.delete-remaining);
                                         font-size: Theme.font-small;
                                         color: Theme.text-secondary;
                                         vertical-alignment: center;
@@ -5691,7 +5719,7 @@ export component MainWindow inherits Window {
                                     height: 24px;
                                     spacing: Theme.space-2;
                                     Text {
-                                        text: root.delete-has-items ? "删除清单" : "同步范围";
+                                        text: root.delete-has-items ? @tr("Deletion list") : @tr("Sync scope");
                                         font-size: Theme.font-title;
                                         font-weight: 600;
                                         color: Theme.text;
@@ -5705,15 +5733,15 @@ export component MainWindow inherits Window {
                                     Rectangle { horizontal-stretch: 1; }
                                     if root.delete-has-items : Text {
                                         text: root.short || root.compact
-                                            ? "占本机 \{root.delete-percent} · 保留 \{root.delete-remaining} 项"
-                                            : "删除前先移入回收站";
+                                            ? @tr("{0} of local items · kept: {1}", root.delete-percent, root.delete-remaining)
+                                            : @tr("Deleted items go to trash first");
                                         font-size: Theme.font-caption;
                                         color: Theme.text-muted;
                                         overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     if !root.delete-has-items : Text {
-                                        text: "保留 \{root.delete-remaining} 项";
+                                        text: @tr("Kept: {0}", root.delete-remaining);
                                         font-size: Theme.font-caption;
                                         color: Theme.text-muted;
                                         overflow: elide;
@@ -5800,7 +5828,7 @@ export component MainWindow inherits Window {
                                             cross-axis-self-alignment: center;
                                         }
                                         Text {
-                                            text: "本次没有待删除条目；确认后开始同步。";
+                                            text: @tr("Nothing will be deleted; confirm to start syncing.");
                                             horizontal-stretch: 1;
                                             font-size: Theme.font-small;
                                             color: Theme.text;
@@ -5827,7 +5855,7 @@ export component MainWindow inherits Window {
                                 cross-axis-self-alignment: center;
                             }
                             Text {
-                                text: "取消不会修改任何文件；删除项可从回收站恢复。";
+                                text: @tr("Cancel changes nothing; deleted items can be restored from Trash.");
                                 horizontal-stretch: 1;
                                 font-size: Theme.font-caption;
                                 color: Theme.text-muted;
@@ -5838,11 +5866,11 @@ export component MainWindow inherits Window {
                         if root.compact : Rectangle { horizontal-stretch: 1; }
 
                         AppButton {
-                            text: "取消";
+                            text: @tr("Cancel");
                             clicked => { root.delete-dialog-cancel(); }
                         }
                         AppButton {
-                            text: root.delete-has-items ? "移入回收站并同步" : "开始同步";
+                            text: root.delete-has-items ? @tr("Move to trash and sync") : @tr("Start sync");
                             danger: root.delete-has-items;
                             primary: !root.delete-has-items;
                             clicked => { root.delete-dialog-confirm(); }
@@ -5899,14 +5927,14 @@ export component MainWindow inherits Window {
                         cross-axis-alignment: center;
                         Icon { name: "filter"; size: 18px; color: Theme.text-secondary; }
                         Text {
-                            text: "筛选时间、状态与排序";
+                            text: @tr("Filter by time, status, and sort");
                             horizontal-stretch: 1;
                             font-size: Theme.font-body;
                             color: Theme.text;
                             vertical-alignment: center;
                         }
                         if root.trash-filter-preset != 0 || root.trash-filter-status != 0 || root.trash-sort != 0 : Badge {
-                            text: "已启用";
+                            text: @tr("Enabled");
                             tone: 1;
                         }
                     }
@@ -5924,7 +5952,7 @@ export component MainWindow inherits Window {
                         cross-axis-alignment: center;
                         Icon { name: "refresh"; size: 18px; color: Theme.text-secondary; }
                         Text {
-                            text: "刷新回收站";
+                            text: @tr("Refresh trash");
                             horizontal-stretch: 1;
                             font-size: Theme.font-body;
                             color: Theme.text;
@@ -5948,7 +5976,7 @@ export component MainWindow inherits Window {
                         cross-axis-alignment: center;
                         Icon { name: "check"; size: 18px; color: Theme.text-secondary; }
                         Text {
-                            text: "选择条目";
+                            text: @tr("Select items");
                             horizontal-stretch: 1;
                             font-size: Theme.font-body;
                             color: Theme.text;
@@ -5975,7 +6003,7 @@ export component MainWindow inherits Window {
                         cross-axis-alignment: center;
                         Icon { name: "trash"; size: 18px; color: Theme.danger; }
                         Text {
-                            text: root.trash-open ? "清空本目录" : "清空回收站";
+                            text: root.trash-open ? @tr("Empty this folder") : @tr("Empty trash");
                             horizontal-stretch: 1;
                             font-size: Theme.font-body;
                             color: Theme.danger;
@@ -6006,7 +6034,7 @@ export component MainWindow inherits Window {
                         cross-axis-alignment: center;
                         Icon { name: "close"; size: 18px; color: Theme.text-secondary; }
                         Text {
-                            text: "清除筛选";
+                            text: @tr("Clear filters");
                             horizontal-stretch: 1;
                             font-size: Theme.font-body;
                             color: Theme.text;
@@ -6025,7 +6053,7 @@ export component MainWindow inherits Window {
                     Text {
                         width: 100%;
                         height: 100%;
-                        text: "取消";
+                        text: @tr("Cancel");
                         font-size: Theme.font-body;
                         font-weight: 600;
                         color: Theme.text-secondary;
@@ -6041,16 +6069,16 @@ export component MainWindow inherits Window {
     // 移动端条目详情：文件名即标题；时间、来源与不可恢复原因在这里收口。
     if root.mobile && root.trash-detail-id != "" : DialogShell {
         open: true;
-        title: root.trash-detail-name != "" ? root.trash-detail-name : "条目详情";
+        title: root.trash-detail-name != "" ? root.trash-detail-name : @tr("Item details");
         title-size: Theme.font-title;
         title-action-icon: "more";
-        title-action-label: "更多条目操作";
+        title-action-label: @tr("More item actions");
         title-action => { root.trash-detail-menu-open = !root.trash-detail-menu-open; }
-        confirm-text: root.trash-detail-selectable ? "恢复"
-            : root.trash-detail-location-open ? "收起位置"
-            : "查看冲突位置";
+        confirm-text: root.trash-detail-selectable ? @tr("Restore")
+            : root.trash-detail-location-open ? @tr("Hide location")
+            : @tr("View conflict location");
         confirm-enabled: true;
-        cancel-text: "关闭";
+        cancel-text: @tr("Close");
         panel-height: root.trash-detail-location-open || root.trash-detail-menu-open ? 460px : 380px;
         cancel => {
             root.trash-detail-id = "";
@@ -6085,7 +6113,7 @@ export component MainWindow inherits Window {
                     cross-axis-alignment: center;
                     Icon { name: "trash"; size: 16px; color: Theme.danger; }
                     Text {
-                        text: "删除";
+                        text: @tr("Delete");
                         horizontal-stretch: 1;
                         font-size: Theme.font-small;
                         font-weight: 600;
@@ -6098,7 +6126,7 @@ export component MainWindow inherits Window {
                     height: 100%;
                     mouse-cursor: pointer;
                     accessible-role: button;
-                    accessible-label: "删除";
+                    accessible-label: @tr("Delete");
                     clicked => {
                         root.trash-delete-row(root.trash-detail-id);
                         root.trash-detail-menu-open = false;
@@ -6109,13 +6137,13 @@ export component MainWindow inherits Window {
             }
 
             Text {
-                text: root.trash-detail-size + " · 删除于 " + root.trash-detail-deleted;
+                text: @tr("{0} · Deleted {1}", root.trash-detail-size, root.trash-detail-deleted);
                 font-size: Theme.font-meta;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             Text {
-                text: "来源：" + root.trash-detail-source;
+                text: @tr("Source: {0}", root.trash-detail-source);
                 font-size: Theme.font-meta;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
@@ -6123,18 +6151,18 @@ export component MainWindow inherits Window {
 
             if root.trash-detail-badge != "" : HorizontalBox {
                 spacing: Theme.space-2;
-                Text { text: "状态"; font-size: Theme.font-caption; color: Theme.text-secondary; vertical-alignment: center; }
+                Text { text: @tr("Status"); font-size: Theme.font-caption; color: Theme.text-secondary; vertical-alignment: center; }
                 TrashStatusTag { text: root.trash-detail-badge; tone: root.trash-detail-badge-tone; cross-axis-self-alignment: center; }
             }
             if root.trash-detail-countdown != "" && !root.trash-detail-is-dir : Text {
-                text: "保留期：" + root.trash-detail-countdown;
+                text: @tr("Retention: {0}", root.trash-detail-countdown);
                 font-size: Theme.font-meta;
                 color: root.trash-detail-countdown-tone == 4 ? Theme.danger
                     : root.trash-detail-countdown-tone == 3 ? Theme.warning
                     : Theme.text-secondary;
             }
             if !root.trash-detail-selectable : Text {
-                text: "当前不可恢复：" + (root.trash-detail-reason != "" ? root.trash-detail-reason : "状态尚未校验") + "。";
+                text: @tr("Currently not restorable: {0}.", root.trash-detail-reason != "" ? root.trash-detail-reason : @tr("Status not checked yet"));
                 font-size: Theme.font-small;
                 color: Theme.warning;
                 wrap: word-wrap;
@@ -6149,7 +6177,7 @@ export component MainWindow inherits Window {
                     spacing: 4px;
 
                     Text {
-                        text: "原位置";
+                        text: @tr("Original location");
                         font-size: Theme.font-meta;
                         color: Theme.text-muted;
                     }
@@ -6160,11 +6188,11 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
                     Text {
-                        text: root.trash-detail-badge == "副本缺失"
-                            ? "回收站副本已缺失，无法恢复或删除。"
-                            : root.trash-detail-badge == "已过期" || root.trash-detail-countdown == "已过期"
-                                ? "已超过保留期，倒计时结束后会被自动清理。"
-                                : "移走同名文件后，返回回收站刷新即可恢复。";
+                        text: root.trash-detail-missing
+                            ? @tr("The trash copy is missing and cannot be restored or deleted.")
+                            : root.trash-detail-expired
+                                ? @tr("Retention has expired; it will be cleaned up automatically.")
+                                : @tr("Move the conflicting item away, then refresh Trash to restore it.");
                         font-size: Theme.font-meta;
                         color: Theme.text-secondary;
                         wrap: word-wrap;
@@ -6182,10 +6210,10 @@ export component MainWindow inherits Window {
         danger: true;
         danger-outline: false;
         cancel-default-focus: true;
-        confirm-text: "删除";
-        cancel-text: "取消";
+        confirm-text: @tr("Delete");
+        cancel-text: @tr("Cancel");
         panel-height: 300px;
-        footer-text: "只删除本机回收站副本，不影响其他位置。";
+        footer-text: @tr("Only local trash copies are deleted; other locations are untouched.");
         cancel => { root.trash-cancel-delete(); }
         confirm => { root.trash-confirm-delete(); }
 
@@ -6194,7 +6222,7 @@ export component MainWindow inherits Window {
 
             if root.trash-delete-count > 1
                 || (root.trash-delete-count == 1 && root.trash-delete-name == "") : Text {
-                text: "将删除 \{root.trash-delete-count} 项回收站条目。";
+                text: @tr("Trash entries to delete: {0}", root.trash-delete-count);
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
@@ -6217,21 +6245,22 @@ export component MainWindow inherits Window {
                 }
             }
             if root.trash-delete-scope != "" : Text {
-                text: "范围：" + root.trash-delete-scope
-                    + (root.trash-delete-size != "" ? " · 已知大小 " + root.trash-delete-size : "");
+                text: root.trash-delete-size != ""
+                    ? @tr("Scope: {0} · Known size {1}", root.trash-delete-scope, root.trash-delete-size)
+                    : @tr("Scope: {0}", root.trash-delete-scope);
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             Text {
-                text: "删除后不可恢复。";
+                text: @tr("Deletion cannot be undone.");
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
             }
             if root.trash-delete-countdown != "" : Text {
-                text: "保留期：" + root.trash-delete-countdown + "；需要保留时请先恢复。";
+                text: @tr("Retention: {0}; restore first if you want to keep it.", root.trash-delete-countdown);
                 font-size: Theme.font-meta;
-                color: root.trash-delete-countdown == "已过期" ? Theme.danger : Theme.warning;
+                color: root.trash-delete-expired ? Theme.danger : Theme.warning;
                 wrap: word-wrap;
             }
         }
@@ -6241,10 +6270,10 @@ export component MainWindow inherits Window {
     // 只在打开时实例化：DialogShell 的 FocusScope 在 init 时会抢焦点。
     if root.trash-filter-open : DialogShell {
         open: true;
-        title: "筛选回收站";
-        subtitle: "时间范围、状态与排序只影响当前目录列表；搜索保留在外层。";
-        confirm-text: "完成";
-        cancel-text: "重置";
+        title: @tr("Filter trash");
+        subtitle: @tr("Time, status, and sorting only affect the current folder list; search is kept outside.");
+        confirm-text: @tr("Done");
+        cancel-text: @tr("Reset");
         panel-height: root.mobile ? 460px : 420px;
         cancel => { root.trash-reset-filters(); }
         confirm => { root.trash-filter-open = false; }
@@ -6252,26 +6281,26 @@ export component MainWindow inherits Window {
         VerticalBox {
             spacing: Theme.space-2;
 
-            FieldLabel { text: "时间范围"; }
+            FieldLabel { text: @tr("Time range"); }
             Segmented {
                 height: Theme.control-height-sm;
-                options: ["7 天内", "30 天内", "不限", "到期优先"];
+                options: [@tr("Last 7 days"), @tr("Last 30 days"), @tr("Any time"), @tr("Expiring first")];
                 current-index: root.trash-filter-preset;
                 changed(index) => { root.trash-preset-changed(index); }
             }
 
-            FieldLabel { text: "状态"; }
+            FieldLabel { text: @tr("Status"); }
             Segmented {
                 height: Theme.control-height-sm;
-                options: ["全部", "可恢复", "不可恢复"];
+                options: [@tr("All"), @tr("Restorable"), @tr("Not restorable")];
                 current-index: root.trash-filter-status;
                 changed(index) => { root.trash-status-changed(index); }
             }
 
-            FieldLabel { text: "排序"; }
+            FieldLabel { text: @tr("Sort"); }
             Segmented {
                 height: Theme.control-height-sm;
-                options: ["最近删除", "最早删除", "最大优先", "剩余时间"];
+                options: [@tr("Newest deleted"), @tr("Oldest deleted"), @tr("Largest first"), @tr("Time left")];
                 current-index: root.trash-sort;
                 changed(index) => { root.trash-sort-changed(index); }
             }
@@ -6282,15 +6311,15 @@ export component MainWindow inherits Window {
     // 只在打开时实例化：DialogShell 的 FocusScope 在 init 时会抢焦点。
     if root.trash-confirm-open : DialogShell {
         open: true;
-        title: "恢复回收站条目";
+        title: @tr("Restore trash items");
         title-size: root.mobile ? 16px : Theme.font-heading;
         title-icon: root.trash-confirm-skipped > 0 ? "alert" : "";
         title-badges: [
-            { text: "恢复 \{root.trash-confirm-count}", tone: 2 },
-            { text: "跳过 \{root.trash-confirm-skipped}", tone: root.trash-confirm-skipped > 0 ? 3 : 0 },
+            { text: @tr("Restore: {0}", root.trash-confirm-count), tone: 2 },
+            { text: @tr("Skip: {0}", root.trash-confirm-skipped), tone: root.trash-confirm-skipped > 0 ? 3 : 0 },
         ];
-        confirm-text: "恢复";
-        footer-text: "不覆盖任何现有文件";
+        confirm-text: @tr("Restore");
+        footer-text: @tr("Existing files are never overwritten");
         panel-height: min(
             400px,
             (root.mobile ? 220px : 200px)
@@ -6419,12 +6448,12 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                         }
                         Badge {
-                            text: "\{root.rule-editor-rules-count} 条规则";
+                            text: @tr("Rules: {0}", root.rule-editor-rules-count);
                             tone: root.rule-editor-rules-count > 0 ? 1 : 0;
                         }
                         IconButton {
                             icon: "close";
-                            label: "关闭规则编辑";
+                            label: @tr("Close rule editor");
                             size: 32px;
                             clicked => { root.close-rule-editor(); }
                         }
@@ -6447,7 +6476,7 @@ export component MainWindow inherits Window {
                     }
 
                     if root.rule-editor-loading : Text {
-                        text: "正在读取目录…";
+                        text: @tr("Reading folder…");
                         font-size: Theme.font-small;
                         color: Theme.text-muted;
                     }
@@ -6471,13 +6500,13 @@ export component MainWindow inherits Window {
                             changed(index) => { root.rule-editor-filter-changed(index); }
                         }
                         AppButton {
-                            text: root.rule-editor-all-selected ? "清除" : "全选";
+                            text: root.rule-editor-all-selected ? @tr("Clear") : @tr("Select all");
                             small: true;
                             ghost: true;
                             min-control-width: 56px;
                             enabled: root.mapping-actions-enabled && root.rule-editor-selectable-count > 0;
-                            tooltip: root.rule-editor-all-selected ? "清除当前选择" : "全选当前可见且可操作的条目";
-                            accessible-label: root.rule-editor-all-selected ? "清除规则编辑选择" : "全选规则编辑条目";
+                            tooltip: root.rule-editor-all-selected ? @tr("Clear selection") : @tr("Select all visible actionable items");
+                            accessible-label: root.rule-editor-all-selected ? @tr("Clear rule selection") : @tr("Select all rule items");
                             clicked => { root.rule-editor-select-all(); }
                         }
                         AppButton {
@@ -6598,7 +6627,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         width: 84px;
                                         text: row.contains-ignored && !row.ignored
-                                            ? (root.rule-editor-mode == 0 ? "含不共享项" : "含不同步项")
+                                            ? (root.rule-editor-mode == 0 ? @tr("Contains not-shared items") : @tr("Contains excluded items"))
                                             : "";
                                         font-size: Theme.font-caption;
                                         color: Theme.text-muted;
@@ -6621,7 +6650,7 @@ export component MainWindow inherits Window {
                     }
 
                     if root.rule-editor-truncated : Text {
-                        text: "仅显示前 5000 项；收起部分目录后再查看。";
+                        text: @tr("Showing the first 5000 items; collapse some folders to see the rest.");
                         font-size: Theme.font-caption;
                         color: Theme.text-muted;
                     }
@@ -6633,11 +6662,11 @@ export component MainWindow inherits Window {
     // 已发布目录新增共享排除：说明对严格模式对端副本的影响，默认焦点在取消。
     if root.share-scope-confirm-open : DialogShell {
         open: true;
-        title: "不再共享选中的 \{root.share-scope-confirm-count} 项？";
+        title: @tr("Stop sharing selected items ({0})?", root.share-scope-confirm-count);
         title-icon: "alert";
         cancel-default-focus: true;
-        confirm-text: "不共享";
-        cancel-text: "取消";
+        confirm-text: @tr("Don't share");
+        cancel-text: @tr("Cancel");
         panel-height: 320px;
         cancel => { root.share-scope-cancel(); }
         confirm => { root.share-scope-confirm(); }
@@ -6652,13 +6681,13 @@ export component MainWindow inherits Window {
                 wrap: word-wrap;
             }
             Text {
-                text: "这些项将从共享目录移除，本机文件不受影响。对端下次检查变化时不再看到它们。";
+                text: @tr("These items are removed from the shared folder; local files are untouched. The remote device stops seeing them on the next check.");
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             Text {
-                text: "若对端使用严格同步，已同步的对应副本会在下次同步时移入回收站；宽松模式不会删除对端副本。";
+                text: @tr("If the remote device uses strict sync, its synced copies move to Trash on the next sync; loose mode does not delete remote copies.");
                 font-size: Theme.font-small;
                 color: Theme.warning;
                 wrap: word-wrap;
@@ -6698,14 +6727,14 @@ export component MainWindow inherits Window {
                     padding: Theme.dialog-padding;
                     spacing: Theme.space-3;
                     Text {
-                        text: "退出 LocalSync？";
+                        text: @tr("Quit LocalSync?");
                         vertical-stretch: 0;
                         font-size: Theme.font-heading;
                         font-weight: 600;
                         color: Theme.text;
                     }
                     Text {
-                        text: "同步或检查进行中；退出会中断操作，未完成文件保留在回收站或临时目录。";
+                        text: @tr("Sync or checking is in progress; quitting interrupts it and keeps unfinished files in Trash or the temp folder.");
                         vertical-stretch: 0;
                         font-size: Theme.font-small;
                         color: Theme.text-secondary;
@@ -6717,11 +6746,11 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         AppButton {
-                            text: "继续使用";
+                            text: @tr("Keep using");
                             clicked => { root.cancel-quit(); }
                         }
                         AppButton {
-                            text: "退出";
+                            text: @tr("Quit");
                             danger: true;
                             clicked => { root.confirm-quit(); }
                         }
@@ -6775,7 +6804,7 @@ export component MainWindow inherits Window {
                             overflow: elide;
                         }
                         AppButton {
-                            text: "取消";
+                            text: @tr("Cancel");
                             small: true;
                             ghost: true;
                             clicked => { root.picker-cancel(); }
@@ -6838,11 +6867,11 @@ export component MainWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: Theme.space-2;
                         AppButton {
-                            text: "取消";
+                            text: @tr("Cancel");
                             clicked => { root.picker-cancel(); }
                         }
                         AppButton {
-                            text: "使用此目录";
+                            text: @tr("Use this folder");
                             primary: true;
                             enabled: root.picker-path != "";
                             clicked => { root.picker-select(); }

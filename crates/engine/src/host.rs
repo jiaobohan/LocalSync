@@ -123,6 +123,11 @@ pub enum HostCommand {
         /// 新名字（已按协议限制校验）。
         name: PeerName,
     },
+    /// 保存界面语言偏好（`system` / `zh-CN` / `en`）；只落本机设置，不参与协议。
+    SetUiLocale {
+        /// 语言偏好值。
+        locale: String,
+    },
     /// 取消出站配对 / 拒绝待处理的入站配对请求。
     CancelPair,
     /// 创建映射：本机目录授权给对端，本端拥有 `mapping_id` 与模式。
@@ -753,6 +758,11 @@ pub enum HostEvent {
     },
     /// 本机展示名已更新；后续握手向对端广播新名字。
     DeviceName(PeerName),
+    /// 界面语言偏好；启动时下发保存值，保存后回发新值，清理应用数据后为 `None`。
+    UiLocale {
+        /// 保存的语言偏好；`None` 表示跟随系统。
+        locale: Option<String>,
+    },
     /// 发现列表变化。
     Peers(Vec<PeerView>),
     /// 已配对设备列表（启动、配对成功后与会话建立后下发）。
@@ -1142,6 +1152,8 @@ struct Host {
     announce_shutdown: bool,
     /// 会话 / 配对结束后需要执行一次应用数据清理。
     pending_clear: bool,
+    /// 界面语言偏好（仅用于系统通知文案；不影响协议与会话数据）。
+    ui_locale: Option<String>,
     stop: bool,
 }
 
@@ -1199,6 +1211,7 @@ impl Host {
         let pair_request_ttl = config.pair_request_ttl;
         let (pair_closed_tx, pair_closed_rx) = mpsc::unbounded_channel();
 
+        let ui_locale = engine.store().setting("ui_locale").ok().flatten();
         let mut host = Self {
             endpoint,
             device_id,
@@ -1226,6 +1239,7 @@ impl Host {
             last_peer: None,
             announce_shutdown: false,
             pending_clear: false,
+            ui_locale,
             stop: false,
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
@@ -1238,6 +1252,9 @@ impl Host {
             data_dir: host.data_dir.clone(),
             key_protection,
             peer_name: local_name,
+        });
+        host.emit(HostEvent::UiLocale {
+            locale: host.ui_locale.clone(),
         });
         host.emit_mappings();
         host.emit_trusted();
@@ -1497,11 +1514,23 @@ impl Host {
         self.emit_name_filters();
         self.emit_trash(None);
         self.emit_trash_count();
+        self.ui_locale = None;
+        self.emit(HostEvent::UiLocale { locale: None });
         self.emit(HostEvent::AppDataCleared {
             peer_name: name,
             trash_failed,
             trash_error,
         });
+    }
+
+    /// 系统通知正文使用中文还是英文；跟随界面语言偏好，未设置时按系统语言。
+    fn notification_in_chinese(&self) -> bool {
+        match self.ui_locale.as_deref() {
+            Some("zh-CN") => true,
+            Some("en") => false,
+            _ => localsync_platform::system_locale()
+                .is_some_and(|tag| tag.to_ascii_lowercase().starts_with("zh")),
+        }
     }
 
     /// 导出最近的会话日志：只读数据库，不触发同步也不改状态。
@@ -1571,6 +1600,27 @@ impl Host {
                         self.endpoint.set_display_name(name.clone());
                         self.pending_name_notice = Some(name.clone());
                         self.emit(HostEvent::DeviceName(name));
+                    }
+                    Err(error) => self.error(&error),
+                }
+            }
+            HostCommand::SetUiLocale { locale } => {
+                let normalized = match locale.as_str() {
+                    "zh-CN" => "zh-CN",
+                    "en" => "en",
+                    _ => "system",
+                }
+                .to_owned();
+                match self
+                    .engine
+                    .store_mut()
+                    .set_setting("ui_locale", &normalized)
+                {
+                    Ok(()) => {
+                        self.ui_locale = Some(normalized.clone());
+                        self.emit(HostEvent::UiLocale {
+                            locale: Some(normalized),
+                        });
                     }
                     Err(error) => self.error(&error),
                 }
@@ -2504,8 +2554,14 @@ impl Host {
         };
 
         // 同步期前台服务（Android）：只在会话期间存在，通知正文由进度节流更新。
-        localsync_platform::foreground::start("LocalSync", "正在同步…");
+        let syncing_text = if self.notification_in_chinese() {
+            "正在同步…"
+        } else {
+            "Syncing…"
+        };
+        localsync_platform::foreground::start("LocalSync", syncing_text);
 
+        let notification_zh = self.notification_in_chinese();
         let choices: HashMap<PathKey, ConflictChoice> = choices.into_iter().collect();
         let events = self.events.clone();
         let mut last_notified = std::time::Instant::now();
@@ -2526,14 +2582,22 @@ impl Host {
             // 通知只含控制信息，不出现文件名或路径。
             if last_notified.elapsed() >= std::time::Duration::from_secs(1) {
                 let text = if update.bytes_total == 0 {
-                    "正在同步…".to_owned()
+                    if notification_zh {
+                        "正在同步…".to_owned()
+                    } else {
+                        "Syncing…".to_owned()
+                    }
                 } else {
                     let percent = update
                         .bytes_done
                         .saturating_mul(100)
                         .checked_div(update.bytes_total)
                         .unwrap_or(0);
-                    format!("已传输 {percent}%")
+                    if notification_zh {
+                        format!("已传输 {percent}%")
+                    } else {
+                        format!("Transferred {percent}%")
+                    }
                 };
                 localsync_platform::foreground::update("LocalSync", &text);
                 last_notified = std::time::Instant::now();
