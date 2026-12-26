@@ -762,6 +762,8 @@ async fn pair_wait(
 ) -> Result<(), CliError> {
     let limit = timeout.unwrap_or(Duration::from_secs(600));
     let deadline = Instant::now() + limit;
+    // 固定入站握手 future：发现事件先到时不能丢弃正在握手的连接。
+    let mut accept = Box::pin(endpoint.accept());
 
     loop {
         let remaining = remaining_until(deadline).ok_or_else(|| {
@@ -769,7 +771,7 @@ async fn pair_wait(
         })?;
 
         tokio::select! {
-            accepted = tokio::time::timeout(remaining, endpoint.accept()) => {
+            accepted = tokio::time::timeout(remaining, accept.as_mut()) => {
                 match accepted {
                     Err(_) => {
                         return Err(CliError::Message(format!(
@@ -779,6 +781,7 @@ async fn pair_wait(
                     }
                     Ok(Err(error)) => return Err(error.into()),
                     Ok(Ok(session)) => {
+                        accept = Box::pin(endpoint.accept());
                         let peer_id = session.peer_device_id();
                         match session.establish(None).await {
                             Ok(info) => match pair_over_session(profile, &session, &info, gate).await {

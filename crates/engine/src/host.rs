@@ -16,8 +16,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1111,8 +1113,40 @@ impl Drop for DiscoveryNetworkGuard {
     }
 }
 
+/// 入站接受 / 握手 future。
+///
+/// 传输层要把 `Incoming` 握完才返回 `Session`；在 `tokio::select!` 里直接
+/// `endpoint.accept()` 时，其它分支一旦先就绪就会丢弃这个正在握手的 future，
+/// quinn 随之以握手被中止关闭连接。把 future 固定在循环外跨轮复用，取消某个
+/// 分支只取消外层等待，不会中断已开始的握手。
+struct IncomingAccept {
+    endpoint: Arc<PeerEndpoint>,
+    future: Pin<Box<dyn Future<Output = std::result::Result<Session, TransportError>> + Send>>,
+}
+
+impl IncomingAccept {
+    fn new(endpoint: Arc<PeerEndpoint>) -> Self {
+        let future = boxed_accept(Arc::clone(&endpoint));
+        Self { endpoint, future }
+    }
+
+    async fn next(&mut self) -> std::result::Result<Session, TransportError> {
+        let result = self.future.as_mut().await;
+        self.future = boxed_accept(Arc::clone(&self.endpoint));
+        result
+    }
+}
+
+fn boxed_accept(
+    endpoint: Arc<PeerEndpoint>,
+) -> Pin<Box<dyn Future<Output = std::result::Result<Session, TransportError>> + Send>> {
+    Box::pin(async move { endpoint.accept().await })
+}
+
 struct Host {
     endpoint: Arc<PeerEndpoint>,
+    /// 跨阶段复用的入站接受 future：入站握手不会被任意循环里的其它唤醒取消。
+    incoming: IncomingAccept,
     device_id: DeviceId,
     listen: SocketAddr,
     data_dir: PathBuf,
@@ -1210,10 +1244,12 @@ impl Host {
         }
         let pair_request_ttl = config.pair_request_ttl;
         let (pair_closed_tx, pair_closed_rx) = mpsc::unbounded_channel();
+        let incoming = IncomingAccept::new(Arc::clone(&endpoint));
 
         let ui_locale = engine.store().setting("ui_locale").ok().flatten();
         let mut host = Self {
             endpoint,
+            incoming,
             device_id,
             listen,
             data_dir: config.data_dir,
@@ -1293,7 +1329,7 @@ impl Host {
                         Some(command) => Wake::Command(command),
                         None => break,
                     },
-                    accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+                    accepted = self.incoming.next() => Wake::Inbound(Box::new(accepted)),
                     message = async {
                         match pending_session {
                             Some(session) => Some(session.recv_message().await),
@@ -1312,11 +1348,10 @@ impl Host {
                 Wake::Command(command) => self.handle_idle_command(command).await,
                 Wake::Inbound(result) => match *result {
                     Ok(session) => self.serve_session(session).await,
+                    Err(TransportError::EndpointClosed) => break,
                     Err(error) => {
-                        if !matches!(error, TransportError::EndpointClosed) {
-                            self.error(&error);
-                        }
-                        break;
+                        // 单条入站握手失败不应结束整个宿主；记录原因后继续监听。
+                        self.error(&error);
                     }
                 },
                 Wake::PendingMessage(result) => self.handle_pending_pair_message(result).await,
@@ -2162,7 +2197,7 @@ impl Host {
                             None => std::future::pending().await,
                         }
                     } => Wake::PendingMessage(message),
-                    accepted = self.endpoint.accept() => Wake::Inbound(Box::new(accepted)),
+                    accepted = self.incoming.next() => Wake::Inbound(Box::new(accepted)),
                     closed = self.pair_closed_rx.recv() => Wake::PairClosed(closed),
                     () = wait_until(pair_deadline) => Wake::PairTimeout,
                     () = wait_until(listing_deadline) => Wake::ListingDeadline,
@@ -2291,11 +2326,12 @@ impl Host {
                 }
                 Wake::Inbound(result) => match *result {
                     Ok(second) => self.handle_second_connection(second).await,
-                    Err(error) => {
-                        if !matches!(error, TransportError::EndpointClosed) {
-                            self.error(&error);
-                        }
+                    Err(TransportError::EndpointClosed) => {
                         return Some("端点已关闭".to_owned());
+                    }
+                    Err(error) => {
+                        // 第二条入站连接握手失败不能打断当前会话。
+                        self.error(&error);
                     }
                 },
                 Wake::PendingMessage(result) => self.handle_pending_pair_message(result).await,
@@ -2852,7 +2888,7 @@ impl Host {
             } else {
                 tokio::select! {
                     biased;
-                    accepted = self.endpoint.accept() => Wake::Accepted(Box::new(accepted)),
+                    accepted = self.incoming.next() => Wake::Accepted(Box::new(accepted)),
                     result = async {
                         match dial.as_mut() {
                             Some(receiver) => receiver

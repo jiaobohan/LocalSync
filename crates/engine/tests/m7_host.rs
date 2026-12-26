@@ -7,8 +7,12 @@
 
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -132,6 +136,61 @@ async fn pair(a: &mut HostHandle, b: &mut HostHandle) {
         matches!(event, HostEvent::Paired { .. })
     })
     .await;
+}
+
+/// 本地 UDP 延迟代理：把客户端发往代理地址的报文转发给宿主，宿主回包延迟
+/// 指定时间后再交给客户端；返回代理地址与“宿主已回出首个握手包”的信号。
+async fn delaying_udp_proxy(
+    target: SocketAddr,
+    delay: Duration,
+) -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    let client_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let upstream_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_addr = client_socket.local_addr().unwrap();
+    let client_addr = Arc::new(Mutex::new(None::<SocketAddr>));
+    let (server_replied_tx, server_replied_rx) = tokio::sync::oneshot::channel();
+
+    let client_to_upstream = {
+        let client_socket = Arc::clone(&client_socket);
+        let upstream_socket = Arc::clone(&upstream_socket);
+        let client_addr = Arc::clone(&client_addr);
+        tokio::spawn(async move {
+            let mut buf = vec![0_u8; 65535];
+            loop {
+                let (len, source) = client_socket.recv_from(&mut buf).await.unwrap();
+                *client_addr.lock().unwrap() = Some(source);
+                upstream_socket.send_to(&buf[..len], target).await.unwrap();
+            }
+        })
+    };
+    let upstream_to_client = {
+        let client_socket = Arc::clone(&client_socket);
+        let upstream_socket = Arc::clone(&upstream_socket);
+        let client_addr = Arc::clone(&client_addr);
+        tokio::spawn(async move {
+            let mut buf = vec![0_u8; 65535];
+            let mut server_replied_tx = Some(server_replied_tx);
+            loop {
+                let (len, _) = upstream_socket.recv_from(&mut buf).await.unwrap();
+                if let Some(tx) = server_replied_tx.take() {
+                    let _ = tx.send(());
+                }
+                let Some(destination) = *client_addr.lock().unwrap() else {
+                    continue;
+                };
+                tokio::time::sleep(delay).await;
+                client_socket
+                    .send_to(&buf[..len], destination)
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    // 测试结束前代理任务随运行时一起回收。
+    tokio::spawn(async move {
+        let _ = (client_to_upstream.await, upstream_to_client.await);
+    });
+    (proxy_addr, server_replied_rx)
 }
 
 async fn connect(handle: &mut HostHandle, addr: std::net::SocketAddr) {
@@ -2370,6 +2429,52 @@ async fn disconnect_during_reconcile_ends_session_and_reports_terminal_state() {
     .await;
     assert!(matches!(event, HostEvent::Disconnected { .. }));
 
+    drop(b);
+    let _ = fs::remove_dir_all(&a_data);
+    let _ = fs::remove_dir_all(&b_data);
+}
+
+/// 入站握手进行中宿主仍有其它唤醒（命令 / 旧配对关闭通知）时，握手不能被
+/// `select!` 取消掉，否则对端会看到“握手中被对端中止”。
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn inbound_handshake_survives_unrelated_wakeups() {
+    let a_data = temp_dir("handshake-wake-a");
+    let b_data = temp_dir("handshake-wake-b");
+    let mut a = host(&a_data, "a");
+    let mut b = host(&b_data, "b");
+    wait_for(&mut a, "A 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    wait_for(&mut b, "B 就绪", |event| {
+        matches!(event, HostEvent::Ready { .. })
+    })
+    .await;
+    pair(&mut a, &mut b).await;
+
+    let (proxy_addr, server_replied) =
+        delaying_udp_proxy(a.listen_addr(), Duration::from_millis(150)).await;
+    b.send(HostCommand::Connect {
+        target: HostTarget::Direct(proxy_addr),
+    });
+    tokio::time::timeout(Duration::from_secs(5), server_replied)
+        .await
+        .expect("等待 A 发出握手响应超时")
+        .unwrap();
+
+    // 此时 A 已接受入站并在等握手完成；任何其它唤醒都不能丢掉这条连接。
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        a.send(HostCommand::SetDetailPeer { peer: None });
+    }
+    wait_for(
+        &mut b,
+        "连接建立",
+        |event| matches!(event, HostEvent::Connected(connection) if connection.trusted),
+    )
+    .await;
+
+    drop(a);
     drop(b);
     let _ = fs::remove_dir_all(&a_data);
     let _ = fs::remove_dir_all(&b_data);
