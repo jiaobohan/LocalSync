@@ -2518,7 +2518,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "localsync-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "localsync-diff",
  "localsync-discovery",
@@ -2537,14 +2537,14 @@ dependencies = [
 
 [[package]]
 name = "localsync-diff"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "localsync-proto",
 ]
 
 [[package]]
 name = "localsync-discovery"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "if-addrs",
  "localsync-proto",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-engine"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake3",
  "localsync-diff",
@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-fs"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake3",
  "localsync-platform",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-identity"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake3",
  "localsync-proto",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-pairing"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake3",
  "localsync-proto",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-platform"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "jni 0.22.4",
  "localsync-identity",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-proto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bincode",
  "localsync-testkit",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-store"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "localsync-proto",
  "rusqlite",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-testkit"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bincode",
  "localsync-diff",
@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-transport"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "localsync-identity",
  "localsync-proto",
@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "localsync-ui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "embed-resource",
