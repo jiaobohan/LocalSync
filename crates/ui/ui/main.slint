@@ -745,6 +745,8 @@ export struct RemoteFileRow {
 // 本机身份明细：固定标签宽度，保证桌面 / 移动端数值列对齐。
 component SelfDetails inherits VerticalBox {
     in property <string> name;
+    // 当前应用版本（含界面语言前缀），位于「导出日志」左侧。
+    in property <string> app-version;
     in property <string> device-id;
     in property <string> device-id-full;
     in property <string> listen;
@@ -923,7 +925,16 @@ component SelfDetails inherits VerticalBox {
             spacing: Theme.space-2;
             cross-axis-alignment: center;
 
-            Rectangle { horizontal-stretch: 1; }
+            // 版本靠右贴近导出日志，窄宽度下省略而不挤压维护按钮。
+            Text {
+                text: root.app-version;
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                horizontal-stretch: 1;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
             AppButton {
                 text: @tr("Export logs");
                 small: true;
@@ -1578,6 +1589,8 @@ export component MainWindow inherits Window {
     in property <string> device-id: "—";
     in property <string> device-id-full: "";
     in property <string> device-name: "";
+    // 当前应用版本（含界面语言前缀），由宿主注入并随界面语言刷新。
+    in property <string> app-version: "";
     in-out property <string> device-name-input: "";
     in property <string> listen: "—";
     in property <string> protection: "—";
@@ -3393,6 +3406,7 @@ export component MainWindow inherits Window {
                             padding: Theme.space-3;
                             SelfDetails {
                                 name: root.device-name;
+                                app-version: root.app-version;
                                 device-id: root.device-id;
                                 device-id-full: root.device-id-full;
                                 listen: root.listen;

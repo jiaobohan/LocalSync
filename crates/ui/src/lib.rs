@@ -52,6 +52,8 @@ use generated::{
 };
 
 const LISTEN_ADDR: &str = "0.0.0.0:0";
+/// 界面展示的当前应用版本，取 workspace 版本。
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 桌面窗口宽度低于该值：侧边导航收成图标栏，设备详情改单栏。
 const NARROW_WIDTH: f32 = 860.0;
 /// 桌面窗口宽度 / 高度低于该值：卡片与说明文字进入紧凑排版。
@@ -61,6 +63,14 @@ const COMPACT_HEIGHT: f32 = 560.0;
 const SHORT_HEIGHT: f32 = 560.0;
 /// 对方目录树一次最多渲染的行数；超出的部分提示用户收起目录后再看。
 const REMOTE_ROW_LIMIT: usize = 5000;
+
+/// 刷新本机页身份卡片中的应用版本文案（含当前界面语言前缀）。
+fn sync_app_version(window: &MainWindow) {
+    let label: SharedString = t!("Version {}", APP_VERSION).into();
+    if window.get_app_version() != label {
+        window.set_app_version(label);
+    }
+}
 
 /// 按窗口逻辑尺寸刷新布局断点；运行期轮询与测试夹具共用同一份判定。
 /// Android 全文件权限：桌面返回 `None`，整行入口隐藏；Android 每 1 s 重查一次，
@@ -201,6 +211,7 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     window.set_picker_entries(ModelRc::from(Rc::clone(&models.picker_entries)));
     window.set_preview_filters(ModelRc::from(Rc::clone(&models.preview_filters)));
     window.set_status(t!("Waiting for host to become ready…").into());
+    sync_app_version(&window);
     sync_storage_permission(&window);
     sync_notification_permission(&window);
 
@@ -5890,6 +5901,7 @@ fn apply_ui_locale(
         eprintln!("[localsync-ui] 加载界面翻译失败：{error}");
     }
     window.set_language_index(preference.index());
+    sync_app_version(window);
     sync_storage_permission(window);
     sync_notification_permission(window);
     refresh_views(window, state, models);
@@ -8871,6 +8883,7 @@ mod tests {
         i18n::set_locale(i18n::Locale::ZhCn);
         let window = MainWindow::new().unwrap();
         let _ = i18n::apply_slint_locale();
+        sync_app_version(&window);
         window
     }
 
@@ -14311,6 +14324,32 @@ mod tests {
         let center_y = hits.iter().map(|(_, y)| *y).sum::<u32>() as f32 / hits.len() as f32;
         click_at(&harness.window, center_x, center_y);
         assert_eq!(harness.window.get_dialog(), "clear-data");
+    }
+
+    /// 本机页身份卡片在「导出日志」左侧显示当前应用版本，并随界面语言切换。
+    #[test]
+    fn local_identity_shows_app_version_and_follows_language() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        assert_eq!(
+            h.window.get_app_version(),
+            format!("版本 {}", env!("CARGO_PKG_VERSION"))
+        );
+        h.window.set_tab(1);
+        show_sized(&h.window, 360.0, 760.0);
+        let _ = h.window.window().take_snapshot();
+
+        apply_ui_locale(&h.window, &mut h.state, &h.models, LocalePreference::En);
+        assert_eq!(
+            h.window.get_app_version(),
+            format!("Version {}", env!("CARGO_PKG_VERSION"))
+        );
+        apply_ui_locale(&h.window, &mut h.state, &h.models, LocalePreference::ZhCn);
+        assert_eq!(
+            h.window.get_app_version(),
+            format!("版本 {}", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]

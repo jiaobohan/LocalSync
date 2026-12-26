@@ -1651,6 +1651,9 @@ msgstr "校验有 {} 处差异；请重新检查。"
 msgid "Verification failed"
 msgstr "校验未通过"
 
+msgid "Version {}"
+msgstr "版本 {}"
+
 msgid "View all"
 msgstr "查看全部"
 
