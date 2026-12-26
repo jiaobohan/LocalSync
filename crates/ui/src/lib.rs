@@ -259,8 +259,8 @@ fn run_ui(data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             let minimized = window_minimized(&window);
             let focused = window_focused(&window);
             let restored = (visible && !last_visible) || (!minimized && last_minimized);
-            if restored || (focused && !last_focused) {
-                // Windows 软件渲染器在任务栏隐藏 / 恢复或重新获得焦点后可能沿用旧的
+            if restored {
+                // Windows 软件渲染器在任务栏隐藏 / 恢复后可能沿用旧的
                 // damage 区域，只 request_redraw 会留下未重绘的透明区域。用一个全屏、
                 // 极低透明度的覆盖层反复出现 / 消失，连续强制整窗进入脏区。
                 set_window_opaque(&window);
@@ -879,18 +879,25 @@ fn wire_callbacks(
         let state = Rc::clone(state);
         let models = models.clone();
         move |index| {
-            let Some(window) = weak.upgrade() else {
-                return;
-            };
             let preference = LocalePreference::from_index(index);
-            apply_ui_locale(&window, &mut state.borrow_mut(), &models, preference);
-            if !host.borrow().send(HostCommand::SetUiLocale {
-                locale: preference.as_setting().to_owned(),
-            }) {
-                window.set_status_error(true);
-                window.set_status_kind(3);
-                window.set_status(t!("Host stopped").into());
-            }
+            let weak = weak.clone();
+            let host = Rc::clone(&host);
+            let state = Rc::clone(&state);
+            let models = models.clone();
+            // 等下拉弹层关闭后再切换语言，避免在弹层仍打开时重建模型和文案导致抖动。
+            Timer::single_shot(Duration::from_millis(1), move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                apply_ui_locale(&window, &mut state.borrow_mut(), &models, preference);
+                if !host.borrow().send(HostCommand::SetUiLocale {
+                    locale: preference.as_setting().to_owned(),
+                }) {
+                    window.set_status_error(true);
+                    window.set_status_kind(3);
+                    window.set_status(t!("Host stopped").into());
+                }
+            });
         }
     });
 
@@ -3298,12 +3305,12 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             }
         }
         HostEvent::UiLocale { locale } => {
-            apply_ui_locale(
-                window,
-                state,
-                models,
-                LocalePreference::from_setting(locale.as_deref()),
-            );
+            let preference = LocalePreference::from_setting(locale.as_deref());
+            if preference != state.locale_preference {
+                apply_ui_locale(window, state, models, preference);
+            } else {
+                window.set_language_index(preference.index());
+            }
         }
         HostEvent::DeviceName(name) => {
             window.set_device_name(name.to_string().into());
@@ -15372,6 +15379,13 @@ mod tests {
             "Share scope · All shared"
         );
         assert_eq!(h.window.get_picker_title(), "Choose folder");
+
+        // 宿主回发相同语言设置时不再重建界面，避免选择后二次刷新造成抖动。
+        h.window.set_status("keep".into());
+        h.apply(HostEvent::UiLocale {
+            locale: Some("en".to_owned()),
+        });
+        assert_eq!(h.window.get_status(), "keep");
 
         apply_ui_locale(&h.window, &mut h.state, &h.models, LocalePreference::ZhCn);
         assert_eq!(i18n::current_locale(), i18n::Locale::ZhCn);

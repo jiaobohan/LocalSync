@@ -759,7 +759,7 @@ component SelfDetails inherits VerticalBox {
     in property <bool> show-notifications;
     in property <string> notification-permission;
     in property <bool> notification-granted;
-    in property <int> language-index;
+    in-out property <int> language-index;
     callback language-changed(index: int);
 
     callback edit-name();
@@ -902,10 +902,11 @@ component SelfDetails inherits VerticalBox {
     HorizontalBox {
         spacing: Theme.space-2;
         FieldLabel { text: @tr("Language"); width: 76px; vertical-alignment: center; }
-        Segmented {
-            options: [@tr("Follow system"), "简体中文", "English"];
-            current-index: root.language-index;
-            changed(index) => { root.language-changed(index); }
+        ComboBox {
+            model: [@tr("Follow system"), "简体中文", "English"];
+            current-index <=> root.language-index;
+            horizontal-stretch: 1;
+            selected(value) => { root.language-changed(root.language-index); }
         }
     }
 
@@ -1928,7 +1929,7 @@ export component MainWindow inherits Window {
     in property <bool> show-notification-permission: false;
     in property <string> notification-permission: @tr("Granted");
     in property <bool> notification-granted: false;
-    in property <int> language-index: 0;
+    in-out property <int> language-index: 0;
 
     callback language-changed(index: int);
     callback edit-device-name();
@@ -3404,7 +3405,7 @@ export component MainWindow inherits Window {
                                 show-notifications: root.show-notification-permission;
                                 notification-permission: root.notification-permission;
                                 notification-granted: root.notification-granted;
-                                language-index: root.language-index;
+                                language-index <=> root.language-index;
                                 language-changed(index) => { root.language-changed(index); }
                                 edit-name => { root.edit-device-name(); }
                                 grant-storage => { root.request-storage-permission(); }
