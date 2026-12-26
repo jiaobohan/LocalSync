@@ -1778,6 +1778,16 @@ export component MainWindow inherits Window {
     out property <length> local-content-height: 0px;
     // 设备列表页整页滚动的内容高度（布局回归）。
     out property <length> device-content-height: 0px;
+    // 三页 PageHeader 标题原点（布局回归）：移动端必须共享同一字号与顶距。
+    out property <length> device-title-left: 0px;
+    out property <length> device-title-top: 0px;
+    out property <length> device-title-font-size: 0px;
+    out property <length> local-title-left: 0px;
+    out property <length> local-title-top: 0px;
+    out property <length> local-title-font-size: 0px;
+    out property <length> trash-title-left: 0px;
+    out property <length> trash-title-top: 0px;
+    out property <length> trash-title-font-size: 0px;
     // 入站配对请求提示条高度（布局回归）：必须保持单行紧凑。
     out property <length> pair-hint-height: root.pair-request-count > 0 && !root.discovery-open ? Theme.pair-hint-height : 0px;
     // 「添加设备」子窗口的面板尺寸、正文自然高度与正文可视高度（布局回归）。
@@ -2186,6 +2196,14 @@ export component MainWindow inherits Window {
                             action-primary: root.trusted.length == 0;
                             action-enabled: !root.syncing && !root.previewing;
                             action => { root.discovery-open = true; }
+                            init => {
+                                root.device-title-left = self.title-left;
+                                root.device-title-top = self.title-top;
+                                root.device-title-font-size = self.title-font-size;
+                            }
+                            changed title-left => { root.device-title-left = self.title-left; }
+                            changed title-top => { root.device-title-top = self.title-top; }
+                            changed title-font-size => { root.device-title-font-size = self.title-font-size; }
 
                             Badge {
                                 text: root.connected ? @tr("Connected") : root.trusted.length > 0 ? @tr("Not connected") : @tr("Get started");
@@ -3397,6 +3415,14 @@ export component MainWindow inherits Window {
                     PageHeader {
                         title: @tr("This device");
                         large: root.mobile;
+                        init => {
+                            root.local-title-left = self.title-left;
+                            root.local-title-top = self.title-top;
+                            root.local-title-font-size = self.title-font-size;
+                        }
+                        changed title-left => { root.local-title-left = self.title-left; }
+                        changed title-top => { root.local-title-top = self.title-top; }
+                        changed title-font-size => { root.local-title-font-size = self.title-font-size; }
                     }
 
                     // 身份卡片：单一标签列，桌面与移动端的三行数值严格对齐。
@@ -3845,6 +3871,14 @@ export component MainWindow inherits Window {
                             subtitle: root.trash-open ? root.trash-open-path : root.trash-summary;
                             large: true;
                             spread: true;
+                            init => {
+                                root.trash-title-left = self.title-left;
+                                root.trash-title-top = self.title-top;
+                                root.trash-title-font-size = self.title-font-size;
+                            }
+                            changed title-left => { root.trash-title-left = self.title-left; }
+                            changed title-top => { root.trash-title-top = self.title-top; }
+                            changed title-font-size => { root.trash-title-font-size = self.title-font-size; }
 
                             Rectangle { horizontal-stretch: 1; }
 

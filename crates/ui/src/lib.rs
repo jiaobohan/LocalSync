@@ -13519,10 +13519,25 @@ mod tests {
         h.apply(ready_event());
         h.window.set_tab(0);
         let devices = h.render(360.0, 760.0);
+        let device_title = (
+            h.window.get_device_title_left(),
+            h.window.get_device_title_top(),
+            h.window.get_device_title_font_size(),
+        );
         h.window.set_tab(1);
         let local = h.render(360.0, 760.0);
+        let local_title = (
+            h.window.get_local_title_left(),
+            h.window.get_local_title_top(),
+            h.window.get_local_title_font_size(),
+        );
         h.window.set_tab(3);
         let trash = h.render(360.0, 760.0);
+        let trash_title = (
+            h.window.get_trash_title_left(),
+            h.window.get_trash_title_top(),
+            h.window.get_trash_title_font_size(),
+        );
 
         // 三页顶部都是同一页面背景，不再有白色品牌栏。
         let background = devices.get_pixel(0, 0);
@@ -13531,26 +13546,23 @@ mod tests {
         let [r, g, b, _] = background.0;
         assert!(r < 250 && g < 250 && b < 250, "顶部仍有常驻顶栏背景");
 
-        // 标题墨迹的左边界与上边界应落在同一基线（字号与顶距一致）。
-        let title_origin = |image: &image::RgbaImage| {
-            let mut origin = (u32::MAX, u32::MAX);
-            for y in 0..140 {
-                for x in 0..120 {
-                    let [r, g, b, _] = image.get_pixel(x, y).0;
-                    if u32::from(r) + u32::from(g) + u32::from(b) < 300 {
-                        origin = (origin.0.min(x), origin.1.min(y));
-                    }
-                }
-            }
-            origin
-        };
-        let expected = title_origin(&devices);
-        for (name, image) in [("本机页", &local), ("回收站页", &trash)] {
-            let origin = title_origin(image);
-            assert_eq!(origin.1, expected.1, "{name}标题顶距漂移");
+        // 标题布局原点与字号应一致；用布局坐标避免不同字形墨迹差异。
+        assert!(
+            device_title.0 > 0.0 && device_title.1 > 0.0 && device_title.2 > 0.0,
+            "设备页标题坐标未随布局更新：{device_title:?}"
+        );
+        for (name, origin) in [("本机页", local_title), ("回收站页", trash_title)] {
             assert!(
-                origin.0.abs_diff(expected.0) <= 2,
-                "{name}标题左边距漂移：{origin:?} vs {expected:?}"
+                (origin.1 - device_title.1).abs() < 0.5,
+                "{name}标题顶距漂移：{origin:?} vs {device_title:?}"
+            );
+            assert!(
+                (origin.0 - device_title.0).abs() < 0.5,
+                "{name}标题左边距漂移：{origin:?} vs {device_title:?}"
+            );
+            assert!(
+                (origin.2 - device_title.2).abs() < 0.5,
+                "{name}标题字号漂移：{origin:?} vs {device_title:?}"
             );
         }
 
@@ -13562,10 +13574,16 @@ mod tests {
             connected.as_raw() != devices.as_raw(),
             "设备页应展示连接状态与断开入口"
         );
-        assert_eq!(
-            title_origin(&connected).1,
-            expected.1,
-            "连接状态不应额外占用页面高度"
+        let connected_title = (
+            h.window.get_device_title_left(),
+            h.window.get_device_title_top(),
+            h.window.get_device_title_font_size(),
+        );
+        assert!(
+            (connected_title.1 - device_title.1).abs() < 0.5
+                && (connected_title.0 - device_title.0).abs() < 0.5
+                && (connected_title.2 - device_title.2).abs() < 0.5,
+            "连接状态不应挤动页头标题：{connected_title:?} vs {device_title:?}"
         );
     }
 

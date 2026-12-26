@@ -601,6 +601,11 @@ export component PageHeader inherits HorizontalBox {
     in property <bool> action-primary: true;
     in property <bool> action-enabled: true;
     out property <length> action-height: 0px;
+    /// 标题文本在窗口坐标系中的左上角（布局回归：跨页标题对齐）。
+    out property <length> title-left: title-text.absolute-position.x;
+    out property <length> title-top: title-text.absolute-position.y;
+    /// 标题字号（布局回归：跨页标题字号一致）。
+    out property <length> title-font-size: title-text.font-size;
     callback action;
 
     padding: 0px;
@@ -622,7 +627,7 @@ export component PageHeader inherits HorizontalBox {
             alignment: root.spread ? stretch : start;
             spacing: Theme.space-2;
 
-            Text {
+            title-text := Text {
                 text: root.title;
                 horizontal-stretch: 0;
                 font-size: root.large ? Theme.font-display-sm : Theme.font-display;
