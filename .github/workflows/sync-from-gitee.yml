@@ -1,0 +1,112 @@
+# One-way sync from Gitee to GitHub daily at 02:23 Beijing time (plus manual
+# runs).
+#
+# The Gitee repository stays the development source of truth: this workflow
+# mirrors the `main` branch and every tag from Gitee to the GitHub repository
+# (`main` is force-updated, tags are added/updated, and tags removed on Gitee
+# are deleted) so the tag-only release workflow (`release.yml`) can build the
+# tagged commit. Other GitHub branches are left untouched. Existing GitHub
+# Releases are not deleted by this workflow. The Gitee repository is public
+# and fetched over HTTPS without credentials.
+#
+# Pushes made with the default GITHUB_TOKEN do not trigger other workflows, so
+# the sync pushes with the `SYNC_TOKEN` repository secret (fine-grained PAT
+# with Contents: read and write AND Workflows: read and write). The Workflows
+# permission is required whenever a synced commit changes files under
+# `.github/workflows/`, otherwise GitHub rejects the push. Without that secret
+# the job fails before pushing; tags synced with GITHUB_TOKEN would not start
+# `release.yml`.
+#
+# GitHub only evaluates `schedule` on the default branch, so the workflow file
+# must exist there first (push `main` or at least this file once). Scheduled
+# workflows can be delayed and GitHub disables them after 60 days without
+# repository activity; `workflow_dispatch` runs the sync manually. If automatic
+# runs stop while the workflow is enabled and manual runs still work (for
+# example after the associated actor account is suspended or removed), commit a
+# change to the cron schedule on the default branch to reactivate the schedule.
+
+name: Sync from Gitee
+
+on:
+  schedule:
+    # Daily at 02:23 Beijing time (UTC+8), i.e. 18:23 UTC the previous day;
+    # off the top of the hour to reduce queueing.
+    - cron: "23 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-from-gitee
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Mirror Gitee main branch and tags
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          # Do not persist the default GITHUB_TOKEN: checkout writes it into
+          # `http.https://github.com/.extraheader`, which overrides the PAT in
+          # the origin URL and makes pushes run as `github-actions[bot]`.
+          persist-credentials: false
+
+      - name: Sync main branch and tags from Gitee
+        shell: bash
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          GITEE_REPO: "${{ vars.GITEE_REPO || 'https://gitee.com/jiaobohan/local-sync.git' }}"
+        run: |
+          set -euo pipefail
+          if [ -z "${SYNC_TOKEN:-}" ]; then
+            echo "::error::Repository secret SYNC_TOKEN is missing. Create a fine-grained PAT with Contents: Read and write and Workflows: Read and write, then add it as SYNC_TOKEN."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove gitee 2>/dev/null || true
+          git remote add gitee "$GITEE_REPO"
+          git fetch --force --prune --prune-tags gitee \
+            '+refs/heads/main:refs/remotes/gitee/main' \
+            '+refs/tags/*:refs/tags/*'
+
+          # Use the PAT instead of the default checkout token: pushes made with
+          # GITHUB_TOKEN do not trigger release.yml on new tags.
+          git remote set-url origin \
+            "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git config --local --unset-all 'http.https://github.com/.extraheader' 2>/dev/null || true
+
+          # Gitee is the source of truth: force-update main only.
+          git push origin --force "refs/remotes/gitee/main:refs/heads/main"
+
+          # Delete GitHub tags that no longer exist on Gitee (the fetch above
+          # already pruned the local tag set to match Gitee).
+          cleanup_failed=0
+          remote_tags=$(git ls-remote --tags origin \
+            | awk '{ print $2 }' \
+            | sed 's#^refs/tags/##; s#\^{}$##' \
+            | sort -u)
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              continue
+            fi
+            echo "Deleting GitHub tag no longer on Gitee: $tag"
+            if ! git push origin --delete "refs/tags/$tag"; then
+              echo "::warning::Could not delete GitHub tag '$tag' (tag protection?); it is stale on GitHub"
+              cleanup_failed=1
+            fi
+          done <<<"$remote_tags"
+
+          # New tags go last so release.yml runs against the updated main.
+          git push origin --force --tags
+
+          if [ "$cleanup_failed" -ne 0 ]; then
+            echo "::error::Some stale refs could not be deleted (tag protection rules); fix them on GitHub and re-run."
+            exit 1
+          fi
