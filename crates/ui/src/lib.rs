@@ -1069,6 +1069,7 @@ fn wire_callbacks(
             return;
         };
         if shared.borrow().syncing {
+            clear_toast(&window, &mut shared.borrow_mut());
             window.set_status_kind(2);
             window.set_status(t!("Syncing; disconnect after it finishes.").into());
             return;
@@ -3305,6 +3306,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 let detail = trash_error
                     .map(|error| i18n::localize_host_detail(&error))
                     .unwrap_or_else(|| t!("Failed to remove a trash copy"));
+                clear_toast(window, state);
                 window.set_status_kind(2);
                 window.set_status(
                     t!("App data cleared, but {trash_failed} trash copies could not be deleted: {detail}", trash_failed, detail)
@@ -3468,9 +3470,11 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             }
             refresh_remote_view(window, state, models);
             refresh_views(window, state, models);
+            // 页内通知条已常驻同一句话；再弹 Toast 就是两条同文提示。
+            // 旧 Toast（如配对成功的「可以连接」）也不能与断开提示同时悬浮。
+            clear_toast(window, state);
             window.set_status_kind(2);
             window.set_status(t!("Disconnected: {detail}", detail).into());
-            show_toast(window, state, t!("Disconnected: {detail}", detail), false);
         }
         HostEvent::PairCode { name, code, .. } => {
             let code = format_code(&code);
@@ -3569,6 +3573,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 window.set_status("".into());
                 show_toast(window, state, t!("Pairing cancelled"), false);
             } else {
+                // 失败前可能刚由 `PairRequestClosed` 弹过同因 Toast，通知条接替它。
+                clear_toast(window, state);
                 window.set_status_kind(3);
                 window.set_status(t!("Pairing failed: {detail}", detail).into());
                 // 红色通知条常驻「配对失败」，不再叠同文 Toast（规则同 `Error`）。
@@ -3636,7 +3642,13 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 };
                 window.set_status_kind(1);
                 window.set_status(status.clone().into());
-                show_toast(window, state, &status, false);
+                // 宽屏未连接时侧栏状态行已经展示同文结果；只有状态行不可见
+                // （移动端 / 窄窗 / 会话中）才需要 Toast 作为唯一反馈。
+                if window.get_mobile() || window.get_narrow() || window.get_connected() {
+                    show_toast(window, state, &status, false);
+                } else {
+                    clear_toast(window, state);
+                }
                 state.selected_directory = None;
             }
         }
@@ -4075,6 +4087,8 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             clear_trash_confirm(window, state, models);
             window.set_preview_warning("".into());
             window.set_needs_delete_confirm(false);
+            // 操作乐观 Toast（如规则已保存）不能与失败通知条同时可见。
+            clear_toast(window, state);
             window.set_status_kind(3);
             window.set_status(detail.clone().into());
             models.summary_stats.set_vec(Vec::new());
@@ -4123,6 +4137,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_dialog("".into());
             window.set_dialog_busy(false);
             window.set_dialog_error("".into());
+            clear_toast(window, state);
             window.set_status_kind(3);
             window.set_status(t!("Host stopped").into());
         }
@@ -4143,6 +4158,13 @@ fn show_toast(window: &MainWindow, state: &mut UiState, text: impl AsRef<str>, e
     window.set_toast(text.into());
     window.set_toast_error(error);
     state.toast_until = Some(Instant::now() + Duration::from_secs(4));
+}
+
+/// 清掉瞬时 Toast：常驻通知条接替提示时，避免两条悬浮提示同屏。
+fn clear_toast(window: &MainWindow, state: &mut UiState) {
+    window.set_toast("".into());
+    window.set_toast_error(false);
+    state.toast_until = None;
 }
 
 fn summary_subtitle(summary: &SyncSummaryView) -> String {
@@ -5589,6 +5611,7 @@ fn switch_tab(
         return;
     }
     if state.borrow().syncing || state.borrow().previewing {
+        clear_toast(window, &mut state.borrow_mut());
         window.set_status_kind(2);
         window.set_status(
             t!("Sync or checking is in progress; switch pages after it finishes.").into(),
@@ -10200,6 +10223,60 @@ mod tests {
             detail: "本机主动断开".to_owned(),
         });
         assert_eq!(harness.window.get_status(), "已断开：本机主动断开");
+        assert_eq!(harness.window.get_status_kind(), 2);
+        assert_eq!(
+            harness.window.get_toast(),
+            "",
+            "连接断开只保留通知条一条可见通道"
+        );
+    }
+
+    /// 常驻通知条出现时，同因或此前的瞬时 Toast 必须退场，不能同屏叠两条提示。
+    #[test]
+    fn notice_bar_replaces_pending_toast_instead_of_stacking() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        let peer = DeviceId::from_bytes([0xab; 32]);
+
+        // 对端清空数据后重配：先弹配对成功 Toast，紧接着旧连接断开。
+        h.apply(HostEvent::Paired {
+            peer,
+            name: "peer".to_owned(),
+            initiator: true,
+        });
+        assert!(h.window.get_toast().contains("已配对"));
+        h.apply(HostEvent::Disconnected {
+            peer,
+            detail: "配对完成，正在重新连接".to_owned(),
+        });
+        assert_eq!(h.window.get_status_kind(), 2);
+        assert_eq!(
+            h.window.get_toast(),
+            "",
+            "断开通知条出现后旧配对 Toast 不得滞留"
+        );
+
+        // 入站配对确认失败：宿主先发 PairRequestClosed（Toast）再发 PairFailed。
+        h.apply(HostEvent::PairRequestClosed {
+            peer,
+            detail: "短码不一致".to_owned(),
+        });
+        assert_eq!(h.window.get_toast(), "短码不一致");
+        h.apply(HostEvent::PairFailed {
+            detail: "短码不一致".to_owned(),
+        });
+        assert_eq!(h.window.get_status_kind(), 3);
+        assert!(h.window.get_status().contains("配对失败"));
+        assert_eq!(h.window.get_toast(), "", "失败的红色通知条不得叠同因 Toast");
+
+        // 规则保存的乐观 Toast 之后到达写入失败通知：成功 Toast 不能留在屏上。
+        show_toast(&h.window, &mut h.state, "已排除", false);
+        h.apply(HostEvent::Error {
+            detail: "写入失败".to_owned(),
+        });
+        assert_eq!(h.window.get_status_kind(), 3);
+        assert_eq!(h.window.get_toast(), "");
     }
 
     /// 提示是悬浮层：出现 / 关闭都不改变页面内容位置，不把页头与列表推下去。
@@ -10310,6 +10387,30 @@ mod tests {
         assert_eq!(harness.window.get_dialog(), "");
         assert!(!harness.window.get_dialog_busy());
         assert_eq!(harness.window.get_status(), "已添加到我的目录");
+        // 已连接时侧栏不显示状态行，Toast 是唯一可见反馈。
+        assert_eq!(harness.window.get_toast(), "已添加到我的目录");
+    }
+
+    /// 宽屏未连接时侧栏状态行可见，同文 Toast 不再重复弹出。
+    #[test]
+    fn mapping_dialog_completion_skips_duplicate_toast_when_status_line_visible() {
+        init_headless_backend();
+        let mut h = Harness::new();
+        h.apply(ready_event());
+        h.window.set_dialog("create".into());
+        h.window.set_dialog_busy(true);
+        h.window.set_status("正在保存共享设置……".into());
+        h.state.dialog_pending = true;
+
+        h.apply(HostEvent::Mappings(Vec::new()));
+
+        assert_eq!(h.window.get_status(), "已添加到我的目录");
+        assert_eq!(h.window.get_status_kind(), 1);
+        assert_eq!(
+            h.window.get_toast(),
+            "",
+            "状态行已显示同文结果时不再叠 Toast"
+        );
     }
 
     #[test]
