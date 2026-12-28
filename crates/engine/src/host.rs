@@ -16,7 +16,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
     future::Future,
+    io::Read as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -27,7 +29,7 @@ use std::{
 
 use localsync_diff::{CompareMode, ConflictChoice};
 use localsync_discovery::Discovery;
-use localsync_fs::{ScanOptions, restore_available, scan, trash_exists};
+use localsync_fs::{FileSink, ScanOptions, restore_available, scan, trash_exists};
 use localsync_identity::Identity;
 use localsync_pairing::{
     AttemptGate, EXPORTER_BYTES, EXPORTER_CONTEXT, EXPORTER_LABEL, GateState, ShortCode,
@@ -35,9 +37,10 @@ use localsync_pairing::{
 };
 use localsync_platform::{self as platform, IdentityStore};
 use localsync_proto::{
-    Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode, ManifestEntry,
-    MappingId, MappingsChanged, Msg, PairConfirm, PathBytes, PathKey, PeerName, PeerNameChanged,
-    SyncMode,
+    Bye, ByeReason, Capabilities, DeviceId, Digest, EntryKind, Fault, FaultCode,
+    MAX_TRANSFER_FILES, ManifestEntry, MappingId, MappingsChanged, Msg, PairConfirm, PathBytes,
+    PathKey, PeerName, PeerNameChanged, SyncMode, TransferAccepted, TransferFile, TransferFileDone,
+    TransferFileStart, TransferId, TransferOffer, TransferRejected,
 };
 use localsync_store::{NewDevice, Store, SyncStatus, TrashEntry, TrustState};
 use localsync_transport::{PeerEndpoint, Session, SessionInfo, Side, TransportError};
@@ -307,6 +310,25 @@ pub enum HostCommand {
     },
     /// 导出最近的会话日志（诊断用），结果通过 `LogsExported` 返回。
     ExportLogs,
+    /// 保存或清除默认下载目录（`None` 清除）；仅本机设置，不参与协议。
+    SetDownloadDir {
+        /// 目录；`None` 或空路径表示清除。
+        path: Option<PathBuf>,
+    },
+    /// 向当前会话对端发起临时直传（不依赖共享目录）。
+    SendFiles {
+        /// 本机待发送的文件路径。
+        paths: Vec<PathBuf>,
+    },
+    /// 接受对端直传请求；`None` 使用本机默认下载目录，也未设置时由界面要求选择。
+    AcceptTransfer {
+        /// 本次保存目录；覆盖默认下载目录。
+        directory: Option<PathBuf>,
+    },
+    /// 拒绝对端直传请求。
+    RejectTransfer,
+    /// 取消当前发送或接收中的直传。
+    CancelTransfer,
     /// 清理应用数据：清空设备、目录、映射、缓存、回收站记录与设置；
     /// 保留本机设备身份，不删除目录内容。
     ClearAppData,
@@ -727,6 +749,8 @@ pub struct ConnectionView {
     /// 两种方向都可发起同步。
     /// 本地映射管理命令在两种方向下都会处理。
     pub outbound: bool,
+    /// 对端协商后是否支持临时直传（`FILE_TRANSFER`）。
+    pub file_transfer: bool,
 }
 
 /// 私钥保护方式（用户面 DTO）。
@@ -740,6 +764,15 @@ pub enum KeyProtectionView {
     Keystore,
     /// 仅文件权限。
     FilePermissions,
+}
+
+/// 直传清单中的一个文件（用户面 DTO）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFileView {
+    /// 文件名（展示用；实际落盘名由接收端防覆盖规则决定）。
+    pub name: String,
+    /// 文件大小。
+    pub size: u64,
 }
 
 /// 宿主事件（引擎 → 边界层）。
@@ -764,6 +797,60 @@ pub enum HostEvent {
     UiLocale {
         /// 保存的语言偏好；`None` 表示跟随系统。
         locale: Option<String>,
+    },
+    /// 默认下载目录；启动、保存与清理后下发，`None` 表示未设置。
+    DownloadDir {
+        /// 目录；未设置时为 `None`。
+        path: Option<PathBuf>,
+    },
+    /// 收到对端直传请求，等待用户接受或拒绝。
+    TransferOffered {
+        /// 直传标识。
+        transfer_id: TransferId,
+        /// 待接收文件清单。
+        files: Vec<TransferFileView>,
+        /// 默认下载目录（未设置时为 `None`）。
+        default_dir: Option<PathBuf>,
+        /// 默认下载目录当前不可用时的说明；界面应提示重新选择位置。
+        default_error: Option<String>,
+    },
+    /// 直传进度（允许合并）。
+    TransferProgress {
+        /// 直传标识。
+        transfer_id: TransferId,
+        /// 是否本端发送；`false` 表示本端接收。
+        outgoing: bool,
+        /// 当前文件名。
+        name: String,
+        /// 当前文件序号（0 起）。
+        file_index: usize,
+        /// 本次文件总数。
+        files_total: usize,
+        /// 当前文件已传字节。
+        received: u64,
+        /// 当前文件总字节。
+        file_total: u64,
+        /// 本次已完成字节。
+        bytes_done: u64,
+        /// 本次总字节。
+        bytes_total: u64,
+    },
+    /// 直传结束（成功、拒绝、取消或失败）。
+    TransferFinished {
+        /// 直传标识。
+        transfer_id: TransferId,
+        /// 是否本端发送。
+        outgoing: bool,
+        /// 是否被拒绝 / 取消。
+        cancelled: bool,
+        /// 接收端保存目录（仅本端接收成功时有值）。
+        directory: Option<PathBuf>,
+        /// 成功文件数。
+        files: usize,
+        /// 成功字节数。
+        bytes: u64,
+        /// 失败或拒绝原因；成功为 `None`。
+        detail: Option<String>,
     },
     /// 发现列表变化。
     Peers(Vec<PeerView>),
@@ -1068,6 +1155,13 @@ struct PendingPair {
     deadline: Instant,
 }
 
+/// 已收到但尚未由用户决定的入站直传请求。
+#[derive(Debug, Clone)]
+struct PendingIncomingTransfer {
+    transfer_id: TransferId,
+    files: Vec<TransferFile>,
+}
+
 /// 出站配对等待本机确认的时限；对端入站请求的 TTL 通常更短，会先以 `Fault` 结束。
 const PAIR_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 /// 发送 `PairConfirm` 后等待对端确认的时限。
@@ -1188,6 +1282,10 @@ struct Host {
     pending_clear: bool,
     /// 界面语言偏好（仅用于系统通知文案；不影响协议与会话数据）。
     ui_locale: Option<String>,
+    /// 默认下载目录；`None` 表示每次接收时由用户选择。
+    download_dir: Option<PathBuf>,
+    /// 等待用户决定的入站直传请求。
+    pending_transfer: Option<PendingIncomingTransfer>,
     stop: bool,
 }
 
@@ -1247,6 +1345,13 @@ impl Host {
         let incoming = IncomingAccept::new(Arc::clone(&endpoint));
 
         let ui_locale = engine.store().setting("ui_locale").ok().flatten();
+        let download_dir = engine
+            .store()
+            .download_dir()
+            .ok()
+            .flatten()
+            .and_then(|bytes| platform::root_from_bytes(&bytes).ok())
+            .filter(|path| !path.as_os_str().is_empty());
         let mut host = Self {
             endpoint,
             incoming,
@@ -1276,6 +1381,8 @@ impl Host {
             announce_shutdown: false,
             pending_clear: false,
             ui_locale,
+            download_dir,
+            pending_transfer: None,
             stop: false,
         };
         // 上次进程在"移动文件 → 写回收站索引"之间退出时，先补记索引再开放界面。
@@ -1292,6 +1399,7 @@ impl Host {
         host.emit(HostEvent::UiLocale {
             locale: host.ui_locale.clone(),
         });
+        host.emit_download_dir();
         host.emit_mappings();
         host.emit_trusted();
         host.emit_directories();
@@ -1413,10 +1521,16 @@ impl Host {
                 }
             }
             HostCommand::BrowseMapping { .. }
+            | HostCommand::SendFiles { .. }
             | HostCommand::SyncPreview { .. }
             | HostCommand::SyncExecute { .. }
             | HostCommand::SyncCancel => {
                 self.error_detail("当前没有与对端的会话；请先连接");
+            }
+            HostCommand::AcceptTransfer { .. }
+            | HostCommand::RejectTransfer
+            | HostCommand::CancelTransfer => {
+                self.error_detail("当前没有待处理的文件传输请求");
             }
             HostCommand::SetDetailPeer { peer } => self.set_detail_peer(peer, None),
             HostCommand::ClearAppData => self.clear_app_data().await,
@@ -1551,6 +1665,9 @@ impl Host {
         self.emit_trash_count();
         self.ui_locale = None;
         self.emit(HostEvent::UiLocale { locale: None });
+        self.download_dir = None;
+        self.pending_transfer = None;
+        self.emit_download_dir();
         self.emit(HostEvent::AppDataCleared {
             peer_name: name,
             trash_failed,
@@ -1627,6 +1744,11 @@ impl Host {
     fn handle_local(&mut self, command: HostCommand) {
         match command {
             HostCommand::ExportLogs => self.export_logs(),
+            HostCommand::SetDownloadDir { path } => self.set_download_dir(path),
+            HostCommand::SendFiles { .. }
+            | HostCommand::AcceptTransfer { .. }
+            | HostCommand::RejectTransfer
+            | HostCommand::CancelTransfer => {}
             HostCommand::SetDeviceName { name } => {
                 // 先落库再广播：写失败时端点保持旧名，界面拿到真实错误。
                 let saved = self.engine.store_mut().set_device_name(name.as_str());
@@ -2060,6 +2182,7 @@ impl Host {
         };
         session.close();
         self.session_caps = Capabilities::NONE;
+        self.pending_transfer = None;
         self.listing_notice_at = None;
         self.refresh_requested = false;
         self.engine.clear_listing_flags();
@@ -2240,7 +2363,11 @@ impl Host {
                     mode,
                     compare,
                 })) => {
-                    if let Some(stop) = self.preview(session, mapping_id, mode, compare).await {
+                    if self.pending_transfer.is_some() {
+                        self.error_detail("请先接受或拒绝文件传输请求");
+                    } else if let Some(stop) =
+                        self.preview(session, mapping_id, mode, compare).await
+                    {
                         return self.finish_stop(session, stop).await;
                     }
                 }
@@ -2258,6 +2385,20 @@ impl Host {
                         self.engine.cancel_sync(&prepared);
                     }
                 }
+                Wake::Command(Some(HostCommand::SendFiles { paths })) => {
+                    if let Some(stop) = self.send_files(session, paths).await {
+                        return self.finish_stop(session, stop).await;
+                    }
+                }
+                Wake::Command(Some(HostCommand::AcceptTransfer { directory })) => {
+                    if let Some(stop) = self.accept_transfer(session, directory).await {
+                        return self.finish_stop(session, stop).await;
+                    }
+                }
+                Wake::Command(Some(HostCommand::RejectTransfer)) => {
+                    self.reject_transfer(session).await;
+                }
+                Wake::Command(Some(HostCommand::CancelTransfer)) => {}
                 Wake::Command(Some(HostCommand::Connect { .. } | HostCommand::Pair { .. })) => {
                     self.error_detail("当前已有会话；请先断开");
                 }
@@ -2282,6 +2423,20 @@ impl Host {
                     if let Ok(Msg::PeerNameChanged(change)) = &result {
                         let name = change.device_name.clone();
                         self.apply_peer_name_update(session.peer_device_id(), name);
+                        continue;
+                    }
+                    if let Ok(message) = &result
+                        && matches!(
+                            message,
+                            Msg::TransferOffer(_)
+                                | Msg::TransferAccepted(_)
+                                | Msg::TransferRejected(_)
+                                | Msg::TransferFileStart(_)
+                                | Msg::TransferFileDone(_)
+                                | Msg::TransferAbort(_)
+                        )
+                    {
+                        self.handle_session_transfer_message(session, result).await;
                         continue;
                     }
                     let control = match result {
@@ -2741,6 +2896,1392 @@ impl Host {
         // 前台服务没有「同步失败也要留着」的场景：任何终局都随会话一起停。
         localsync_platform::foreground::stop();
         stop
+    }
+
+    // ------------------------------------------------------------------
+    // 临时直传（不依赖共享目录）
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transfer_finished(
+        &self,
+        transfer_id: TransferId,
+        outgoing: bool,
+        cancelled: bool,
+        directory: Option<PathBuf>,
+        files: usize,
+        bytes: u64,
+        detail: Option<String>,
+    ) {
+        self.emit(HostEvent::TransferFinished {
+            transfer_id,
+            outgoing,
+            cancelled,
+            directory,
+            files,
+            bytes,
+            detail,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transfer_progress(
+        &self,
+        transfer_id: TransferId,
+        outgoing: bool,
+        name: &str,
+        file_index: usize,
+        files_total: usize,
+        received: u64,
+        file_total: u64,
+        bytes_done: u64,
+        bytes_total: u64,
+    ) {
+        self.emit(HostEvent::TransferProgress {
+            transfer_id,
+            outgoing,
+            name: name.to_owned(),
+            file_index,
+            files_total,
+            received,
+            file_total,
+            bytes_done,
+            bytes_total,
+        });
+    }
+
+    /// 会话空闲时收到直传相关消息：新请求进入待确认状态，其余意外消息忽略。
+    async fn handle_session_transfer_message(
+        &mut self,
+        session: &Session,
+        result: std::result::Result<Msg, TransportError>,
+    ) {
+        let Ok(message) = result else {
+            return;
+        };
+        match message {
+            Msg::TransferOffer(offer) => self.handle_incoming_offer(session, offer).await,
+            Msg::TransferAccepted(_)
+            | Msg::TransferRejected(_)
+            | Msg::TransferFileStart(_)
+            | Msg::TransferFileDone(_)
+            | Msg::TransferAbort(_) => {
+                // 没有进行中的直传：忽略迟到消息，不把它当成协议错误断开会话。
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_incoming_offer(&mut self, session: &Session, offer: TransferOffer) {
+        if !self.session_caps.contains(Capabilities::FILE_TRANSFER)
+            || self.pending_transfer.is_some()
+            || self.prepared.is_some()
+        {
+            let _ = crate::direct::reject_offer_busy(session, offer.transfer_id).await;
+            return;
+        }
+        let default_dir = self.download_dir.clone();
+        let default_error = match &default_dir {
+            Some(dir) if !dir.is_dir() => Some("默认下载目录不可用，请重新选择保存位置".to_owned()),
+            _ => None,
+        };
+        let views = offer
+            .files
+            .iter()
+            .map(|file| TransferFileView {
+                name: file.name.display_lossy(),
+                size: file.size,
+            })
+            .collect();
+        let transfer_id = offer.transfer_id;
+        self.pending_transfer = Some(PendingIncomingTransfer {
+            transfer_id,
+            files: offer.files,
+        });
+        self.emit(HostEvent::TransferOffered {
+            transfer_id,
+            files: views,
+            default_dir,
+            default_error,
+        });
+    }
+
+    /// 拒绝对端待确认的直传请求。
+    async fn reject_transfer(&mut self, session: &Session) {
+        let Some(pending) = self.pending_transfer.take() else {
+            self.error_detail("当前没有待处理的文件传输请求");
+            return;
+        };
+        let _ = session
+            .send_message(&Msg::TransferRejected(TransferRejected {
+                transfer_id: pending.transfer_id,
+                detail: "用户拒绝接收".to_owned(),
+            }))
+            .await;
+        self.emit_transfer_finished(pending.transfer_id, false, true, None, 0, 0, None);
+    }
+
+    /// 接受待确认的直传请求并逐个文件接收。
+    async fn accept_transfer(
+        &mut self,
+        session: &Session,
+        directory: Option<PathBuf>,
+    ) -> Option<SessionStop> {
+        let Some(pending) = self.pending_transfer.clone() else {
+            self.error_detail("当前没有待处理的文件传输请求");
+            return None;
+        };
+        let Some(target) = directory.or_else(|| self.download_dir.clone()) else {
+            self.error_detail("未设置默认下载目录，请选择保存位置");
+            return None;
+        };
+        let canonical = match crate::direct::ensure_download_dir(&target) {
+            Ok(path) => path,
+            Err(error) => {
+                self.error(&error);
+                return None;
+            }
+        };
+        self.pending_transfer = None;
+        self.run_incoming_transfer(session, pending, canonical)
+            .await
+    }
+
+    /// 向对端发起直传：准备清单 → 等确认 → 逐文件发送 → 等确认。
+    async fn send_files(&mut self, session: &Session, paths: Vec<PathBuf>) -> Option<SessionStop> {
+        if !self.session_caps.contains(Capabilities::FILE_TRANSFER) {
+            self.error_detail("对端版本不支持直接传输文件");
+            return None;
+        }
+        if self.prepared.is_some() {
+            self.error_detail("请先完成或取消当前预演");
+            return None;
+        }
+        if self.pending_transfer.is_some() {
+            self.error_detail("请先接受或拒绝文件传输请求");
+            return None;
+        }
+        let prepared = match crate::direct::prepare_files(&paths) {
+            Ok(files) => files,
+            Err(error) => {
+                self.error(&error);
+                return None;
+            }
+        };
+        let transfer_id = match generate_session_id() {
+            Ok(id) => TransferId::from_bytes(*id.as_bytes()),
+            Err(error) => {
+                self.error(&error);
+                return None;
+            }
+        };
+        let files: Vec<TransferFile> = prepared.iter().map(|item| item.file.clone()).collect();
+        let files_total = files.len();
+        let bytes_total: u64 = files.iter().map(|file| file.size).sum();
+        let offer = TransferOffer {
+            transfer_id,
+            files: files.clone(),
+        };
+        if let Err(error) = Msg::TransferOffer(offer.clone()).validate() {
+            self.error(&error);
+            return None;
+        }
+        if let Err(error) = session.send_message(&Msg::TransferOffer(offer)).await {
+            self.error(&error);
+            return Some(SessionStop::ConnectionLost);
+        }
+
+        let indices = loop {
+            let wake = tokio::select! {
+                command = self.commands.recv() => TransferWake::Command(command),
+                message = session.recv_message() => TransferWake::Message(message),
+            };
+            match wake {
+                TransferWake::Command(None) => return Some(SessionStop::Closed),
+                TransferWake::Command(Some(command)) => match command {
+                    HostCommand::CancelTransfer => {
+                        let _ = crate::direct::send_abort(
+                            session,
+                            transfer_id,
+                            FaultCode::Aborted,
+                            "用户取消传输",
+                        )
+                        .await;
+                        self.emit_transfer_finished(transfer_id, true, true, None, 0, 0, None);
+                        return None;
+                    }
+                    HostCommand::Disconnect => {
+                        let _ = crate::direct::send_abort(
+                            session,
+                            transfer_id,
+                            FaultCode::Aborted,
+                            "本机断开",
+                        )
+                        .await;
+                        self.emit_transfer_finished(transfer_id, true, true, None, 0, 0, None);
+                        return Some(SessionStop::Disconnect);
+                    }
+                    HostCommand::Shutdown => {
+                        self.emit_transfer_finished(transfer_id, true, true, None, 0, 0, None);
+                        return Some(SessionStop::Shutdown);
+                    }
+                    HostCommand::ClearAppData => {
+                        self.emit_transfer_finished(transfer_id, true, true, None, 0, 0, None);
+                        return Some(SessionStop::ClearAppData);
+                    }
+                    other => self.deferred.push_back(other),
+                },
+                TransferWake::Message(Err(error)) => {
+                    self.error(&error);
+                    self.emit_transfer_finished(
+                        transfer_id,
+                        true,
+                        false,
+                        None,
+                        0,
+                        0,
+                        Some(error.to_string()),
+                    );
+                    return Some(SessionStop::ConnectionLost);
+                }
+                TransferWake::Message(Ok(message)) => match message {
+                    Msg::TransferAccepted(accepted) => {
+                        if accepted.transfer_id != transfer_id {
+                            let _ = crate::direct::send_abort(
+                                session,
+                                accepted.transfer_id,
+                                FaultCode::Aborted,
+                                "未知的直传标识",
+                            )
+                            .await;
+                            continue;
+                        }
+                        if accepted.indices.is_empty()
+                            || accepted
+                                .indices
+                                .iter()
+                                .any(|index| *index as usize >= files_total)
+                        {
+                            let _ = crate::direct::send_abort(
+                                session,
+                                transfer_id,
+                                FaultCode::PathRejected,
+                                "接受的文件下标无效",
+                            )
+                            .await;
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                false,
+                                None,
+                                0,
+                                0,
+                                Some("对端返回了无效的接受清单".to_owned()),
+                            );
+                            return None;
+                        }
+                        break accepted.indices;
+                    }
+                    Msg::TransferRejected(rejected) if rejected.transfer_id == transfer_id => {
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            true,
+                            true,
+                            None,
+                            0,
+                            0,
+                            Some(format!("对方拒绝接收：{}", rejected.detail)),
+                        );
+                        return None;
+                    }
+                    Msg::TransferAbort(abort) if abort.transfer_id == transfer_id => {
+                        let detail = if abort.code == FaultCode::Aborted {
+                            "传输已取消".to_owned()
+                        } else {
+                            format!("传输中止：{}", abort.detail)
+                        };
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            true,
+                            true,
+                            None,
+                            0,
+                            0,
+                            Some(detail),
+                        );
+                        return None;
+                    }
+                    Msg::TransferOffer(offer) => {
+                        let _ = crate::direct::reject_offer_busy(session, offer.transfer_id).await;
+                    }
+                    Msg::TransferRejected(_)
+                    | Msg::TransferFileStart(_)
+                    | Msg::TransferFileDone(_)
+                    | Msg::TransferAbort(_) => {}
+                    other => match self.serve_transfer_aux(session, other).await {
+                        Ok(None) => {}
+                        Ok(Some(stop)) => {
+                            self.emit_transfer_finished(transfer_id, true, true, None, 0, 0, None);
+                            return Some(stop);
+                        }
+                        Err(error) => {
+                            self.error(&error);
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                false,
+                                None,
+                                0,
+                                0,
+                                Some(error.to_string()),
+                            );
+                            return Some(SessionStop::ConnectionLost);
+                        }
+                    },
+                },
+            }
+        };
+
+        let mut files_done = 0_usize;
+        let mut bytes_done = 0_u64;
+        for index in indices {
+            let item = &prepared[index as usize];
+            let name = item.file.name.display_lossy();
+            let file_total = item.file.size;
+            let stamp = match localsync_fs::file_stamp(&item.source) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    let detail = error.to_string();
+                    let _ = crate::direct::send_abort(
+                        session,
+                        transfer_id,
+                        FaultCode::Internal,
+                        &detail,
+                    )
+                    .await;
+                    self.emit_transfer_finished(
+                        transfer_id,
+                        true,
+                        false,
+                        None,
+                        files_done,
+                        bytes_done,
+                        Some(detail),
+                    );
+                    return None;
+                }
+            };
+            if stamp.size != item.file.size || stamp.mtime_ns != item.file.mtime_ns {
+                let detail = format!("源文件在传输前发生变化：{}", item.source.display());
+                let _ =
+                    crate::direct::send_abort(session, transfer_id, FaultCode::Internal, &detail)
+                        .await;
+                self.emit_transfer_finished(
+                    transfer_id,
+                    true,
+                    false,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(detail),
+                );
+                return None;
+            }
+            let mut file = match File::open(&item.source) {
+                Ok(file) => file,
+                Err(error) => {
+                    let detail = format!("打开源文件失败：{error}");
+                    let _ = crate::direct::send_abort(
+                        session,
+                        transfer_id,
+                        FaultCode::Internal,
+                        &detail,
+                    )
+                    .await;
+                    self.emit_transfer_finished(
+                        transfer_id,
+                        true,
+                        false,
+                        None,
+                        files_done,
+                        bytes_done,
+                        Some(detail),
+                    );
+                    return None;
+                }
+            };
+            let mut stream = match session.open_data_stream().await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.error(&error);
+                    self.emit_transfer_finished(
+                        transfer_id,
+                        true,
+                        false,
+                        None,
+                        files_done,
+                        bytes_done,
+                        Some(error.to_string()),
+                    );
+                    return Some(SessionStop::ConnectionLost);
+                }
+            };
+            if let Err(error) = session
+                .send_message(&Msg::TransferFileStart(TransferFileStart {
+                    transfer_id,
+                    index,
+                }))
+                .await
+            {
+                stream.reset();
+                self.error(&error);
+                self.emit_transfer_finished(
+                    transfer_id,
+                    true,
+                    false,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(error.to_string()),
+                );
+                return Some(SessionStop::ConnectionLost);
+            }
+            self.emit_transfer_progress(
+                transfer_id,
+                true,
+                &name,
+                files_done,
+                files_total,
+                0,
+                file_total,
+                bytes_done,
+                bytes_total,
+            );
+            let mut sent = 0_u64;
+            let mut buffer = vec![0_u8; localsync_proto::MAX_FILE_CHUNK_BYTES];
+            let mut cancelled_stop: Option<SessionStop> = None;
+            let mut cancelled = false;
+            while sent < file_total {
+                // 数据帧发送不做 select 取消：写到一半的帧不能被重试或丢弃。
+                // 本地命令在每个帧边界处理（单帧 ≤1 MiB）。
+                while let Ok(command) = self.commands.try_recv() {
+                    match command {
+                        HostCommand::CancelTransfer => {
+                            stream.reset();
+                            let _ = crate::direct::send_abort(
+                                session,
+                                transfer_id,
+                                FaultCode::Aborted,
+                                "用户取消传输",
+                            )
+                            .await;
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return None;
+                        }
+                        HostCommand::Disconnect => {
+                            stream.reset();
+                            cancelled_stop = Some(SessionStop::Disconnect);
+                            break;
+                        }
+                        HostCommand::Shutdown => {
+                            stream.reset();
+                            cancelled_stop = Some(SessionStop::Shutdown);
+                            break;
+                        }
+                        HostCommand::ClearAppData => {
+                            stream.reset();
+                            cancelled_stop = Some(SessionStop::ClearAppData);
+                            break;
+                        }
+                        other => self.deferred.push_back(other),
+                    }
+                }
+                if cancelled_stop.is_some() {
+                    break;
+                }
+                let want =
+                    usize::try_from((file_total - sent).min(buffer.len() as u64)).unwrap_or(0);
+                let read = match file.read(&mut buffer[..want]) {
+                    Ok(0) => {
+                        stream.reset();
+                        let detail = "源文件在读取时提前结束".to_owned();
+                        let _ = crate::direct::send_abort(
+                            session,
+                            transfer_id,
+                            FaultCode::Internal,
+                            &detail,
+                        )
+                        .await;
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            true,
+                            false,
+                            None,
+                            files_done,
+                            bytes_done,
+                            Some(detail),
+                        );
+                        return None;
+                    }
+                    Ok(read) => read,
+                    Err(error) => {
+                        stream.reset();
+                        let detail = format!("读取源文件失败：{error}");
+                        let _ = crate::direct::send_abort(
+                            session,
+                            transfer_id,
+                            FaultCode::Internal,
+                            &detail,
+                        )
+                        .await;
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            true,
+                            false,
+                            None,
+                            files_done,
+                            bytes_done,
+                            Some(detail),
+                        );
+                        return None;
+                    }
+                };
+                match stream.send_frame(&buffer[..read]).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        stream.reset();
+                        if matches!(error, TransportError::StreamAborted) {
+                            cancelled = true;
+                            break;
+                        }
+                        self.error(&error);
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            true,
+                            false,
+                            None,
+                            files_done,
+                            bytes_done,
+                            Some(error.to_string()),
+                        );
+                        return Some(SessionStop::ConnectionLost);
+                    }
+                }
+                sent = sent.saturating_add(read as u64);
+                self.emit_transfer_progress(
+                    transfer_id,
+                    true,
+                    &name,
+                    files_done,
+                    files_total,
+                    sent,
+                    file_total,
+                    bytes_done + sent,
+                    bytes_total,
+                );
+            }
+            if let Some(stop) = cancelled_stop {
+                let _ =
+                    crate::direct::send_abort(session, transfer_id, FaultCode::Aborted, "会话结束")
+                        .await;
+                self.emit_transfer_finished(
+                    transfer_id,
+                    true,
+                    true,
+                    None,
+                    files_done,
+                    bytes_done,
+                    None,
+                );
+                return Some(stop);
+            }
+            if cancelled {
+                // 对方重置了数据流：等待控制流上的 TransferAbort 结束本次直传。
+                let detail = self.await_outgoing_abort(session, transfer_id).await;
+                self.emit_transfer_finished(
+                    transfer_id,
+                    true,
+                    true,
+                    None,
+                    files_done,
+                    bytes_done,
+                    detail,
+                );
+                return None;
+            }
+            stream.finish().ok();
+            // 等接收端校验落盘确认（或中止）。
+            let confirmed = loop {
+                let wake = tokio::select! {
+                    command = self.commands.recv() => TransferWake::Command(command),
+                    message = session.recv_message() => TransferWake::Message(message),
+                };
+                match wake {
+                    TransferWake::Command(None) => return Some(SessionStop::Closed),
+                    TransferWake::Command(Some(command)) => match command {
+                        HostCommand::CancelTransfer => {
+                            let _ = crate::direct::send_abort(
+                                session,
+                                transfer_id,
+                                FaultCode::Aborted,
+                                "用户取消传输",
+                            )
+                            .await;
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return None;
+                        }
+                        HostCommand::Disconnect => {
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return Some(SessionStop::Disconnect);
+                        }
+                        HostCommand::Shutdown => {
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return Some(SessionStop::Shutdown);
+                        }
+                        HostCommand::ClearAppData => {
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return Some(SessionStop::ClearAppData);
+                        }
+                        other => self.deferred.push_back(other),
+                    },
+                    TransferWake::Message(Err(error)) => {
+                        self.error(&error);
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            true,
+                            false,
+                            None,
+                            files_done,
+                            bytes_done,
+                            Some(error.to_string()),
+                        );
+                        return Some(SessionStop::ConnectionLost);
+                    }
+                    TransferWake::Message(Ok(message)) => match message {
+                        Msg::TransferFileDone(done)
+                            if done.transfer_id == transfer_id && done.index == index =>
+                        {
+                            break true;
+                        }
+                        Msg::TransferAbort(abort) if abort.transfer_id == transfer_id => {
+                            let detail = if abort.code == FaultCode::Aborted {
+                                "传输已取消".to_owned()
+                            } else {
+                                format!("传输中止：{}", abort.detail)
+                            };
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                true,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                Some(detail),
+                            );
+                            return None;
+                        }
+                        Msg::TransferOffer(offer) => {
+                            let _ =
+                                crate::direct::reject_offer_busy(session, offer.transfer_id).await;
+                        }
+                        Msg::TransferAccepted(_)
+                        | Msg::TransferRejected(_)
+                        | Msg::TransferFileStart(_)
+                        | Msg::TransferFileDone(_)
+                        | Msg::TransferAbort(_) => {}
+                        other => match self.serve_transfer_aux(session, other).await {
+                            Ok(None) => {}
+                            Ok(Some(stop)) => {
+                                self.emit_transfer_finished(
+                                    transfer_id,
+                                    true,
+                                    true,
+                                    None,
+                                    files_done,
+                                    bytes_done,
+                                    None,
+                                );
+                                return Some(stop);
+                            }
+                            Err(error) => {
+                                self.error(&error);
+                                self.emit_transfer_finished(
+                                    transfer_id,
+                                    true,
+                                    false,
+                                    None,
+                                    files_done,
+                                    bytes_done,
+                                    Some(error.to_string()),
+                                );
+                                return Some(SessionStop::ConnectionLost);
+                            }
+                        },
+                    },
+                }
+            };
+            if !confirmed {
+                break;
+            }
+            files_done += 1;
+            bytes_done = bytes_done.saturating_add(file_total);
+            self.emit_transfer_progress(
+                transfer_id,
+                true,
+                &name,
+                files_done.saturating_sub(1),
+                files_total,
+                file_total,
+                file_total,
+                bytes_done,
+                bytes_total,
+            );
+        }
+        self.emit_transfer_finished(transfer_id, true, false, None, files_done, bytes_done, None);
+        None
+    }
+
+    /// 数据流被对端重置后，等待控制流上的 `TransferAbort`，返回可读原因。
+    async fn await_outgoing_abort(
+        &mut self,
+        session: &Session,
+        transfer_id: TransferId,
+    ) -> Option<String> {
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                () = &mut deadline => {
+                    return Some("对端中止了传输".to_owned());
+                }
+                message = session.recv_message() => match message {
+                    Ok(Msg::TransferAbort(abort)) if abort.transfer_id == transfer_id => {
+                        return Some(if abort.code == FaultCode::Aborted {
+                            "传输已取消".to_owned()
+                        } else {
+                            format!("传输中止：{}", abort.detail)
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => return Some("对端中止了传输".to_owned()),
+                },
+            }
+        }
+    }
+
+    /// 处理直传等待期间到达的非直传控制消息；返回需要结束会话的原因。
+    async fn serve_transfer_aux(
+        &mut self,
+        session: &Session,
+        message: Msg,
+    ) -> Result<Option<SessionStop>> {
+        let outcome = {
+            let commands = &mut self.commands;
+            let deferred = &mut self.deferred;
+            await_urgent(
+                self.engine.serve_message(session, message),
+                commands,
+                deferred,
+            )
+            .await
+        };
+        self.drain_engine_peer_name_update();
+        match outcome {
+            Urgent::Done(Ok(ServeControl::Continue)) => Ok(None),
+            Urgent::Done(Ok(ServeControl::Closed)) => Ok(Some(SessionStop::PeerEnded)),
+            Urgent::Done(Err(error)) => Err(error),
+            Urgent::Disconnect => Ok(Some(SessionStop::Disconnect)),
+            Urgent::Shutdown => Ok(Some(SessionStop::Shutdown)),
+            Urgent::Closed => Ok(Some(SessionStop::Closed)),
+        }
+    }
+
+    /// 接收端主流程：已接受后逐文件接收、校验、原子落盘。
+    async fn run_incoming_transfer(
+        &mut self,
+        session: &Session,
+        pending: PendingIncomingTransfer,
+        directory: PathBuf,
+    ) -> Option<SessionStop> {
+        let transfer_id = pending.transfer_id;
+        let files_total = pending.files.len();
+        let bytes_total: u64 = pending.files.iter().map(|file| file.size).sum();
+        let names = match crate::direct::plan_destination_names(&directory, &pending.files) {
+            Ok(names) => names,
+            Err(error) => {
+                let detail = error.to_string();
+                let _ = session
+                    .send_message(&Msg::TransferRejected(TransferRejected {
+                        transfer_id,
+                        detail: crate::engine::truncate_detail(&detail),
+                    }))
+                    .await;
+                self.emit_transfer_finished(transfer_id, false, false, None, 0, 0, Some(detail));
+                return None;
+            }
+        };
+        if files_total > MAX_TRANSFER_FILES {
+            return None;
+        }
+        let indices: Vec<u32> = (0..files_total)
+            .filter_map(|index| u32::try_from(index).ok())
+            .collect();
+        if let Err(error) = session
+            .send_message(&Msg::TransferAccepted(TransferAccepted {
+                transfer_id,
+                indices,
+            }))
+            .await
+        {
+            self.error(&error);
+            return Some(SessionStop::ConnectionLost);
+        }
+        if let Some(first) = pending.files.first() {
+            self.emit_transfer_progress(
+                transfer_id,
+                false,
+                &first.name.display_lossy(),
+                0,
+                files_total,
+                0,
+                first.size,
+                0,
+                bytes_total,
+            );
+        }
+        let mut files_done = 0_usize;
+        let mut bytes_done = 0_u64;
+        for (index, file) in pending.files.iter().enumerate() {
+            let file_index_u32 = match u32::try_from(index) {
+                Ok(value) => value,
+                Err(_) => break,
+            };
+            let name = file.name.display_lossy();
+            let file_total = file.size;
+            // 等待发送端宣布开始该文件。
+            let stream = loop {
+                let wake = tokio::select! {
+                    command = self.commands.recv() => TransferWake::Command(command),
+                    message = session.recv_message() => TransferWake::Message(message),
+                };
+                match wake {
+                    TransferWake::Command(None) => return Some(SessionStop::Closed),
+                    TransferWake::Command(Some(command)) => match command {
+                        HostCommand::CancelTransfer => {
+                            let _ = crate::direct::send_abort(
+                                session,
+                                transfer_id,
+                                FaultCode::Aborted,
+                                "用户取消传输",
+                            )
+                            .await;
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return None;
+                        }
+                        HostCommand::Disconnect => {
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return Some(SessionStop::Disconnect);
+                        }
+                        HostCommand::Shutdown => {
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return Some(SessionStop::Shutdown);
+                        }
+                        HostCommand::ClearAppData => {
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return Some(SessionStop::ClearAppData);
+                        }
+                        other => self.deferred.push_back(other),
+                    },
+                    TransferWake::Message(Err(error)) => {
+                        self.error(&error);
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            false,
+                            false,
+                            None,
+                            files_done,
+                            bytes_done,
+                            Some(error.to_string()),
+                        );
+                        return Some(SessionStop::ConnectionLost);
+                    }
+                    TransferWake::Message(Ok(message)) => match message {
+                        Msg::TransferFileStart(start)
+                            if start.transfer_id == transfer_id
+                                && start.index == file_index_u32 =>
+                        {
+                            match session.accept_data_stream().await {
+                                Ok(stream) => break stream,
+                                Err(error) => {
+                                    self.error(&error);
+                                    self.emit_transfer_finished(
+                                        transfer_id,
+                                        false,
+                                        false,
+                                        None,
+                                        files_done,
+                                        bytes_done,
+                                        Some(error.to_string()),
+                                    );
+                                    return Some(SessionStop::ConnectionLost);
+                                }
+                            }
+                        }
+                        Msg::TransferAbort(abort) if abort.transfer_id == transfer_id => {
+                            let detail = if abort.code == FaultCode::Aborted {
+                                "传输已取消".to_owned()
+                            } else {
+                                format!("传输中止：{}", abort.detail)
+                            };
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                Some(detail),
+                            );
+                            return None;
+                        }
+                        Msg::TransferOffer(offer) => {
+                            let _ =
+                                crate::direct::reject_offer_busy(session, offer.transfer_id).await;
+                        }
+                        Msg::TransferAccepted(_)
+                        | Msg::TransferRejected(_)
+                        | Msg::TransferFileStart(_)
+                        | Msg::TransferFileDone(_)
+                        | Msg::TransferAbort(_) => {}
+                        other => match self.serve_transfer_aux(session, other).await {
+                            Ok(None) => {}
+                            Ok(Some(stop)) => {
+                                self.emit_transfer_finished(
+                                    transfer_id,
+                                    false,
+                                    true,
+                                    None,
+                                    files_done,
+                                    bytes_done,
+                                    None,
+                                );
+                                return Some(stop);
+                            }
+                            Err(error) => {
+                                self.error(&error);
+                                self.emit_transfer_finished(
+                                    transfer_id,
+                                    false,
+                                    false,
+                                    None,
+                                    files_done,
+                                    bytes_done,
+                                    Some(error.to_string()),
+                                );
+                                return Some(SessionStop::ConnectionLost);
+                            }
+                        },
+                    },
+                }
+            };
+            let target = match crate::direct::prepare_direct_target(
+                &directory,
+                &names[index],
+                &transfer_id.to_hex(),
+                file_index_u32,
+            ) {
+                Ok(target) => target,
+                Err(error) => {
+                    let detail = error.to_string();
+                    let _ = crate::direct::send_abort(
+                        session,
+                        transfer_id,
+                        FaultCode::PathRejected,
+                        &detail,
+                    )
+                    .await;
+                    self.error(&error);
+                    self.emit_transfer_finished(
+                        transfer_id,
+                        false,
+                        false,
+                        None,
+                        files_done,
+                        bytes_done,
+                        Some(detail),
+                    );
+                    return None;
+                }
+            };
+            let final_path = target.target().to_path_buf();
+            let mut sink = match FileSink::begin(target, file.size, 0, file.digest, file.mtime_ns) {
+                Ok(sink) => sink,
+                Err(error) => {
+                    let detail = error.to_string();
+                    let _ = crate::direct::send_abort(
+                        session,
+                        transfer_id,
+                        FaultCode::Internal,
+                        &detail,
+                    )
+                    .await;
+                    self.error(&error);
+                    self.emit_transfer_finished(
+                        transfer_id,
+                        false,
+                        false,
+                        None,
+                        files_done,
+                        bytes_done,
+                        Some(detail),
+                    );
+                    return None;
+                }
+            };
+            let mut stream = stream;
+            let mut frame = Vec::new();
+            let mut cancelled_stop: Option<SessionStop> = None;
+            let mut cancelled = false;
+            self.emit_transfer_progress(
+                transfer_id,
+                false,
+                &name,
+                index,
+                files_total,
+                0,
+                file_total,
+                bytes_done,
+                bytes_total,
+            );
+            loop {
+                // 命令只在帧边界读取；recv_frame_into 被取消会丢失已读的帧头。
+                while let Ok(command) = self.commands.try_recv() {
+                    match command {
+                        HostCommand::CancelTransfer => {
+                            stream.reset();
+                            let _ = sink.discard();
+                            let _ = crate::direct::send_abort(
+                                session,
+                                transfer_id,
+                                FaultCode::Aborted,
+                                "用户取消传输",
+                            )
+                            .await;
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                true,
+                                None,
+                                files_done,
+                                bytes_done,
+                                None,
+                            );
+                            return None;
+                        }
+                        HostCommand::Disconnect => {
+                            stream.reset();
+                            cancelled_stop = Some(SessionStop::Disconnect);
+                            break;
+                        }
+                        HostCommand::Shutdown => {
+                            stream.reset();
+                            cancelled_stop = Some(SessionStop::Shutdown);
+                            break;
+                        }
+                        HostCommand::ClearAppData => {
+                            stream.reset();
+                            cancelled_stop = Some(SessionStop::ClearAppData);
+                            break;
+                        }
+                        other => self.deferred.push_back(other),
+                    }
+                }
+                if cancelled_stop.is_some() {
+                    break;
+                }
+                match stream.recv_frame_into(&mut frame).await {
+                    Ok(None) => break,
+                    Ok(Some(len)) => {
+                        if let Err(error) = sink.write(&frame[..len]) {
+                            stream.reset();
+                            let detail = error.to_string();
+                            let _ = sink.discard();
+                            let _ = crate::direct::send_abort(
+                                session,
+                                transfer_id,
+                                FaultCode::Internal,
+                                &detail,
+                            )
+                            .await;
+                            self.error(&error);
+                            self.emit_transfer_finished(
+                                transfer_id,
+                                false,
+                                false,
+                                None,
+                                files_done,
+                                bytes_done,
+                                Some(detail),
+                            );
+                            return None;
+                        }
+                        let received = sink.received();
+                        self.emit_transfer_progress(
+                            transfer_id,
+                            false,
+                            &name,
+                            index,
+                            files_total,
+                            received,
+                            file_total,
+                            bytes_done + received,
+                            bytes_total,
+                        );
+                        if received > file_total {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        stream.reset();
+                        if matches!(error, TransportError::StreamAborted) {
+                            cancelled = true;
+                            break;
+                        }
+                        let detail = error.to_string();
+                        let _ = sink.discard();
+                        let _ = crate::direct::send_abort(
+                            session,
+                            transfer_id,
+                            FaultCode::Internal,
+                            &detail,
+                        )
+                        .await;
+                        self.error(&error);
+                        self.emit_transfer_finished(
+                            transfer_id,
+                            false,
+                            false,
+                            None,
+                            files_done,
+                            bytes_done,
+                            Some(detail),
+                        );
+                        return Some(SessionStop::ConnectionLost);
+                    }
+                }
+            }
+            if let Some(stop) = cancelled_stop {
+                let _ = sink.discard();
+                let _ =
+                    crate::direct::send_abort(session, transfer_id, FaultCode::Aborted, "会话结束")
+                        .await;
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    true,
+                    None,
+                    files_done,
+                    bytes_done,
+                    None,
+                );
+                return Some(stop);
+            }
+            if cancelled {
+                let _ = sink.discard();
+                let detail = "对端中止了传输".to_owned();
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    true,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(detail),
+                );
+                return None;
+            }
+            if sink.received() != file_total {
+                stream.reset();
+                let received = sink.received();
+                let _ = sink.discard();
+                let detail = format!("收到的字节数不符：期望 {file_total}，实际 {received}");
+                let _ =
+                    crate::direct::send_abort(session, transfer_id, FaultCode::Internal, &detail)
+                        .await;
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    false,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(detail),
+                );
+                return None;
+            }
+            if std::fs::symlink_metadata(&final_path).is_ok() {
+                stream.reset();
+                let _ = sink.discard();
+                let detail = format!("目标文件已存在，拒绝覆盖：{}", final_path.display());
+                let _ = crate::direct::send_abort(
+                    session,
+                    transfer_id,
+                    FaultCode::PathRejected,
+                    &detail,
+                )
+                .await;
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    false,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(detail),
+                );
+                return None;
+            }
+            if let Err(error) = sink.finish() {
+                stream.reset();
+                let detail = error.to_string();
+                let _ =
+                    crate::direct::send_abort(session, transfer_id, FaultCode::Internal, &detail)
+                        .await;
+                self.error(&error);
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    false,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(detail),
+                );
+                return None;
+            }
+            if let Err(error) = localsync_fs::sync_replaced(&final_path) {
+                let detail = error.to_string();
+                let _ =
+                    crate::direct::send_abort(session, transfer_id, FaultCode::Internal, &detail)
+                        .await;
+                self.error(&error);
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    false,
+                    None,
+                    files_done,
+                    bytes_done,
+                    Some(detail),
+                );
+                return None;
+            }
+            localsync_platform::media::scan(std::slice::from_ref(&final_path));
+            if let Err(error) = session
+                .send_message(&Msg::TransferFileDone(TransferFileDone {
+                    transfer_id,
+                    index: file_index_u32,
+                }))
+                .await
+            {
+                self.error(&error);
+                self.emit_transfer_finished(
+                    transfer_id,
+                    false,
+                    false,
+                    Some(directory.clone()),
+                    files_done,
+                    bytes_done,
+                    Some(error.to_string()),
+                );
+                return Some(SessionStop::ConnectionLost);
+            }
+            files_done += 1;
+            bytes_done = bytes_done.saturating_add(file_total);
+        }
+        self.emit_transfer_finished(
+            transfer_id,
+            false,
+            false,
+            Some(directory),
+            files_done,
+            bytes_done,
+            None,
+        );
+        None
     }
 
     // ------------------------------------------------------------------
@@ -3591,6 +5132,45 @@ impl Host {
         let _ = self.events.send(event);
     }
 
+    fn emit_download_dir(&self) {
+        self.emit(HostEvent::DownloadDir {
+            path: self.download_dir.clone(),
+        });
+    }
+
+    /// 保存或清除默认下载目录；仅写本机 `settings`，不影响协议与映射。
+    fn set_download_dir(&mut self, path: Option<PathBuf>) {
+        match path.filter(|path| !path.as_os_str().is_empty()) {
+            None => match self.engine.store_mut().set_download_dir(None) {
+                Ok(()) => {
+                    self.download_dir = None;
+                    self.emit_download_dir();
+                }
+                Err(error) => self.error(&error),
+            },
+            Some(path) => match crate::direct::ensure_download_dir(&path) {
+                Ok(canonical) => {
+                    let saved = platform::encode_path(&canonical)
+                        .map_err(EngineError::from)
+                        .and_then(|bytes| {
+                            self.engine
+                                .store_mut()
+                                .set_download_dir(Some(&bytes))
+                                .map_err(EngineError::from)
+                        });
+                    match saved {
+                        Ok(()) => {
+                            self.download_dir = Some(canonical);
+                            self.emit_download_dir();
+                        }
+                        Err(error) => self.error(&error),
+                    }
+                }
+                Err(error) => self.error(&error),
+            },
+        }
+    }
+
     fn error(&self, error: &impl std::fmt::Display) {
         self.emit(HostEvent::Error {
             detail: error.to_string(),
@@ -3795,6 +5375,7 @@ fn host_capabilities() -> Capabilities {
         .union(Capabilities::PIPELINED_TRANSFER)
         .union(Capabilities::MAPPINGS_NOTIFY)
         .union(Capabilities::PEER_NAME_NOTIFY)
+        .union(Capabilities::FILE_TRANSFER)
 }
 
 fn encode_root(root: &Path) -> Result<Vec<u8>> {
@@ -4218,6 +5799,7 @@ fn connection_view(
         address: session.remote_address(),
         trusted,
         outbound,
+        file_transfer: info.capabilities.contains(Capabilities::FILE_TRANSFER),
     }
 }
 
@@ -4244,6 +5826,12 @@ enum ReconcileOutcome {
     Failed(EngineError),
     /// 等待对账时收到断开 / 关闭。
     Stop(SessionStop),
+}
+
+/// 直传等待循环的唤醒来源。
+enum TransferWake {
+    Command(Option<HostCommand>),
+    Message(std::result::Result<Msg, TransportError>),
 }
 
 /// 使会话提前结束的原因。
@@ -4309,6 +5897,10 @@ fn discard_stale_commands(deferred: &mut VecDeque<HostCommand>) {
         !matches!(
             command,
             HostCommand::BrowseMapping { .. }
+                | HostCommand::SendFiles { .. }
+                | HostCommand::AcceptTransfer { .. }
+                | HostCommand::RejectTransfer
+                | HostCommand::CancelTransfer
                 | HostCommand::SyncPreview { .. }
                 | HostCommand::SyncExecute { .. }
                 | HostCommand::SyncCancel

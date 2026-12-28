@@ -26,7 +26,7 @@ use localsync_engine::{
     HostEvent, HostHandle, HostTarget, IgnoreRules, IgnoreScope, IgnoredPathView,
     KeyProtectionView, MappingView, PeerView, PreviewAction, PreviewClass, PreviewItemView,
     RemoteFileView, ShareScopeEntryView, SyncPreviewView, SyncSummaryView, SyncTerminalView,
-    TrashStateView, TrashView, TrustedDeviceView,
+    TransferFileView, TrashStateView, TrashView, TrustedDeviceView,
 };
 #[cfg(test)]
 use localsync_proto::PathBytes;
@@ -529,6 +529,31 @@ struct UiState {
     locale_preference: LocalePreference,
     /// 最近一次同步汇总；切换语言时据此重算汇总文案。
     summary_view: Option<SyncSummaryView>,
+    /// 默认下载目录；`None` 表示未设置，每次接收时选择。
+    download_dir: Option<PathBuf>,
+    /// 当前会话对端是否协商支持临时直传。
+    file_transfer_capable: bool,
+    /// 本端是否有进行中的直传（发送或接收）。
+    transfer_active: bool,
+    /// 是否正在显示入站直传确认框。
+    incoming_offer: bool,
+    /// 内置目录 / 文件选择器的使用目标。
+    picker_target: PickerTarget,
+    /// 文件选择模式下已勾选的文件。
+    picker_files: HashSet<PathBuf>,
+}
+
+/// 内置选择器当前为哪个入口服务。
+#[cfg_attr(all(not(test), not(target_os = "android")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PickerTarget {
+    /// 设置本机 / 映射目录输入框。
+    #[default]
+    MappingRoot,
+    /// 设置默认下载目录。
+    DownloadDir,
+    /// 设置本次直传保存目录。
+    IncomingDir,
 }
 
 /// 发送后会立即在状态行显示「进行中」，并在对应事件到达时改成成功提示的操作。
@@ -1106,7 +1131,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         if st.preview.is_some() {
@@ -1133,7 +1158,8 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        if shared.borrow().syncing || shared.borrow().previewing {
+        if shared.borrow().syncing || shared.borrow().previewing || shared.borrow().transfer_active
+        {
             return;
         }
         leave_device_detail_with_host(&window, &handle, &shared, &back_models);
@@ -1152,7 +1178,7 @@ fn wire_callbacks(
         };
         {
             let mut st = shared.borrow_mut();
-            if st.syncing || st.previewing {
+            if st.syncing || st.previewing || st.transfer_active {
                 return;
             }
             if st.preview.is_some() {
@@ -1210,7 +1236,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         toggle_remote_row(&window, &mut st, &remote_models, row_id);
@@ -1225,7 +1251,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         toggle_remote_selection(&window, &mut st, &selection_models, row_id);
@@ -1239,7 +1265,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         select_all_remote(&window, &mut st, &select_all_models);
@@ -1296,7 +1322,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         clear_mapping_selection(&window, &mut st, &back_models);
@@ -1359,7 +1385,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         let Some((peer, current)) =
@@ -1404,7 +1430,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         let Some((peer, created_locally)) = st
@@ -1447,7 +1473,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         let Some((root, name)) = st
@@ -1482,7 +1508,7 @@ fn wire_callbacks(
             return;
         };
         let mut st = shared.borrow_mut();
-        if st.syncing || st.previewing {
+        if st.syncing || st.previewing || st.transfer_active {
             return;
         }
         if !st
@@ -1519,7 +1545,7 @@ fn wire_callbacks(
         };
         let busy = {
             let st = shared.borrow();
-            st.syncing || st.previewing
+            st.syncing || st.previewing || st.transfer_active
         };
         if busy {
             return;
@@ -1812,7 +1838,7 @@ fn wire_callbacks(
         };
         let busy = {
             let st = shared.borrow();
-            st.syncing || st.previewing
+            st.syncing || st.previewing || st.transfer_active
         };
         if busy {
             return;
@@ -2587,6 +2613,22 @@ fn wire_callbacks(
             }
             return;
         }
+        if window.get_dialog() == "accept-transfer" {
+            let directory = window.get_transfer_dir().trim().to_owned();
+            if directory.is_empty() {
+                window.set_dialog_error(t!("Choose a folder to save the files").into());
+                return;
+            }
+            if handle.borrow().send(HostCommand::AcceptTransfer {
+                directory: Some(PathBuf::from(directory)),
+            }) {
+                window.set_dialog_error("".into());
+                window.set_dialog_busy(true);
+            } else {
+                window.set_dialog_error(t!("Host stopped").into());
+            }
+            return;
+        }
         let command = {
             let st = shared.borrow();
             dialog_command(&window, &st)
@@ -2627,12 +2669,22 @@ fn wire_callbacks(
     });
 
     let weak = window.as_weak();
+    let handle = Rc::clone(host);
     let shared = Rc::clone(state);
     window.on_mapping_dialog_cancel(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        if window.get_dialog_busy() {
+        let accepting_transfer = window.get_dialog() == "accept-transfer";
+        if window.get_dialog_busy() && !accepting_transfer {
+            return;
+        }
+        if accepting_transfer {
+            shared.borrow_mut().incoming_offer = false;
+            let _ = handle.borrow().send(HostCommand::RejectTransfer);
+            window.set_dialog("".into());
+            window.set_dialog_error("".into());
+            window.set_dialog_busy(false);
             return;
         }
         shared.borrow_mut().dialog_pending = false;
@@ -2670,20 +2722,44 @@ fn wire_callbacks(
         let Some(window) = weak.upgrade() else {
             return;
         };
+        let target = if window.get_dialog() == "accept-transfer" {
+            PickerTarget::IncomingDir
+        } else {
+            PickerTarget::MappingRoot
+        };
         #[cfg(all(not(test), not(target_os = "android")))]
         {
-            let start = default_picker_start(&window);
+            let start = if target == PickerTarget::IncomingDir {
+                transfer_dir_start(&window)
+            } else {
+                default_picker_start(&window)
+            };
             if let Some(path) = rfd::FileDialog::new()
                 .set_title(t!("Choose folder"))
                 .set_directory(start)
                 .pick_folder()
             {
-                window.set_mapping_root(path.display().to_string().into());
+                if target == PickerTarget::IncomingDir {
+                    window.set_transfer_dir(path.display().to_string().into());
+                } else {
+                    window.set_mapping_root(path.display().to_string().into());
+                }
             }
         }
         #[cfg(any(test, target_os = "android"))]
         {
-            open_directory_picker(&window, &mut _shared.borrow_mut(), &_picker_models);
+            let start = if target == PickerTarget::IncomingDir {
+                transfer_dir_start(&window)
+            } else {
+                default_picker_start(&window)
+            };
+            open_picker_for(
+                &window,
+                &mut _shared.borrow_mut(),
+                &_picker_models,
+                target,
+                start,
+            );
         }
     });
 
@@ -2695,17 +2771,55 @@ fn wire_callbacks(
             return;
         };
         let target = PathBuf::from(path.as_str());
-        load_picker_directory(&window, &mut shared.borrow_mut(), &picker_models, &target);
+        let mut st = shared.borrow_mut();
+        if window.get_picker_mode() == 1 {
+            st.picker_files.clear();
+        }
+        load_picker_directory(&window, &mut st, &picker_models, &target);
     });
 
     let weak = window.as_weak();
+    let shared = Rc::clone(state);
+    let picker_models = models.clone();
+    window.on_picker_file_toggle(move |path| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let path = PathBuf::from(path.as_str());
+        let mut st = shared.borrow_mut();
+        if !st.picker_files.remove(&path) {
+            st.picker_files.insert(path);
+        }
+        if let Some(dir) = st.picker_path.clone() {
+            load_picker_directory(&window, &mut st, &picker_models, &dir);
+        }
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
     let shared = Rc::clone(state);
     let picker_models = models.clone();
     window.on_picker_select(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        select_picker_directory(&window, &mut shared.borrow_mut(), &picker_models);
+        let command = {
+            let mut st = shared.borrow_mut();
+            select_picker_command(&window, &mut st, &picker_models)
+        };
+        match command {
+            Some(HostCommand::SendFiles { paths }) => {
+                start_outgoing_transfer(&window, &mut shared.borrow_mut(), &handle, paths);
+            }
+            Some(command) => {
+                if !handle.borrow().send(command) {
+                    window.set_status_kind(3);
+                    window.set_status_error(true);
+                    window.set_status(t!("Host stopped").into());
+                }
+            }
+            None => {}
+        }
     });
 
     let weak = window.as_weak();
@@ -2713,10 +2827,159 @@ fn wire_callbacks(
     let picker_models = models.clone();
     window.on_picker_cancel(move || {
         if let Some(window) = weak.upgrade() {
-            window.set_picker_open(false);
-            window.set_picker_error("".into());
-            picker_models.picker_entries.set_vec(Vec::new());
-            shared.borrow_mut().picker_path = None;
+            close_picker_state(&window, &mut shared.borrow_mut(), &picker_models);
+        }
+    });
+
+    // 临时直传：发送文件、取消、默认下载目录与接收确认框的目录输入。
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let _send_models = models.clone();
+    window.on_send_files(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let _ = &handle;
+        {
+            let st = shared.borrow();
+            if st.transfer_active
+                || window.get_dialog() != ""
+                || !window.get_peer_connected()
+                || !window.get_peer_file_transfer()
+            {
+                return;
+            }
+        }
+        #[cfg(all(not(test), not(target_os = "android")))]
+        {
+            let start = default_picker_start(&window);
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title(t!("Choose files"))
+                .set_directory(start)
+                .pick_files()
+            {
+                start_outgoing_transfer(&window, &mut shared.borrow_mut(), &handle, paths);
+            }
+        }
+        #[cfg(any(test, target_os = "android"))]
+        {
+            open_file_picker(&window, &mut shared.borrow_mut(), &_send_models);
+        }
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    window.on_cancel_transfer(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !shared.borrow().transfer_active || window.get_transfer_stopping() {
+            return;
+        }
+        if handle.borrow().send(HostCommand::CancelTransfer) {
+            window.set_transfer_stopping(true);
+            window.set_status_kind(0);
+            window.set_status(t!("Cancelling transfer…").into());
+        } else {
+            window.set_status_kind(3);
+            window.set_status_error(true);
+            window.set_status(t!("Host stopped").into());
+        }
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    let shared = Rc::clone(state);
+    let _dl_models = models.clone();
+    window.on_choose_download_dir(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let _ = &handle;
+        let start = shared
+            .borrow()
+            .download_dir
+            .clone()
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| default_picker_start(&window));
+        #[cfg(all(not(test), not(target_os = "android")))]
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title(t!("Choose folder"))
+                .set_directory(start)
+                .pick_folder()
+            {
+                if handle
+                    .borrow()
+                    .send(HostCommand::SetDownloadDir { path: Some(path) })
+                {
+                    window.set_status_kind(0);
+                    window.set_status(t!("Saving settings…").into());
+                } else {
+                    window.set_status_kind(3);
+                    window.set_status_error(true);
+                    window.set_status(t!("Host stopped").into());
+                }
+            }
+        }
+        #[cfg(any(test, target_os = "android"))]
+        {
+            open_picker_for(
+                &window,
+                &mut shared.borrow_mut(),
+                &_dl_models,
+                PickerTarget::DownloadDir,
+                start,
+            );
+        }
+    });
+
+    let weak = window.as_weak();
+    let handle = Rc::clone(host);
+    window.on_clear_download_dir(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        if !handle
+            .borrow()
+            .send(HostCommand::SetDownloadDir { path: None })
+        {
+            window.set_status_kind(3);
+            window.set_status_error(true);
+            window.set_status(t!("Host stopped").into());
+        }
+    });
+
+    let weak = window.as_weak();
+    let _shared = Rc::clone(state);
+    let _dir_models = models.clone();
+    window.on_browse_transfer_dir(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let start = transfer_dir_start(&window);
+        #[cfg(all(not(test), not(target_os = "android")))]
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title(t!("Choose folder"))
+                .set_directory(start)
+                .pick_folder()
+            {
+                window.set_transfer_dir(path.display().to_string().into());
+                window.set_dialog_error("".into());
+            }
+        }
+        #[cfg(any(test, target_os = "android"))]
+        {
+            open_picker_for(
+                &window,
+                &mut _shared.borrow_mut(),
+                &_dir_models,
+                PickerTarget::IncomingDir,
+                start,
+            );
         }
     });
 
@@ -2752,7 +3015,7 @@ fn quit_now(window: &MainWindow) {
 
 /// 界面内退出与返回栈末级共用同一判定：同步 / 预演中先弹确认，其余直接退出。
 fn request_quit(window: &MainWindow, state: &Rc<RefCell<UiState>>) {
-    if state.borrow().syncing || state.borrow().previewing {
+    if state.borrow().syncing || state.borrow().previewing || state.borrow().transfer_active {
         window.set_quit_confirm_open(true);
     } else {
         quit_now(window);
@@ -2813,7 +3076,7 @@ fn back_layer(window: &MainWindow, state: &UiState) -> BackLayer {
     if window.get_tab() != 0 {
         return BackLayer::Tab;
     }
-    let busy = state.syncing || state.previewing;
+    let busy = state.syncing || state.previewing || state.transfer_active;
     if !busy && window.get_preview_open() {
         return BackLayer::Preview;
     }
@@ -2881,7 +3144,7 @@ fn wire_close_request(window: &MainWindow, state: &Rc<RefCell<UiState>>) {
         };
         let busy = {
             let state = state.borrow();
-            state.syncing || state.previewing
+            state.syncing || state.previewing || state.transfer_active
         };
         if busy {
             window.set_quit_confirm_open(true);
@@ -2916,6 +3179,18 @@ fn default_picker_start(window: &MainWindow) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 接收确认框里当前输入的目录；无效时回退到默认下载目录 / 用户主目录。
+fn transfer_dir_start(window: &MainWindow) -> PathBuf {
+    let typed = window.get_transfer_dir().trim().to_owned();
+    if !typed.is_empty() {
+        let path = PathBuf::from(&typed);
+        if path.is_dir() {
+            return path;
+        }
+    }
+    default_picker_start(window)
+}
+
 fn display_path(path: &std::path::Path) -> String {
     let text = path.display().to_string();
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
@@ -2930,7 +3205,7 @@ fn prepare_name_filter_edit(
 ) -> bool {
     let busy = {
         let st = state.borrow();
-        st.syncing || st.previewing
+        st.syncing || st.previewing || st.transfer_active
     };
     if busy {
         return false;
@@ -2946,7 +3221,38 @@ fn prepare_name_filter_edit(
 
 #[cfg_attr(all(not(test), not(target_os = "android")), allow(dead_code))]
 fn open_directory_picker(window: &MainWindow, state: &mut UiState, models: &Models) {
+    open_picker_for(
+        window,
+        state,
+        models,
+        PickerTarget::MappingRoot,
+        default_picker_start(window),
+    );
+}
+
+fn open_picker_for(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+    target: PickerTarget,
+    start: PathBuf,
+) {
+    state.picker_target = target;
+    state.picker_files.clear();
+    window.set_picker_mode(0);
+    window.set_picker_selected_count(0);
+    window.set_picker_title(t!("Choose folder").into());
+    load_picker_directory(window, state, models, &start);
+}
+
+#[cfg_attr(all(not(test), not(target_os = "android")), allow(dead_code))]
+fn open_file_picker(window: &MainWindow, state: &mut UiState, models: &Models) {
     let start = default_picker_start(window);
+    state.picker_target = PickerTarget::MappingRoot;
+    state.picker_files.clear();
+    window.set_picker_mode(1);
+    window.set_picker_selected_count(0);
+    window.set_picker_title(t!("Choose files").into());
     load_picker_directory(window, state, models, &start);
 }
 
@@ -2961,40 +3267,49 @@ fn load_picker_directory(
         window.set_picker_error(t!("Folder does not exist or is not accessible.").into());
         return;
     }
+    let include_files = window.get_picker_mode() == 1;
     let mut entries = Vec::new();
     if let Some(parent) = canonical.parent() {
         entries.push(DirRow {
             name: t!("Parent folder").into(),
             path: parent.display().to_string().into(),
             parent: true,
+            is_file: false,
+            selected: false,
         });
     }
     match std::fs::read_dir(&canonical) {
         Ok(read_dir) => {
-            let mut children: Vec<(String, PathBuf)> = read_dir
+            let mut children: Vec<(String, PathBuf, bool)> = read_dir
                 .filter_map(Result::ok)
                 .filter_map(|entry| {
                     let file_type = entry.file_type().ok()?;
-                    if !file_type.is_dir() {
+                    let is_dir = file_type.is_dir();
+                    if !is_dir && !(include_files && file_type.is_file()) {
                         return None;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if name == ".localsync" {
                         return None;
                     }
-                    Some((name, entry.path()))
+                    Some((name, entry.path(), !is_dir))
                 })
                 .collect();
             children.sort_by(|left, right| {
-                left.0
-                    .to_lowercase()
-                    .cmp(&right.0.to_lowercase())
+                left.2
+                    .cmp(&right.2)
+                    .then_with(|| left.0.to_lowercase().cmp(&right.0.to_lowercase()))
                     .then_with(|| left.0.cmp(&right.0))
             });
-            entries.extend(children.into_iter().map(|(name, path)| DirRow {
-                name: name.into(),
-                path: path.display().to_string().into(),
-                parent: false,
+            entries.extend(children.into_iter().map(|(name, path, is_file)| {
+                let selected = is_file && state.picker_files.contains(&path);
+                DirRow {
+                    name: name.into(),
+                    path: path.display().to_string().into(),
+                    parent: false,
+                    is_file,
+                    selected,
+                }
             }));
         }
         Err(error) => {
@@ -3006,20 +3321,83 @@ fn load_picker_directory(
     window.set_picker_path(display_path(&canonical).into());
     window.set_picker_error("".into());
     window.set_picker_open(true);
+    window.set_picker_selected_count(i32::try_from(state.picker_files.len()).unwrap_or(i32::MAX));
     state.picker_path = Some(canonical);
 }
 
-fn select_picker_directory(window: &MainWindow, state: &mut UiState, models: &Models) {
-    let Some(path) = state.picker_path.clone() else {
-        return;
-    };
-    window.set_mapping_root(display_path(&path).into());
+/// 关闭选择器并清空缓存，返回需要下发给宿主的命令（文件多选时是 `SendFiles`）。
+fn select_picker_command(
+    window: &MainWindow,
+    state: &mut UiState,
+    models: &Models,
+) -> Option<HostCommand> {
+    if window.get_picker_mode() == 1 {
+        if state.picker_files.is_empty() {
+            return None;
+        }
+        let mut paths: Vec<PathBuf> = state.picker_files.iter().cloned().collect();
+        paths.sort();
+        close_picker_state(window, state, models);
+        return Some(HostCommand::SendFiles { paths });
+    }
+    let path = state.picker_path.clone()?;
+    let target = state.picker_target;
+    close_picker_state(window, state, models);
+    match target {
+        PickerTarget::MappingRoot => {
+            window.set_mapping_root(display_path(&path).into());
+            // 选择有效目录后旧的路径校验提示不再成立，随选择一起清掉。
+            window.set_dialog_error("".into());
+            None
+        }
+        PickerTarget::DownloadDir => Some(HostCommand::SetDownloadDir { path: Some(path) }),
+        PickerTarget::IncomingDir => {
+            window.set_transfer_dir(display_path(&path).into());
+            None
+        }
+    }
+}
+
+fn close_picker_state(window: &MainWindow, state: &mut UiState, models: &Models) {
     window.set_picker_open(false);
     window.set_picker_error("".into());
-    // 选择有效目录后旧的路径校验提示不再成立，随选择一起清掉。
-    window.set_dialog_error("".into());
+    window.set_picker_mode(0);
+    window.set_picker_selected_count(0);
     models.picker_entries.set_vec(Vec::new());
     state.picker_path = None;
+    state.picker_files.clear();
+}
+
+#[cfg_attr(all(not(test), not(target_os = "android")), allow(dead_code))]
+fn select_picker_directory(window: &MainWindow, state: &mut UiState, models: &Models) {
+    let _ = select_picker_command(window, state, models);
+}
+
+/// 已选择发送文件并把界面切到传输中状态。
+fn start_outgoing_transfer(
+    window: &MainWindow,
+    state: &mut UiState,
+    host: &Rc<RefCell<HostHandle>>,
+    paths: Vec<PathBuf>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    if !host.borrow().send(HostCommand::SendFiles { paths }) {
+        window.set_status_kind(3);
+        window.set_status_error(true);
+        window.set_status(t!("Host stopped; cannot send files").into());
+        return;
+    }
+    state.transfer_active = true;
+    window.set_transfer_active(true);
+    window.set_transfer_stopping(false);
+    window.set_transfer_title(t!("Sending files").into());
+    window.set_transfer_detail(t!("Waiting for the recipient to accept…").into());
+    window.set_transfer_progress(0.0);
+    window.set_status_kind(0);
+    window.set_status_error(false);
+    window.set_status(t!("Waiting for the recipient to accept…").into());
 }
 
 fn dialog_command(window: &MainWindow, state: &UiState) -> Result<HostCommand, String> {
@@ -3189,6 +3567,24 @@ fn reset_initial_views(window: &MainWindow, state: &mut UiState, models: &Models
     state.preview_filter = 0;
     state.remote_filter = RemoteFilter::All;
     state.picker_path = None;
+    state.picker_target = PickerTarget::MappingRoot;
+    state.picker_files.clear();
+    state.file_transfer_capable = false;
+    state.transfer_active = false;
+    state.incoming_offer = false;
+    window.set_transfer_active(false);
+    window.set_transfer_stopping(false);
+    window.set_transfer_title("".into());
+    window.set_transfer_detail("".into());
+    window.set_transfer_progress(0.0);
+    window.set_transfer_offer_files("".into());
+    window.set_transfer_offer_error("".into());
+    window.set_transfer_dir("".into());
+    window.set_peer_file_transfer(false);
+    window.set_picker_mode(0);
+    window.set_picker_selected_count(0);
+    // 默认下载目录是持久设置，清理应用数据事件随后由 DownloadDir 事件更新；
+    // 这里只清临时选择器状态，不主动清下载目录。
     state.progress_started_at = None;
     refresh_views(window, state, models);
     refresh_rule_editor_view(window, state, models);
@@ -3338,6 +3734,152 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
                 show_toast(window, state, t!("Device name saved"), false);
             }
         }
+        HostEvent::DownloadDir { path } => {
+            state.download_dir = path.clone();
+            window.set_download_dir(
+                path.map(|path| display_path(&path))
+                    .unwrap_or_default()
+                    .into(),
+            );
+        }
+        HostEvent::TransferOffered {
+            files,
+            default_dir,
+            default_error,
+            ..
+        } => {
+            state.incoming_offer = true;
+            window.set_transfer_active(false);
+            window.set_transfer_stopping(false);
+            window.set_transfer_offer_files(transfer_offer_text(&files).into());
+            window.set_transfer_offer_error(
+                default_error
+                    .as_deref()
+                    .map(i18n::localize_host_detail)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            window.set_transfer_dir(
+                default_dir
+                    .map(|path| display_path(&path))
+                    .unwrap_or_default()
+                    .into(),
+            );
+            window.set_dialog("accept-transfer".into());
+            window.set_dialog_title(t!("Incoming file transfer").into());
+            window.set_dialog_hint(t!("Review the files and choose where to save them.").into());
+            window.set_dialog_error("".into());
+            window.set_dialog_busy(false);
+            window.set_status_kind(0);
+            window.set_status(t!("Incoming file transfer request").into());
+        }
+        HostEvent::TransferProgress {
+            outgoing,
+            name,
+            file_index,
+            files_total,
+            received,
+            file_total,
+            bytes_done,
+            bytes_total,
+            ..
+        } => {
+            if window.get_dialog() == "accept-transfer" {
+                window.set_dialog("".into());
+                window.set_dialog_busy(false);
+                window.set_dialog_error("".into());
+            }
+            state.incoming_offer = false;
+            state.transfer_active = true;
+            window.set_transfer_active(true);
+            window.set_transfer_stopping(false);
+            window.set_transfer_title(
+                if outgoing {
+                    t!("Sending files")
+                } else {
+                    t!("Receiving files")
+                }
+                .into(),
+            );
+            let ratio = if bytes_total > 0 {
+                (bytes_done as f64 / bytes_total as f64).clamp(0.0, 1.0)
+            } else if file_total > 0 {
+                (received as f64 / file_total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            window.set_transfer_progress(ratio as f32);
+            window.set_transfer_detail(
+                t!(
+                    "{name} · file {current} of {total} · {done} / {all}",
+                    name,
+                    file_index.saturating_add(1).min(files_total.max(1)),
+                    files_total,
+                    format_bytes(bytes_done),
+                    format_bytes(bytes_total)
+                )
+                .into(),
+            );
+        }
+        HostEvent::TransferFinished {
+            outgoing,
+            cancelled,
+            directory,
+            files,
+            bytes,
+            detail,
+            ..
+        } => {
+            if window.get_dialog() == "accept-transfer" {
+                window.set_dialog("".into());
+                window.set_dialog_busy(false);
+                window.set_dialog_error("".into());
+            }
+            state.incoming_offer = false;
+            state.transfer_active = false;
+            window.set_transfer_active(false);
+            window.set_transfer_stopping(false);
+            window.set_transfer_progress(0.0);
+            window.set_transfer_detail("".into());
+            if let Some(detail) = detail {
+                let detail = i18n::localize_host_detail(&detail);
+                clear_toast(window, state);
+                if cancelled {
+                    window.set_status_kind(2);
+                    window.set_status_error(false);
+                } else {
+                    window.set_status_kind(3);
+                    window.set_status_error(true);
+                }
+                window.set_status(detail.into());
+            } else if cancelled {
+                window.set_status_kind(1);
+                window.set_status_error(false);
+                window.set_status(
+                    if outgoing {
+                        t!("File transfer cancelled")
+                    } else {
+                        t!("File transfer declined")
+                    }
+                    .into(),
+                );
+                clear_toast(window, state);
+            } else {
+                window.set_status_kind(1);
+                window.set_status_error(false);
+                let message = if outgoing {
+                    t!("Sent {count} files ({size})", files, format_bytes(bytes))
+                } else {
+                    let location = directory
+                        .map(|path| display_path(&path))
+                        .unwrap_or_default();
+                    t!("Saved {count} files to {location}", files, location)
+                };
+                window.set_status(message.clone().into());
+                show_toast(window, state, &message, false);
+            }
+        }
         HostEvent::Peers(list) => {
             state.peers = list;
             refresh_views(window, state, models);
@@ -3400,6 +3942,7 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.connected_name = Some(connection.name.clone());
             state.connected_addr = Some(connection.address.to_string());
             state.outbound = connection.outbound;
+            state.file_transfer_capable = connection.file_transfer;
             window.set_outbound(connection.outbound);
             window.set_connecting(false);
             window.set_pairing(false);
@@ -3441,9 +3984,20 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             state.connected_name = None;
             state.connected_addr = None;
             state.outbound = false;
+            state.file_transfer_capable = false;
+            state.transfer_active = false;
+            state.incoming_offer = false;
             state.previewing = false;
             state.syncing = false;
             state.trash_refresh_toast = false;
+            window.set_transfer_active(false);
+            window.set_transfer_stopping(false);
+            window.set_peer_file_transfer(false);
+            if window.get_dialog() == "accept-transfer" {
+                window.set_dialog("".into());
+                window.set_dialog_busy(false);
+                window.set_dialog_error("".into());
+            }
             window.set_outbound(false);
             window.set_connected(false);
             window.set_connected_addr("".into());
@@ -4068,6 +4622,9 @@ fn apply_event(window: &MainWindow, state: &mut UiState, models: &Models, event:
             window.set_stopping(false);
             state.previewing = false;
             state.syncing = false;
+            state.transfer_active = false;
+            window.set_transfer_active(false);
+            window.set_transfer_stopping(false);
             window.set_conflict_dialog_open(false);
             window.set_delete_dialog_open(false);
             if window.get_dialog() != "" {
@@ -5610,7 +6167,7 @@ fn switch_tab(
     if !(0..=3).contains(&index) {
         return;
     }
-    if state.borrow().syncing || state.borrow().previewing {
+    if state.borrow().syncing || state.borrow().previewing || state.borrow().transfer_active {
         clear_toast(window, &mut state.borrow_mut());
         window.set_status_kind(2);
         window.set_status(
@@ -6070,6 +6627,7 @@ fn refresh_device_header(window: &MainWindow, state: &UiState) {
     window.set_peer_prefix(prefix.into());
     window.set_peer_last_addr(last_addr.unwrap_or_default().into());
     window.set_peer_outbound(state.outbound && connected);
+    window.set_peer_file_transfer(connected && state.file_transfer_capable);
     window.set_peer_mapping_count(i32::try_from(mapping_count).unwrap_or(i32::MAX));
 }
 
@@ -6084,6 +6642,7 @@ fn clear_device_header(window: &MainWindow) {
     window.set_peer_prefix("".into());
     window.set_peer_last_addr("".into());
     window.set_peer_outbound(false);
+    window.set_peer_file_transfer(false);
     window.set_peer_mapping_count(0);
 }
 
@@ -7283,7 +7842,7 @@ fn apply_remote_ignore(
     models: &Models,
     ignored: bool,
 ) {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return;
     }
     let Some(mapping_id) = state.selected else {
@@ -7627,7 +8186,7 @@ fn open_share_scope_editor(
     models: &Models,
     directory_id: i64,
 ) {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return;
     }
     let Some(directory) = state
@@ -7670,7 +8229,7 @@ fn open_share_scope_editor(
 
 /// 打开当前选中共享目录的「不同步规则」编辑面；复用已加载的对方清单。
 fn open_mapping_rule_editor(window: &MainWindow, state: &mut UiState, models: &Models) {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return;
     }
     let Some(mapping) = state
@@ -7744,7 +8303,7 @@ fn close_rule_editor(window: &MainWindow, state: &mut UiState, models: &Models) 
 }
 
 fn rule_editor_toggle_row(window: &MainWindow, state: &mut UiState, models: &Models, row_id: i32) {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return;
     }
     let Ok(index) = usize::try_from(row_id) else {
@@ -7791,7 +8350,7 @@ fn rule_editor_toggle_selection(
     models: &Models,
     row_id: i32,
 ) {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return;
     }
     let Ok(index) = usize::try_from(row_id) else {
@@ -7831,7 +8390,7 @@ fn rule_editor_toggle_selection(
 }
 
 fn rule_editor_select_all(window: &MainWindow, state: &mut UiState, models: &Models) {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return;
     }
     let (all_selected, selectable) = {
@@ -7962,7 +8521,7 @@ fn stage_rule_editor_apply(
     state: &mut UiState,
     excluded: bool,
 ) -> Option<RuleEditRequest> {
-    if state.syncing || state.previewing {
+    if state.syncing || state.previewing || state.transfer_active {
         return None;
     }
     let editor = state.rule_editor.as_ref()?;
@@ -8697,6 +9256,15 @@ fn size_label(local: Option<u64>, remote: Option<u64>) -> String {
     }
 }
 
+/// 把入站直传清单格式化为对话框正文。
+fn transfer_offer_text(files: &[TransferFileView]) -> String {
+    files
+        .iter()
+        .map(|file| format!("{} · {}", file.name, format_bytes(file.size)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
@@ -9193,6 +9761,7 @@ mod tests {
             address: "192.168.1.20:47001".parse().unwrap(),
             trusted: true,
             outbound,
+            file_transfer: true,
         })
     }
 
@@ -15587,5 +16156,162 @@ mod tests {
         show_sized(&h.window, 960.0, 640.0);
         let snapshot = h.window.window().take_snapshot().unwrap();
         assert!(snapshot.width() > 0 && snapshot.height() > 0);
+    }
+    #[test]
+    fn download_dir_setting_updates_local_page_state() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        assert_eq!(harness.window.get_download_dir(), "");
+        harness.apply(HostEvent::DownloadDir {
+            path: Some(PathBuf::from("D:/Downloads/LocalSync")),
+        });
+        assert_eq!(harness.window.get_download_dir(), "D:/Downloads/LocalSync");
+        assert_eq!(
+            harness.state.download_dir,
+            Some(PathBuf::from("D:/Downloads/LocalSync"))
+        );
+        harness.apply(HostEvent::DownloadDir { path: None });
+        assert_eq!(harness.window.get_download_dir(), "");
+        assert!(harness.state.download_dir.is_none());
+    }
+
+    #[test]
+    fn incoming_transfer_offer_opens_dialog_and_progress_closes_it() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        let transfer_id = localsync_proto::TransferId::from_bytes([0x44; 16]);
+        harness.apply(HostEvent::TransferOffered {
+            transfer_id,
+            files: vec![TransferFileView {
+                name: "report.txt".to_owned(),
+                size: 5,
+            }],
+            default_dir: Some(PathBuf::from("D:/Downloads")),
+            default_error: None,
+        });
+        assert_eq!(harness.window.get_dialog(), "accept-transfer");
+        assert_eq!(harness.window.get_transfer_dir(), "D:/Downloads");
+        assert!(
+            harness
+                .window
+                .get_transfer_offer_files()
+                .contains("report.txt")
+        );
+
+        harness.apply(HostEvent::TransferProgress {
+            transfer_id,
+            outgoing: false,
+            name: "report.txt".to_owned(),
+            file_index: 0,
+            files_total: 1,
+            received: 5,
+            file_total: 5,
+            bytes_done: 2,
+            bytes_total: 5,
+        });
+        assert_eq!(harness.window.get_dialog(), "");
+        assert!(harness.window.get_transfer_active());
+        assert_eq!(harness.window.get_transfer_title(), "正在接收文件");
+        assert!((harness.window.get_transfer_progress() - 0.4).abs() < 0.001);
+
+        harness.apply(HostEvent::TransferFinished {
+            transfer_id,
+            outgoing: false,
+            cancelled: false,
+            directory: Some(PathBuf::from("D:/Downloads")),
+            files: 1,
+            bytes: 5,
+            detail: None,
+        });
+        assert!(!harness.window.get_transfer_active());
+        assert!(harness.window.get_status().contains("已保存 1 个文件"));
+    }
+
+    #[test]
+    fn accept_dialog_keeps_input_on_host_error() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::TransferOffered {
+            transfer_id: localsync_proto::TransferId::from_bytes([0x45; 16]),
+            files: vec![TransferFileView {
+                name: "a.txt".to_owned(),
+                size: 1,
+            }],
+            default_dir: None,
+            default_error: None,
+        });
+        harness.window.set_transfer_dir("bad/path".into());
+        harness.window.set_dialog_busy(true);
+        harness.apply(HostEvent::Error {
+            detail: "无法创建保存目录".to_owned(),
+        });
+        assert_eq!(harness.window.get_dialog(), "accept-transfer");
+        assert_eq!(harness.window.get_transfer_dir(), "bad/path");
+        assert!(!harness.window.get_dialog_busy());
+        assert_eq!(harness.window.get_dialog_error(), "无法创建保存目录");
+    }
+
+    #[test]
+    fn file_picker_multi_select_returns_selected_paths() {
+        init_headless_backend();
+        let dir = std::env::temp_dir().join(format!(
+            "localsync-ui-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("one.txt");
+        let second = dir.join("two.txt");
+        std::fs::write(&first, b"1").unwrap();
+        std::fs::write(&second, b"2").unwrap();
+
+        let mut harness = Harness::new();
+        harness.window.set_picker_mode(1);
+        harness.state.picker_target = PickerTarget::MappingRoot;
+        load_picker_directory(&harness.window, &mut harness.state, &harness.models, &dir);
+        let rows: Vec<DirRow> = (0..harness.models.picker_entries.row_count())
+            .filter_map(|index| harness.models.picker_entries.row_data(index))
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.path.ends_with("one.txt") && row.is_file)
+        );
+
+        harness.state.picker_files.insert(first.clone());
+        harness.state.picker_files.insert(second.clone());
+        let command =
+            select_picker_command(&harness.window, &mut harness.state, &harness.models).unwrap();
+        let HostCommand::SendFiles { paths } = command else {
+            panic!("应返回 SendFiles");
+        };
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(paths, expected);
+        assert!(!harness.window.get_picker_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connected_peer_file_transfer_capability_controls_entry() {
+        init_headless_backend();
+        let mut harness = Harness::new();
+        harness.apply(ready_event());
+        harness.apply(HostEvent::Trusted(vec![trusted(0xab, "laptop")]));
+        harness.apply(connected_event(0xab, "laptop"));
+        harness.open_device(DeviceId::from_bytes([0xab; 32]));
+        assert!(harness.window.get_peer_connected());
+        assert!(harness.window.get_peer_file_transfer());
+
+        harness.apply(HostEvent::Disconnected {
+            peer: DeviceId::from_bytes([0xab; 32]),
+            detail: "本机主动断开".to_owned(),
+        });
+        assert!(!harness.window.get_peer_file_transfer());
     }
 }

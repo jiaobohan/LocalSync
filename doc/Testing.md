@@ -112,6 +112,14 @@ assert_eq!(fixture.b.root.read("docs/a.txt"), b"alpha");
 
 线缆语料覆盖：绝对路径、`..`、空段、`.` 段、反斜杠、尾随分隔符、控制字符、NUL、文件缺哈希、目录带 `size`、单块 513 条、尾部多余字节、截断帧、声明长度超上限。
 
+## 五点五、临时直传回归
+
+- 协议与校验：`crates/proto/src/message.rs::tests::transfer_messages_roundtrip_and_validate`、`transfer_rejects_path_like_and_reserved_names`；`crates/proto/src/version.rs::tests::file_transfer_is_optional_and_negotiated_by_intersection`；
+- 宿主端到端：`crates/engine/tests/m11_direct_transfer.rs` 覆盖不依赖共享目录的直传与目录内同名不覆盖、默认下载目录设置 / 清理应用数据显式恢复为空、默认下载目录用于接收与拒绝不落盘；
+- 文件系统与目录规划：`crates/engine/src/direct.rs::tests::plan_destination_names_never_overwrites`、`prepare_files_hashes_and_rejects_dirs`；
+- 界面：`crates/ui/src/lib.rs::tests::download_dir_setting_updates_local_page_state`、`incoming_transfer_offer_opens_dialog_and_progress_closes_it`、`accept_dialog_keeps_input_on_host_error`、`file_picker_multi_select_returns_selected_paths`、`connected_peer_file_transfer_capability_controls_entry`；文案覆盖由 `crates/ui/src/i18n.rs::tests::zh_cn_catalog_covers_every_ui_message` 拦截。
+- 真机验收（待做）：两端真机完成文件直传、拒绝、取消、默认下载目录保存与重启恢复、长文件名 / 大小写冲突，以及 Android 内置文件多选与目录选择。
+
 ## 六、界面多语言回归
 
 - 目录覆盖：`crates/ui/src/i18n.rs::tests::zh_cn_catalog_covers_every_ui_message` 扫描 Slint `@tr` 与 Rust `t!` 用到的全部文案，断言 `zh-CN` 译文存在且占位符数量一致；

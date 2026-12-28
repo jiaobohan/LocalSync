@@ -605,6 +605,13 @@ fn hash_parallel(jobs: &[(usize, PathBuf)], threads: usize) -> Result<Vec<HashRe
     })
 }
 
+/// 读取并哈希单个文件；期间文件被改写则重试，持续变化则报错。
+///
+/// 唯一文件哈希实现：同步扫描与临时直传共用。
+pub fn digest_file_stable(path: &Path) -> Result<(Digest, u64), FsError> {
+    hash_stable(path)
+}
+
 /// 读取并哈希一个文件；期间文件被改写则重试，持续变化则报错。
 fn hash_stable(path: &Path) -> Result<(Digest, u64), FsError> {
     for _ in 0..=MAX_HASH_ATTEMPTS {

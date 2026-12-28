@@ -211,7 +211,7 @@ CREATE TABLE settings (
 ) STRICT, WITHOUT ROWID;
 ```
 
-键值对只存本机偏好，不对账、不跨设备同步。当前键：`device_name` 语义见 `doc/Design.md`「本机展示名」，握手与改名通知见 `doc/Protocol.md`「握手」「改名通知」，写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）；`ui_locale` 为界面语言偏好（`system` / `zh-CN` / `en`），语义见 `doc/Design.md`「界面语言」。清理应用数据删除 `settings` 全部行，语言偏好随之回到跟随系统。
+键值对只存本机偏好，不对账、不跨设备同步。当前键：`device_name` 语义见 `doc/Design.md`「本机展示名」，握手与改名通知见 `doc/Protocol.md`「握手」「改名通知」，写入前由 `store` 与 `engine` 双重校验（非空、≤64 字符、无控制字符）；`ui_locale` 为界面语言偏好（`system` / `zh-CN` / `en`），语义见 `doc/Design.md`「界面语言」；`download_dir` 为默认下载目录（`None` 表示未设置），值为 `platform::encode_path` 路径字节的十六进制文本，保证非 UTF-8 路径无损往返，损坏值按未设置处理，语义见 `doc/Design.md`「临时直传与默认下载目录」。清理应用数据删除 `settings` 全部行，语言偏好回到跟随系统、默认下载目录回到未设置；临时直传不新增表、不写同步 / 回收站 / 映射相关表。
 
 ### 10. `ignore_rules` — 关系级忽略规则
 
@@ -279,7 +279,7 @@ CREATE TABLE share_exclusions (
 | 新增 / 取消共享排除 | 同一命令按路径逐条 `share_exclusions` insert / delete（逐条提交，单条失败保留已成功项）；下次扫描按新规则重算发布摘要 / 代数 |
 | 清理应用数据 | 先按清空回收站规则删除全部待恢复副本及其索引行（单条失败不回滚其余），再在单事务内删除 `sync_log` / `ignore_rules` / `share_exclusions` / `name_filters` / `sync_state` / `mappings` / `grants` / `trash_index` / `hash_cache` / `directories` / `devices` / `settings` 全部行并重置 `sqlite_sequence`；schema 与 `user_version` 不变，不触碰目录中的其他文件 |
 
-WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件不属于数据库，位置、命名与过期清理见 `doc/Design.md`「传输与执行」。
+WAL 的收益在并发与 fsync 抖动，**不**代表“防强杀”：崩溃恢复依赖补记规则与原子写。**拉取落盘**的临时文件不属于数据库，位置、命名与过期清理见 `doc/Design.md`「传输与执行」；**临时直传**的临时文件位于接收目录同卷的隐藏 `.localsync-transfer-<id>-<index>.part`，校验通过后原子替换，取消 / 失败删除，不属于数据库也不进入回收站。
 
 ## 四、迁移与演进
 

@@ -21,7 +21,7 @@ pub use digest::{ManifestDigest, digest_entries};
 pub use scan::EXCLUDED_DIR;
 pub use scan::{
     CachedHash, FileStamp, FsError, HashCache, HashStats, ScanCollision, ScanIssue, ScanIssueKind,
-    ScanOptions, ScanReport, file_stamp, scan,
+    ScanOptions, ScanReport, digest_file_stable, file_stamp, scan,
 };
 pub use transfer::{
     FileSink, MAX_FILE_BYTES, PullReceipt, PullTarget, STALE_TEMP_AGE, TEMP_DIR, TEMP_SUFFIX,

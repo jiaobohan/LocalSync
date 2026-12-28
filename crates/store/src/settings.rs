@@ -13,6 +13,9 @@ use crate::{Result, Store, StoreError};
 /// 本机设备名的 key。
 const DEVICE_NAME: &str = "device_name";
 
+/// 默认下载目录的 key；值为平台路径字节的十六进制，缺失表示未设置。
+const DOWNLOAD_DIR: &str = "download_dir";
+
 /// 与 `devices.display_name` 同口径：最多 64 个字符。
 const MAX_NAME_CHARS: usize = 64;
 
@@ -46,6 +49,29 @@ impl Store {
         self.set_setting(DEVICE_NAME, name)
     }
 
+    /// 读取默认下载目录（平台编码路径字节）；未设置为 `None`。
+    ///
+    /// 值以十六进制文本存储，保证 Unix 非 UTF-8 路径也能无损往返；
+    /// 数据库中的损坏值按未设置处理。
+    pub fn download_dir(&self) -> Result<Option<Vec<u8>>> {
+        let Some(text) = self.setting(DOWNLOAD_DIR)? else {
+            return Ok(None);
+        };
+        Ok(decode_hex(&text))
+    }
+
+    /// 保存或清除默认下载目录；`None` 表示恢复未设置。
+    pub fn set_download_dir(&mut self, path: Option<&[u8]>) -> Result<()> {
+        match path {
+            Some(bytes) if !bytes.is_empty() => self.set_setting(DOWNLOAD_DIR, &encode_hex(bytes)),
+            _ => {
+                self.connection
+                    .execute("DELETE FROM settings WHERE key = ?1", [DOWNLOAD_DIR])?;
+                Ok(())
+            }
+        }
+    }
+
     /// 读取任意设置项；不存在时为 `None`。
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -65,6 +91,31 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let raw = text.as_bytes();
+    let (pairs, _rest) = raw.as_chunks::<2>();
+    for pair in pairs {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        bytes.push(u8::try_from(high * 16 + low).ok()?);
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -124,5 +175,21 @@ mod tests {
         assert_eq!(store.device_name().unwrap().as_deref(), Some("书房电脑"));
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn download_dir_round_trips_and_clears() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert_eq!(store.download_dir().unwrap(), None);
+        let raw = vec![b'D', b':', b'/', 0xff, b'x'];
+        store.set_download_dir(Some(&raw)).unwrap();
+        assert_eq!(
+            store.download_dir().unwrap().as_deref(),
+            Some(raw.as_slice())
+        );
+        store.set_download_dir(None).unwrap();
+        assert_eq!(store.download_dir().unwrap(), None);
+        // 损坏值按未设置处理，不影响启动。
+        store.set_setting(DOWNLOAD_DIR, "zz").unwrap();
+        assert_eq!(store.download_dir().unwrap(), None);
     }
 }

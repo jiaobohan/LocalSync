@@ -153,6 +153,89 @@ impl PullTarget {
         })
     }
 
+    /// 准备临时直传的落盘目标：文件名必须是单段、不与目录内现有文件冲突。
+    ///
+    /// 临时文件放在目标目录同卷的隐藏文件 `.localsync-transfer-<id>-<index>.part`，
+    /// 校验通过后原子替换到目标文件名；不创建 `.localsync/` 排除区，也不与
+    /// 同步映射的临时文件、清单或回收站交互。已存在的目标文件一律拒绝覆盖。
+    pub fn prepare_direct(
+        dir: &Path,
+        name: &PathBytes,
+        transfer_id: &str,
+        index: u32,
+    ) -> Result<Self, FsError> {
+        if name.segments().count() != 1 {
+            return Err(FsError::PathRejected {
+                path: name.display_lossy(),
+                detail: "直传文件名必须是单段路径".to_owned(),
+            });
+        }
+        let first = name.segments().next().unwrap_or(&[]);
+        let is_reserved = match platform::path_style() {
+            localsync_proto::PathStyle::Sensitive => first.eq_ignore_ascii_case(b".localsync"),
+            localsync_proto::PathStyle::Insensitive => first.eq_ignore_ascii_case(b".localsync"),
+        };
+        if is_reserved {
+            return Err(FsError::PathRejected {
+                path: name.display_lossy(),
+                detail: "直传文件名不能是保留的 .localsync".to_owned(),
+            });
+        }
+        if platform::requires_windows_compat() {
+            name.check_windows_compat()
+                .map_err(|error| FsError::PathRejected {
+                    path: name.display_lossy(),
+                    detail: error.to_string(),
+                })?;
+        }
+        let root = fs::canonicalize(dir).map_err(|source| io_error(dir, source))?;
+        let metadata = fs::metadata(&root).map_err(|source| io_error(&root, source))?;
+        if !metadata.is_dir() {
+            return Err(FsError::PathRejected {
+                path: root.display().to_string(),
+                detail: "下载位置不是目录".to_owned(),
+            });
+        }
+        let relative = platform::decode_relative_path(name)?;
+        let target = root.join(&relative);
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(FsError::PathRejected {
+                    path: name.display_lossy(),
+                    detail: "目标是符号链接".to_owned(),
+                });
+            }
+            Ok(_) => {
+                return Err(FsError::PathRejected {
+                    path: name.display_lossy(),
+                    detail: "目标文件已存在，直传不覆盖现有文件".to_owned(),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(&target, source)),
+        }
+        let temp = root.join(format!(
+            ".localsync-transfer-{transfer_id}-{index}{TEMP_SUFFIX}"
+        ));
+        match fs::symlink_metadata(&temp) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(FsError::PathRejected {
+                    path: temp.display().to_string(),
+                    detail: "直传临时路径不是普通文件".to_owned(),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(&temp, source)),
+        }
+        Ok(Self {
+            root,
+            target,
+            temp,
+            resume_len: 0,
+        })
+    }
+
     /// 映射根（canonicalize 后）。
     #[must_use]
     pub fn root(&self) -> &Path {

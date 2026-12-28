@@ -106,6 +106,13 @@ fixed_id!(
 );
 
 fixed_id!(
+    /// 直传 ID：每次临时直传随机生成的 16 字节值，仅在当前会话内有效。
+    TransferId,
+    16,
+    "TransferId"
+);
+
+fixed_id!(
     /// 内容摘要：BLAKE3 结果，本 crate 只承载不计算。
     Digest,
     32,

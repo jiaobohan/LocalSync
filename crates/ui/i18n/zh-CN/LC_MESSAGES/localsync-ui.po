@@ -1084,8 +1084,8 @@ msgstr "与 {} 配对"
 msgid "Paired devices"
 msgstr "已配对设备"
 
-msgid "Paired devices, My folders and sharing, share scope and exclusion rules, mappings and grants, name filters, sync records, Trash and caches, and resets the default device name."
-msgstr "已配对设备、我的目录与共享、共享范围与不同步规则、映射与授权、名称过滤、同步记录、回收站与缓存，并恢复默认设备名。"
+msgid "Paired devices, My folders and sharing, share scope and exclusion rules, mappings and grants, name filters, default download folder, sync records, Trash and caches, and resets the default device name."
+msgstr "已配对设备、我的目录与共享、共享范围与不同步规则、映射与授权、名称过滤、默认下载目录、同步记录、回收站与缓存，并恢复默认设备名。"
 
 msgid "Paired, connecting…"
 msgstr "已配对，正在连接……"
@@ -1773,3 +1773,90 @@ msgstr "‹ 设备"
 
 msgid "‹ Folder"
 msgstr "‹ 目录"
+
+msgid "Accept"
+msgstr "接受"
+
+msgid "Send files"
+msgstr "发送文件"
+
+msgid "Send files directly without sharing a folder"
+msgstr "不共享目录直接发送文件"
+
+msgid "Cancel transfer"
+msgstr "取消传输"
+
+msgid "Default download folder"
+msgstr "默认下载目录"
+
+msgid "Files received through direct transfer are saved here. When empty, choose a folder for each transfer."
+msgstr "直接传输收到的文件保存在这里；未设置时每次接收都需要选择保存位置。"
+
+msgid "Not set · choose when receiving"
+msgstr "未设置 · 每次接收时选择"
+
+msgid "Incoming files"
+msgstr "接收的文件"
+
+msgid "Save to"
+msgstr "保存到"
+
+msgid "Absolute path to save folder"
+msgstr "保存目录的绝对路径"
+
+msgid "Save folder"
+msgstr "保存目录"
+
+msgid "Existing files are never overwritten; duplicate names get a numbered suffix."
+msgstr "不覆盖已有文件；重名时自动追加序号。"
+
+msgid "Send selected"
+msgstr "发送所选"
+
+msgid "Choose a folder to save the files"
+msgstr "请选择保存文件的目录"
+
+msgid "Choose files"
+msgstr "选择文件"
+
+msgid "Cancelling transfer…"
+msgstr "正在取消传输…"
+
+msgid "Saving settings…"
+msgstr "正在保存设置…"
+
+msgid "Host stopped; cannot send files"
+msgstr "宿主已停止，无法发送文件"
+
+msgid "Sending files"
+msgstr "正在发送文件"
+
+msgid "Waiting for the recipient to accept…"
+msgstr "等待对方接受…"
+
+msgid "Incoming file transfer"
+msgstr "收到文件传输请求"
+
+msgid "Review the files and choose where to save them."
+msgstr "确认文件清单并选择保存位置。"
+
+msgid "Incoming file transfer request"
+msgstr "收到文件传输请求"
+
+msgid "Receiving files"
+msgstr "正在接收文件"
+
+msgid "File transfer cancelled"
+msgstr "文件传输已取消"
+
+msgid "File transfer declined"
+msgstr "已拒绝接收文件"
+
+msgid "Sent {count} files ({size})"
+msgstr "已发送 {} 个文件（{}）"
+
+msgid "Saved {count} files to {location}"
+msgstr "已保存 {} 个文件到 {}"
+
+msgid "{name} · file {current} of {total} · {done} / {all}"
+msgstr "{} · 第 {} / {} 个文件 · {} / {}"

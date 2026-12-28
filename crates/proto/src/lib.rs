@@ -24,7 +24,7 @@ pub use codec::{
     encode_file_frame_header, encode_frame,
 };
 pub use error::{PathError, ProtoError, Result};
-pub use id::{DeviceId, Digest, MappingId, SessionId};
+pub use id::{DeviceId, Digest, MappingId, SessionId, TransferId};
 pub use manifest::{
     ChunkLimits, EntryKind, FileId, MANIFEST_DIGEST_DOMAIN, MAX_CHUNK_BYTES, MAX_ENTRIES_PER_CHUNK,
     MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, ManifestChunker, ManifestEntry, canonical_entry_len,
@@ -33,9 +33,11 @@ pub use manifest::{
 pub use message::{
     Bye, ByeReason, ChangesHint, Fault, FaultCode, FileAbort, FileAccept, FileDone, FileOpen,
     Hello, HelloAck, MAX_DETAIL_BYTES, MAX_HINT_PATHS, MAX_MAPPINGS, MAX_PEER_NAME_BYTES,
-    MAX_SHARE_NAME_BYTES, ManifestBegin, ManifestChunk, ManifestEnd, ManifestNotModified,
-    ManifestOpen, MappingInfo, MappingState, MappingsChanged, MappingsGet, MappingsListing, Msg,
-    PairConfirm, PeerName, PeerNameChanged, ShareName, SyncMode,
+    MAX_SHARE_NAME_BYTES, MAX_TRANSFER_BYTES, MAX_TRANSFER_FILES, ManifestBegin, ManifestChunk,
+    ManifestEnd, ManifestNotModified, ManifestOpen, MappingInfo, MappingState, MappingsChanged,
+    MappingsGet, MappingsListing, Msg, PairConfirm, PeerName, PeerNameChanged, ShareName, SyncMode,
+    TransferAbort, TransferAccepted, TransferFile, TransferFileDone, TransferFileStart,
+    TransferOffer, TransferRejected,
 };
 pub use path::{PathBytes, PathEncoding, PathKey, PathStyle};
 pub use version::{Capabilities, PROTO_VERSION, negotiate, verify_agreement};

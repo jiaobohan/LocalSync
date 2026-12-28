@@ -316,6 +316,35 @@ pub fn localize_host_detail(detail: &str) -> String {
             "The discovered device has no usable address",
         ),
         ("设备地址无效", "Invalid device address"),
+        ("未选择保存位置", "No save folder selected"),
+        (
+            "未设置默认下载目录，请选择保存位置",
+            "No default download folder is set; choose a save folder",
+        ),
+        (
+            "当前没有待处理的文件传输请求",
+            "No pending file transfer request",
+        ),
+        (
+            "对端版本不支持直接传输文件",
+            "The remote device does not support direct file transfer",
+        ),
+        (
+            "请先完成或取消当前预演",
+            "Finish or cancel the current preview first",
+        ),
+        (
+            "请先接受或拒绝文件传输请求",
+            "Accept or decline the file transfer request first",
+        ),
+        ("请选择至少一个文件", "Choose at least one file"),
+        ("用户拒绝接收", "Declined by user"),
+        ("传输已取消", "Transfer cancelled"),
+        ("对端中止了传输", "The remote device aborted the transfer"),
+        (
+            "当前会话正忙，请稍后再传输",
+            "The session is busy; try transferring again later",
+        ),
     ];
     if let Some((_, translated)) = STATIC_DETAILS.iter().find(|(zh, _)| *zh == detail) {
         return (*translated).to_owned();
@@ -343,6 +372,18 @@ pub fn localize_host_detail(detail: &str) -> String {
     }
     if let Some(rest) = detail.strip_prefix("部分目录或文件无法读取") {
         return format!("Some folders or files are unreadable{rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("对方拒绝接收：") {
+        return format!("Declined by the remote device: {rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("传输中止：") {
+        return format!("Transfer aborted: {rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("无法创建保存目录 ") {
+        return format!("Failed to create save folder {rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("无法访问保存目录 ") {
+        return format!("Failed to access save folder {rest}");
     }
     detail.to_owned()
 }

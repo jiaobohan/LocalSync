@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::{
     error::{ProtoError, Result},
-    id::{DeviceId, Digest, MappingId},
+    id::{DeviceId, Digest, MappingId, TransferId},
     manifest::{MAX_ENTRIES_PER_CHUNK, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, ManifestEntry},
     path::PathBytes,
     version::Capabilities,
@@ -22,6 +22,10 @@ pub const MAX_PEER_NAME_BYTES: usize = 64;
 pub const MAX_SHARE_NAME_BYTES: usize = 128;
 /// `Fault` / `FileAbort` 详情的字节上限。
 pub const MAX_DETAIL_BYTES: usize = 256;
+/// 一次直传的文件数上限。
+pub const MAX_TRANSFER_FILES: usize = 256;
+/// 单次直传清单的最大文件总字节数（16 TiB）；单文件上限沿用清单总字节上限。
+pub const MAX_TRANSFER_BYTES: u64 = 1 << 44;
 
 /// 同步模式。差异只在"本机有、源端无"的文件上，见 `doc/StateMachine.md`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -402,6 +406,75 @@ pub struct PeerNameChanged {
     pub device_name: PeerName,
 }
 
+/// 直传清单中的一个文件：只有文件名（单段路径），不携带源端目录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferFile {
+    /// 文件名（协议路径的单段，不含 `/`）。
+    pub name: PathBytes,
+    /// 文件长度。
+    pub size: u64,
+    /// 文件修改时间，Unix 纪元纳秒。
+    pub mtime_ns: i64,
+    /// 文件内容哈希。
+    pub digest: Digest,
+}
+
+/// 发起一次临时直传：先报文件清单，等待接收端确认保存后再逐文件发送。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferOffer {
+    /// 本次直传标识（仅当前会话内有效）。
+    pub transfer_id: TransferId,
+    /// 文件清单，1..=256 条。
+    pub files: Vec<TransferFile>,
+}
+
+/// 接收端同意接收（可只接受部分文件）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferAccepted {
+    /// 直传标识。
+    pub transfer_id: TransferId,
+    /// 接受的文件下标，严格升序且不重复。
+    pub indices: Vec<u32>,
+}
+
+/// 接收端拒绝整次直传。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferRejected {
+    /// 直传标识。
+    pub transfer_id: TransferId,
+    /// 可读原因，≤256 字节。
+    pub detail: String,
+}
+
+/// 发送端开始发送一个文件；紧接着打开一条数据流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferFileStart {
+    /// 直传标识。
+    pub transfer_id: TransferId,
+    /// 文件下标（对应 `TransferOffer.files`）。
+    pub index: u32,
+}
+
+/// 接收端校验并原子落盘一个文件后确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferFileDone {
+    /// 直传标识。
+    pub transfer_id: TransferId,
+    /// 文件下标。
+    pub index: u32,
+}
+
+/// 中止整次直传（任一端取消或某文件失败）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferAbort {
+    /// 直传标识。
+    pub transfer_id: TransferId,
+    /// 错误码。
+    pub code: FaultCode,
+    /// 可读原因，≤256 字节。
+    pub detail: String,
+}
+
 /// 控制面消息。变体顺序即线上 tag，只追加。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Msg {
@@ -443,6 +516,18 @@ pub enum Msg {
     MappingsChanged(MappingsChanged),
     /// tag 18：对端展示名已变化（事件）。
     PeerNameChanged(PeerNameChanged),
+    /// tag 19：直传文件清单。
+    TransferOffer(TransferOffer),
+    /// tag 20：接收端接受直传。
+    TransferAccepted(TransferAccepted),
+    /// tag 21：接收端拒绝直传。
+    TransferRejected(TransferRejected),
+    /// tag 22：开始发送某个直传文件。
+    TransferFileStart(TransferFileStart),
+    /// tag 23：某个直传文件已完成。
+    TransferFileDone(TransferFileDone),
+    /// tag 24：中止直传。
+    TransferAbort(TransferAbort),
 }
 
 impl Msg {
@@ -469,6 +554,12 @@ impl Msg {
             Self::PairConfirm(_) => "PairConfirm",
             Self::MappingsChanged(_) => "MappingsChanged",
             Self::PeerNameChanged(_) => "PeerNameChanged",
+            Self::TransferOffer(_) => "TransferOffer",
+            Self::TransferAccepted(_) => "TransferAccepted",
+            Self::TransferRejected(_) => "TransferRejected",
+            Self::TransferFileStart(_) => "TransferFileStart",
+            Self::TransferFileDone(_) => "TransferFileDone",
+            Self::TransferAbort(_) => "TransferAbort",
         }
     }
 
@@ -524,9 +615,81 @@ impl Msg {
                 }
                 Ok(())
             }
+            Self::TransferOffer(offer) => {
+                if offer.files.is_empty() || offer.files.len() > MAX_TRANSFER_FILES {
+                    return Err(ProtoError::OutOfLimit {
+                        field: "transfer_offer.files",
+                        actual: offer.files.len() as u64,
+                        max: MAX_TRANSFER_FILES as u64,
+                    });
+                }
+                let mut total = 0_u64;
+                for file in &offer.files {
+                    validate_transfer_name(&file.name)?;
+                    if file.size > crate::manifest::MAX_MANIFEST_BYTES {
+                        return Err(ProtoError::OutOfLimit {
+                            field: "transfer_file.size",
+                            actual: file.size,
+                            max: crate::manifest::MAX_MANIFEST_BYTES,
+                        });
+                    }
+                    total = total.checked_add(file.size).ok_or(ProtoError::OutOfLimit {
+                        field: "transfer_offer.total_bytes",
+                        actual: u64::MAX,
+                        max: MAX_TRANSFER_BYTES,
+                    })?;
+                }
+                if total > MAX_TRANSFER_BYTES {
+                    return Err(ProtoError::OutOfLimit {
+                        field: "transfer_offer.total_bytes",
+                        actual: total,
+                        max: MAX_TRANSFER_BYTES,
+                    });
+                }
+                Ok(())
+            }
+            Self::TransferAccepted(accepted) => {
+                if accepted.indices.len() > MAX_TRANSFER_FILES {
+                    return Err(ProtoError::OutOfLimit {
+                        field: "transfer_accepted.indices",
+                        actual: accepted.indices.len() as u64,
+                        max: MAX_TRANSFER_FILES as u64,
+                    });
+                }
+                for pair in accepted.indices.windows(2) {
+                    if pair[0] >= pair[1] {
+                        return Err(ProtoError::InvalidName {
+                            reason: "直传接受下标必须严格升序且不重复",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Self::TransferRejected(rejected) => validate_detail(&rejected.detail),
+            Self::TransferAbort(abort) => validate_detail(&abort.detail),
             _ => Ok(()),
         }
     }
+}
+
+/// 直传文件名必须是单段协议路径，且不能命中保留排除区 `.localsync`。
+fn validate_transfer_name(name: &PathBytes) -> Result<()> {
+    if name.segments().count() != 1 {
+        return Err(ProtoError::InvalidName {
+            reason: "直传文件名必须是单段路径",
+        });
+    }
+    let is_reserved = match name.encoding() {
+        crate::path::PathEncoding::Utf8 => std::str::from_utf8(name.as_bytes())
+            .is_ok_and(|text| text.eq_ignore_ascii_case(".localsync")),
+        crate::path::PathEncoding::Raw => name.as_bytes().eq_ignore_ascii_case(b".localsync"),
+    };
+    if is_reserved {
+        return Err(ProtoError::InvalidName {
+            reason: "直传文件名不能是保留的 .localsync",
+        });
+    }
+    Ok(())
 }
 
 fn validate_detail(detail: &str) -> Result<()> {
@@ -628,5 +791,58 @@ mod tests {
             crate::decode_body(&crate::encode_body(&confirm).unwrap()).unwrap(),
             confirm
         );
+    }
+    #[test]
+    fn transfer_messages_roundtrip_and_validate() {
+        let file = TransferFile {
+            name: PathBytes::from_utf8("report.pdf").unwrap(),
+            size: 3,
+            mtime_ns: 42,
+            digest: Digest::from_bytes([7; 32]),
+        };
+        let offer = Msg::TransferOffer(TransferOffer {
+            transfer_id: TransferId::from_bytes([9; 16]),
+            files: vec![file],
+        });
+        assert_eq!(offer.kind(), "TransferOffer");
+        assert!(offer.validate().is_ok());
+        assert_eq!(
+            crate::decode_body(&crate::encode_body(&offer).unwrap()).unwrap(),
+            offer
+        );
+
+        let accepted = Msg::TransferAccepted(TransferAccepted {
+            transfer_id: TransferId::from_bytes([9; 16]),
+            indices: vec![0],
+        });
+        assert_eq!(
+            crate::decode_body(&crate::encode_body(&accepted).unwrap()).unwrap(),
+            accepted
+        );
+    }
+
+    #[test]
+    fn transfer_rejects_path_like_and_reserved_names() {
+        let base = TransferFile {
+            name: PathBytes::from_utf8("a.txt").unwrap(),
+            size: 1,
+            mtime_ns: 0,
+            digest: Digest::from_bytes([1; 32]),
+        };
+        for name in ["dir/a.txt", ".localsync", ".LOCALSYNC"] {
+            let msg = Msg::TransferOffer(TransferOffer {
+                transfer_id: TransferId::from_bytes([1; 16]),
+                files: vec![TransferFile {
+                    name: PathBytes::from_utf8(name).unwrap(),
+                    ..base.clone()
+                }],
+            });
+            assert!(msg.validate().is_err(), "{name}");
+        }
+        let duplicate = Msg::TransferAccepted(TransferAccepted {
+            transfer_id: TransferId::from_bytes([1; 16]),
+            indices: vec![1, 1],
+        });
+        assert!(duplicate.validate().is_err());
     }
 }

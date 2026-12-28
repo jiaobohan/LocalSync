@@ -22,6 +22,7 @@
 
 mod cancel;
 mod clock;
+mod direct;
 mod discovery_pump;
 mod durability;
 mod engine;
@@ -43,7 +44,8 @@ pub use host::{
     HostHandle, HostTarget, IgnoredPathView, KeyProtectionView, MappingView, PeerView,
     PreviewAction, PreviewClass, PreviewCounts, PreviewItemView, ProgressView, RemoteFileView,
     RemoteFilesView, ShareScopeEntryView, ShareScopeView, SyncPreviewView, SyncSummaryView,
-    SyncTerminalView, TrashStateEntryView, TrashStateView, TrashView, TrustedDeviceView,
+    SyncTerminalView, TransferFileView, TrashStateEntryView, TrashStateView, TrashView,
+    TrustedDeviceView,
 };
 pub use local::{LocalManifestSource, LocalSnapshot, StoreHashCache};
 pub use localsync_diff::{CompareMode, ConflictChoice, IgnoreRules, IgnoreScope};

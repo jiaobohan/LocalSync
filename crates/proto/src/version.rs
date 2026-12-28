@@ -52,8 +52,13 @@ impl Capabilities {
     /// 只有双方都声明时才发送；对端未声明时新名字在下次握手的 `Hello` 到达。
     pub const PEER_NAME_NOTIFY: Self = Self(1 << 8);
 
+    /// 支持不依赖共享目录的临时直传（`Transfer*` 消息）。
+    ///
+    /// 只有双方都声明时才允许发送 `TransferOffer`；旧对端不会收到这类消息。
+    pub const FILE_TRANSFER: Self = Self(1 << 9);
+
     /// 本版本定义的全部位。
-    pub const SUPPORTED: Self = Self((1 << 9) - 1);
+    pub const SUPPORTED: Self = Self((1 << 10) - 1);
 
     /// 必需位：对端缺失任一必需位即拒绝连接。
     pub const REQUIRED: Self = Self::STREAMING_MANIFEST;
@@ -98,7 +103,7 @@ impl Capabilities {
 
 impl fmt::Debug for Capabilities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const NAMED: [(u64, &str); 9] = [
+        const NAMED: [(u64, &str); 10] = [
             (Capabilities::STREAMING_MANIFEST.0, "STREAMING_MANIFEST"),
             (Capabilities::MANIFEST_SKIP.0, "MANIFEST_SKIP"),
             (Capabilities::RESUME_OFFSET.0, "RESUME_OFFSET"),
@@ -108,6 +113,7 @@ impl fmt::Debug for Capabilities {
             (Capabilities::PIPELINED_TRANSFER.0, "PIPELINED_TRANSFER"),
             (Capabilities::MAPPINGS_NOTIFY.0, "MAPPINGS_NOTIFY"),
             (Capabilities::PEER_NAME_NOTIFY.0, "PEER_NAME_NOTIFY"),
+            (Capabilities::FILE_TRANSFER.0, "FILE_TRANSFER"),
         ];
 
         let mut list = f.debug_list();
@@ -283,5 +289,15 @@ mod tests {
         assert!(text.contains("STREAMING_MANIFEST"));
         assert!(text.contains("RESUME_OFFSET"));
         assert!(!text.contains("DIRTY_HINTS"));
+    }
+    #[test]
+    fn file_transfer_is_optional_and_negotiated_by_intersection() {
+        let local = Capabilities::STREAMING_MANIFEST.union(Capabilities::FILE_TRANSFER);
+        let old_peer = Capabilities::STREAMING_MANIFEST;
+        let agreed = negotiate(PROTO_VERSION, local, PROTO_VERSION, old_peer).unwrap();
+        assert!(!agreed.contains(Capabilities::FILE_TRANSFER));
+
+        let agreed = negotiate(PROTO_VERSION, local, PROTO_VERSION, local).unwrap();
+        assert!(agreed.contains(Capabilities::FILE_TRANSFER));
     }
 }

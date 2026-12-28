@@ -429,6 +429,14 @@ impl Engine {
                     let listing = self.build_listing(session.peer_device_id())?;
                     session.send_message(&Msg::MappingsListing(listing)).await?;
                 }
+                Msg::TransferOffer(offer) => {
+                    crate::direct::reject_offer_busy(session, offer.transfer_id).await?;
+                }
+                Msg::TransferAccepted(_)
+                | Msg::TransferRejected(_)
+                | Msg::TransferFileStart(_)
+                | Msg::TransferFileDone(_)
+                | Msg::TransferAbort(_) => {}
                 Msg::FileAbort(abort) => {
                     return Err(EngineError::PeerFileAbort {
                         code: abort.code,
@@ -1560,6 +1568,14 @@ impl Engine {
                         let _ = session.send_message(&Msg::MappingsListing(listing)).await;
                     }
                 }
+                Ok(Ok(Msg::TransferOffer(offer))) => {
+                    let _ = crate::direct::reject_offer_busy(session, offer.transfer_id).await;
+                }
+                Ok(Ok(Msg::TransferAccepted(_)))
+                | Ok(Ok(Msg::TransferRejected(_)))
+                | Ok(Ok(Msg::TransferFileStart(_)))
+                | Ok(Ok(Msg::TransferFileDone(_)))
+                | Ok(Ok(Msg::TransferAbort(_))) => {}
                 // 配对确认是事件，不在预取清理里处理；留给宿主重新配对流程。
                 Ok(Ok(Msg::PairConfirm(_))) => break,
                 _ => break,

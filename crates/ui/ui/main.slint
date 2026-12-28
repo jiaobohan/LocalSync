@@ -718,6 +718,8 @@ export struct DirRow {
     name: string,
     path: string,
     parent: bool,
+    is-file: bool,
+    selected: bool,
 }
 
 // 对方共享目录的只读树行。id 是宿主清单里的条目下标，用于展开 / 收起，
@@ -1630,7 +1632,7 @@ export component MainWindow inherits Window {
 
     property <bool> actions-enabled: !root.pairing && !root.connected && !root.connecting;
     // 本地映射 / 回收站操作只受本机同步状态限制，与会话方向无关。
-    out property <bool> mapping-actions-enabled: !root.syncing && !root.previewing;
+    out property <bool> mapping-actions-enabled: !root.syncing && !root.previewing && !root.transfer-active;
     property <length> page-pad: root.mobile || root.narrow ? Theme.page-padding-mobile : Theme.page-padding;
     property <bool> single-pane: root.mobile || root.narrow;
     /// 侧边导航宽度：移动端为 0（走底部导航），窄窗口收成图标栏。
@@ -1649,7 +1651,19 @@ export component MainWindow inherits Window {
     in property <string> peer-prefix: "";
     in property <string> peer-last-addr: "";
     in property <bool> peer-outbound: false;
+    in property <bool> peer-file-transfer: false;
     in property <int> peer-mapping-count: 0;
+    // 临时直传（不依赖共享目录）。
+    in property <bool> transfer-active: false;
+    in property <string> transfer-title: "";
+    in property <string> transfer-detail: "";
+    in property <float> transfer-progress: 0.0;
+    in property <bool> transfer-stopping: false;
+    in property <string> transfer-offer-files: "";
+    in property <string> transfer-offer-error: "";
+    in-out property <string> transfer-dir: "";
+    // 本机默认下载目录；空字符串表示未设置。
+    in property <string> download-dir: "";
     in property <[MappingRow]> mappings;
     in property <[DirectoryRow]> directories;
     in property <[DirectoryRow]> directory-options;
@@ -1918,15 +1932,18 @@ export component MainWindow inherits Window {
         : root.dialog == "rename-device" ? @tr("Save")
         : root.dialog == "delete" ? @tr("Delete")
         : root.dialog == "revoke" ? @tr("Revoke access")
+        : root.dialog == "accept-transfer" ? @tr("Accept")
         : root.dialog == "clear-data" ? @tr("Clear all")
         : @tr("OK");
     property <bool> dialog-confirm-enabled: !root.dialog-busy
         && (root.dialog == "rename-device"
             ? root.device-name-input != ""
-            : (root.dialog == "create" || root.dialog == "change-share"
-                || root.dialog == "change-root" || root.dialog == "pick-root")
-                ? root.mapping-root != ""
-                : true);
+            : root.dialog == "accept-transfer"
+                ? root.transfer-dir != ""
+                : (root.dialog == "create" || root.dialog == "change-share"
+                    || root.dialog == "change-root" || root.dialog == "pick-root")
+                    ? root.mapping-root != ""
+                    : true);
 
     // 配对。
     in property <bool> pairing: false;
@@ -1942,6 +1959,9 @@ export component MainWindow inherits Window {
     in property <string> picker-path: "";
     in property <string> picker-error: "";
     in property <[DirRow]> picker-entries;
+    // 0 = 选择目录，1 = 选择待发送文件（可多选）。
+    in property <int> picker-mode: 0;
+    in property <int> picker-selected-count: 0;
     // 退出确认。
     in property <bool> quit-confirm-open: false;
 
@@ -1965,6 +1985,12 @@ export component MainWindow inherits Window {
     callback confirm-quit();
     callback cancel-quit();
     callback connect-trusted(prefix: string, addr: string, title: string);
+    callback send-files();
+    callback cancel-transfer();
+    callback choose-download-dir();
+    callback clear-download-dir();
+    callback browse-transfer-dir();
+    callback picker-file-toggle(path: string);
     callback pair-peer(prefix: string, title: string);
     callback pair-respond(accept: bool);
     callback open-pair-requests();
@@ -2423,6 +2449,16 @@ export component MainWindow inherits Window {
                                 enabled: root.actions-enabled && (root.peer-online || root.peer-last-addr != "");
                                 clicked => { root.connect-trusted(root.peer-prefix, root.peer-last-addr, root.peer-title); }
                             }
+                            // 临时直传入口：仅在已连接且对端协商支持时出现。
+                            if root.peer-connected && root.peer-file-transfer : AppButton {
+                                text: @tr("Send files");
+                                small: true;
+                                primary: true;
+                                enabled: root.mapping-actions-enabled && !root.transfer-active
+                                    && root.dialog == "";
+                                tooltip: @tr("Send files directly without sharing a folder");
+                                clicked => { root.send-files(); }
+                            }
                         }
                         Text {
                             vertical-stretch: 0;
@@ -2440,6 +2476,42 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+                        if root.transfer-active : Card {
+                            vertical-stretch: 0;
+                            VerticalBox {
+                                padding: Theme.space-3;
+                                spacing: Theme.space-2;
+                                HorizontalBox {
+                                    spacing: Theme.space-2;
+                                    cross-axis-alignment: center;
+                                    Text {
+                                        text: root.transfer-title;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    AppButton {
+                                        text: root.transfer-stopping ? @tr("Stopping…") : @tr("Cancel transfer");
+                                        small: true;
+                                        ghost: true;
+                                        enabled: !root.transfer-stopping;
+                                        clicked => { root.cancel-transfer(); }
+                                    }
+                                }
+                                ProgressIndicator {
+                                    progress: root.transfer-progress;
+                                }
+                                Text {
+                                    text: root.transfer-detail;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
                         Divider { }
 
                         HorizontalBox {
@@ -3568,6 +3640,76 @@ export component MainWindow inherits Window {
                                         clicked => { root.toggle-name-filters(); }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+                    }
+
+                    // 默认下载目录：仅本机设置，临时直传接收文件时使用。
+                    Card {
+                        vertical-stretch: 0;
+                        VerticalBox {
+                            padding: Theme.space-3;
+                            spacing: Theme.space-2;
+                            alignment: start;
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: Theme.space-2;
+                                cross-axis-alignment: center;
+                                Icon {
+                                    name: "file";
+                                    size: 16px;
+                                    color: Theme.accent;
+                                }
+                                Text {
+                                    text: @tr("Default download folder");
+                                    font-size: Theme.font-body;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: @tr("Files received through direct transfer are saved here. When empty, choose a folder for each transfer.");
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    Tooltip {
+                                        Text {
+                                            text: @tr("Files received through direct transfer are saved here. When empty, choose a folder for each transfer.");
+                                            font-size: Theme.font-small;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                            max-width: 320px;
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: Theme.space-2;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: root.download-dir == "" ? @tr("Not set · choose when receiving") : root.download-dir;
+                                    font-size: Theme.font-small;
+                                    color: root.download-dir == "" ? Theme.text-muted : Theme.text;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                AppButton {
+                                    text: @tr("Choose folder");
+                                    small: true;
+                                    enabled: !root.syncing && !root.previewing;
+                                    clicked => { root.choose-download-dir(); }
+                                }
+                                if root.download-dir != "" : AppButton {
+                                    text: @tr("Clear");
+                                    small: true;
+                                    ghost: true;
+                                    enabled: !root.syncing && !root.previewing;
+                                    clicked => { root.clear-download-dir(); }
                                 }
                             }
                         }
@@ -5142,16 +5284,58 @@ export component MainWindow inherits Window {
         danger-outline: root.dialog != "clear-data";
         cancel-default-focus: root.dialog == "clear-data";
         tall: root.dialog == "create" || root.dialog == "change-share"
-            || root.dialog == "change-root" || root.dialog == "pick-root";
+            || root.dialog == "change-root" || root.dialog == "pick-root"
+            || root.dialog == "accept-transfer";
         panel-height: root.dialog == "create" || root.dialog == "change-share" ? 480px
             : root.dialog == "rename-device" ? 280px
             : root.dialog == "clear-data" ? 380px
             : (root.dialog == "delete" || root.dialog == "remove-directory" || root.dialog == "revoke") ? 360px
+            : root.dialog == "accept-transfer" ? 460px
             : 460px;
+        cancel-text: root.dialog == "accept-transfer" ? @tr("Decline") : @tr("Cancel");
         confirm-text: root.dialog-confirm-label;
         confirm-enabled: root.dialog-confirm-enabled;
         cancel => { root.mapping-dialog-cancel(); }
         confirm => { root.mapping-dialog-confirm(); }
+
+        if root.dialog == "accept-transfer" : VerticalBox {
+            spacing: Theme.space-2;
+            FieldLabel { text: @tr("Incoming files"); }
+            Text {
+                text: root.transfer-offer-files;
+                font-size: Theme.font-small;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            if root.transfer-offer-error != "" : Notice {
+                text: root.transfer-offer-error;
+                tone: 3;
+            }
+            FieldLabel { text: @tr("Save to"); }
+            HorizontalBox {
+                spacing: Theme.space-2;
+                LineEdit {
+                    text <=> root.transfer-dir;
+                    placeholder-text: @tr("Absolute path to save folder");
+                    accessible-label: @tr("Save folder");
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+                AppButton {
+                    text: @tr("Browse…");
+                    small: true;
+                    width: 80px;
+                    min-control-width: 80px;
+                    clicked => { root.browse-transfer-dir(); }
+                }
+            }
+            Text {
+                text: @tr("Existing files are never overwritten; duplicate names get a numbered suffix.");
+                font-size: Theme.font-caption;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+        }
 
         if root.dialog == "rename-device" : VerticalBox {
             spacing: Theme.space-2;
@@ -5336,7 +5520,7 @@ export component MainWindow inherits Window {
                 color: Theme.text;
             }
             Text {
-                text: @tr("Paired devices, My folders and sharing, share scope and exclusion rules, mappings and grants, name filters, sync records, Trash and caches, and resets the default device name.");
+                text: @tr("Paired devices, My folders and sharing, share scope and exclusion rules, mappings and grants, name filters, default download folder, sync records, Trash and caches, and resets the default device name.");
                 font-size: Theme.font-small;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
@@ -6884,15 +7068,22 @@ export component MainWindow inherits Window {
                                 width: 100%;
                                 min-height: 46px;
                                 label: entry.name;
-                                clicked => { root.picker-browse(entry.path); }
+                                selected: entry.selected;
+                                clicked => {
+                                    if (entry.is-file) {
+                                        root.picker-file-toggle(entry.path);
+                                    } else {
+                                        root.picker-browse(entry.path);
+                                    }
+                                }
                                 HorizontalBox {
                                     padding-left: Theme.space-3;
                                     padding-right: Theme.space-3;
                                     spacing: Theme.space-2;
                                     Icon {
-                                        name: entry.parent ? "arrow-left" : "folder";
+                                        name: entry.parent ? "arrow-left" : entry.is-file ? "file" : "folder";
                                         size: 16px;
-                                        color: Theme.text-muted;
+                                        color: entry.selected ? Theme.accent : Theme.text-muted;
                                     }
                                     Text {
                                         text: entry.name;
@@ -6901,7 +7092,12 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         overflow: elide;
                                     }
-                                    if !entry.parent : Icon {
+                                    if entry.is-file && entry.selected : Icon {
+                                        name: "check";
+                                        size: 15px;
+                                        color: Theme.accent;
+                                    }
+                                    if !entry.parent && !entry.is-file : Icon {
                                         name: "chevron-right";
                                         size: 15px;
                                         color: Theme.text-muted;
@@ -6920,9 +7116,9 @@ export component MainWindow inherits Window {
                             clicked => { root.picker-cancel(); }
                         }
                         AppButton {
-                            text: @tr("Use this folder");
+                            text: root.picker-mode == 1 ? @tr("Send selected") : @tr("Use this folder");
                             primary: true;
-                            enabled: root.picker-path != "";
+                            enabled: root.picker-mode == 1 ? root.picker-selected-count > 0 : root.picker-path != "";
                             clicked => { root.picker-select(); }
                         }
                     }

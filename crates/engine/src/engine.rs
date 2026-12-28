@@ -1816,6 +1816,10 @@ impl Engine {
                 Msg::FileOpen(open) => {
                     self.serve_file(session, open).await?;
                 }
+                // 临时直传与同步 / 预演互斥：等待列表时收到直传请求直接拒绝。
+                Msg::TransferOffer(offer) => {
+                    crate::direct::reject_offer_busy(session, offer.transfer_id).await?;
+                }
                 // 流水线拉取的水位事件：不占请求槽，也不是本轮列表的响应。
                 Msg::FileDone(_) | Msg::FileAbort(_) => {}
                 // 对端在已信任会话里要求重新配对（例如本机清空数据后对端仍信任本机）：
@@ -1886,6 +1890,16 @@ impl Engine {
             // 发 `FileOpen`，源端不再逐文件阻塞等待确认。落盘成败由拉取方自己校验，
             // 源端只需要不把它们当成"意外的响应"。
             Msg::FileDone(_) | Msg::FileAbort(_) => Ok(ServeControl::Continue),
+            // 服务阶段由宿主拦截直传消息；这里只兜底拒绝新请求，避免误判协议错误。
+            Msg::TransferOffer(offer) => {
+                crate::direct::reject_offer_busy(session, offer.transfer_id).await?;
+                Ok(ServeControl::Continue)
+            }
+            Msg::TransferAccepted(_)
+            | Msg::TransferRejected(_)
+            | Msg::TransferFileStart(_)
+            | Msg::TransferFileDone(_)
+            | Msg::TransferAbort(_) => Ok(ServeControl::Continue),
             // 事件：对端刚修改了共享 / 映射，不占请求槽；空闲点由宿主重新拉列表。
             Msg::MappingsChanged(_) => {
                 self.peer_listing_stale = true;
@@ -2063,6 +2077,9 @@ impl Engine {
                 Msg::PeerNameChanged(change) => {
                     self.note_peer_name_changed(session.peer_device_id(), change.device_name);
                 }
+                Msg::TransferOffer(offer) => {
+                    crate::direct::reject_offer_busy(session, offer.transfer_id).await?;
+                }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;
                 }
@@ -2138,6 +2155,9 @@ impl Engine {
                 }
                 Msg::PeerNameChanged(change) => {
                     self.note_peer_name_changed(session.peer_device_id(), change.device_name);
+                }
+                Msg::TransferOffer(offer) => {
+                    crate::direct::reject_offer_busy(session, offer.transfer_id).await?;
                 }
                 Msg::ManifestOpen(open) => {
                     self.serve_manifest(session, open).await?;

@@ -66,6 +66,7 @@ A: 读 HelloAck     B: 读 HelloAck
 | 6 | `PIPELINED_TRANSFER` | 否 | 拉取方可连续发多条 `FileOpen` 再逐条消费，源端不再逐文件等 `FileDone` |
 | 7 | `MAPPINGS_NOTIFY` | 否 | 支持 `MappingsChanged` 事件：共享 / 映射变更后通知对端重新对账 |
 | 8 | `PEER_NAME_NOTIFY` | 否 | 支持 `PeerNameChanged` 事件：本机改名后通知当前会话对端更新展示名 |
+| 9 | `FILE_TRANSFER` | 否 | 支持不依赖共享目录的临时直传（`Transfer*` 消息） |
 
 规则：
 
@@ -124,6 +125,12 @@ A: 读 HelloAck     B: 读 HelloAck
 | 16 | `PairConfirm` | 事件 | `code_hash: Digest`（短码的 BLAKE3，不是短码本身） |
 | 17 | `MappingsChanged` | 事件 | 无 |
 | 18 | `PeerNameChanged` | 事件 | `device_name: PeerName` |
+| 19 | `TransferOffer` | 请求 | `transfer_id: TransferId`、`files: Vec<TransferFile>`（1–256 条） |
+| 20 | `TransferAccepted` | 响应 | `transfer_id: TransferId`、`indices: Vec<u32>`（严格升序不重复） |
+| 21 | `TransferRejected` | 响应 | `transfer_id`、`detail: String`（≤256 字节） |
+| 22 | `TransferFileStart` | 请求 | `transfer_id`、`index: u32` |
+| 23 | `TransferFileDone` | 响应 | `transfer_id`、`index: u32` |
+| 24 | `TransferAbort` | 事件 | `transfer_id`、`code: FaultCode`、`detail: String`（≤256 字节） |
 
 `MappingInfo`：
 
@@ -178,6 +185,32 @@ A: 读 HelloAck     B: 读 HelloAck
 - 改名不改变连接身份；mDNS 实例名规则见 `doc/Design.md`「本机展示名」。
 
 收到后的展示与本地设置语义见 `doc/Design.md`「本机展示名」，数据列见 `doc/Database.md`「settings」。
+
+### 临时直传（`FILE_TRANSFER`）
+
+只有双方都声明 `FILE_TRANSFER` 时才允许发送 `TransferOffer`；未协商时不得发送任何 `Transfer*` 消息。直传与同步 / 预演互斥，不携带任何映射、路径或目录标识；`TransferId` 为 16 字节会话内随机值，仅用于匹配本次直传。
+
+`TransferFile`：
+
+| 字段 | 类型 | 规则 |
+| --- | --- | --- |
+| `name` | `PathBytes` | 单段文件名，不含 `/`；禁止 `.localsync`（ASCII 大小写不敏感）、控制字符与 Windows 不兼容名；上限 255 字节 |
+| `size` | `u64` | 文件字节数，单文件 ≤ `MAX_MANIFEST_BYTES` |
+| `mtime_ns` | `i64` | Unix 纪元纳秒 |
+| `digest` | `Digest` | 整文件 BLAKE3 |
+
+约束：`TransferOffer.files` 为 1..=256 条且总字节 ≤ `MAX_TRANSFER_BYTES`（16 TiB）；`TransferAccepted.indices` 严格升序、不重复且小于清单长度；接收端不得把保存位置回传上线。
+
+流程（逐文件串行）：
+
+1. 发送端发 `TransferOffer`，等待接收端用户决定（接收端不阻塞会话循环，期间仍应答 `MappingsGet` 等事件与请求）；
+2. 接收端接受则发 `TransferAccepted { indices }`（可只接受部分），拒绝则发 `TransferRejected`；接收端在发送接受前确定保存目录与不覆盖的最终文件名；
+3. 对 `indices` 中每个下标按升序：发送端**先打开一条数据流**，再发 `TransferFileStart { index }`；随后用数据面相同的 `u32` 帧格式发送整文件（FIN 只出现在帧边界）；接收端收到 `TransferFileStart` 后接受对应的数据流，边收边算 BLAKE3，长度与哈希校验通过后原子落盘，再发 `TransferFileDone { index }`；
+4. 发送端收到匹配的 `TransferFileDone` 后才开始下一个文件；全部文件完成后本次直传自然结束，无额外完成消息；
+5. 任一端取消或某文件失败发送 `TransferAbort`；接收端收到后中止并丢弃当前临时文件，发送端收到后停止后续文件。数据流被 reset（`StreamAborted`）时对端按中止 / 取消处理；`TransferAbort` 不结束会话；
+6. 直传期间收到新的 `TransferOffer` 或同步 / 预演占用时回 `TransferRejected`（可用 `FaultCode::Busy` 语义说明）；`TransferAbort` 可出现在响应等待或数据流期间。
+
+接收端文件名冲突由本机决定（不覆盖、自动追加序号）；临时文件位置与清理是**本机实现**（见 `doc/Design.md`「临时直传与默认下载目录」），协议不定义。首期不做断点续传。
 
 ## 四、清单
 

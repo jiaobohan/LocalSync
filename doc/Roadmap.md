@@ -46,6 +46,12 @@ Debian 私钥保护验收（2026-12-18，Debian 13 x86_64 桌面）：真实桌�
 
 **自动化证据**：`cargo test -p localsync-ui --offline --lib language_switch`、`cargo test -p localsync-ui --offline --lib i18n`、`cargo test -p localsync-engine --test m7_host --offline ui_locale` 通过（2026-12-26）。真机视觉核验尚未执行，不标记完成。
 
+### M11 临时直传与默认下载目录（自动化完成，真机验收待做）
+
+**退出标准**：已连接设备详情可对支持能力的对端直接发送文件，不要求共享目录；接收端显式接受并选择保存位置（或使用已设置的默认下载目录，未设置时默认空）；目录内同名文件不覆盖且自动追加序号；取消 / 拒绝 / 断线不留半文件与临时文件；默认下载目录持久化、清理应用数据恢复为空；旧对端不出现入口；三端真机完成文件多选、接收确认、取消与保存位置核验。
+
+**自动化证据**：`cargo test -p localsync-proto --offline`、`cargo test -p localsync-engine --test m11_direct_transfer --offline`、`cargo test -p localsync-ui --offline --lib` 通过（用例路径见 `doc/Testing.md`「临时直传回归」）。真机验收尚未执行，不标记完成。
+
 ## 三、并行轨道
 
 T1 Android 前置验证（2026-12-04）与 T2 测试基建（2026-12-06）已完成：Slint 上真机、中文 IME、通知 / 前台服务、纳秒 mtime、全文件权限、跨进程 inotify、16 KB ELF 对齐通过；双引擎夹具、可控时钟、故障注入、模型对照器与恶意语料保留为持续回归（见 `doc/Testing.md`）。`tools/t1-spike` 为独立 workspace，不参与主门禁。
