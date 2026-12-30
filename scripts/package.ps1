@@ -20,7 +20,7 @@ function Show-Usage {
 
 产物：
   - 桌面：dist\localsync-<版本>-windows-<arch>.zip（含两个 exe、setup-firewall.ps1、LICENSE、
-          THIRD-PARTY-NOTICES.md、README.md / README.en.md、AGENTS.md 与 doc/ 全部文档）
+          THIRD-PARTY-NOTICES.md、README.md / README.en.md、AGENTS.md、CHANGELOG.md 与 doc/ 全部文档）
   - Android：dist\localsync-<版本>-android-arm64-v8a.apk
 
 环境变量：
@@ -127,6 +127,7 @@ function Package-Desktop {
     $readme = Join-Path $repoRoot 'README.md'
     $readmeEn = Join-Path $repoRoot 'README.en.md'
     $agents = Join-Path $repoRoot 'AGENTS.md'
+    $changelog = Join-Path $repoRoot 'CHANGELOG.md'
     $userGuide = Join-Path $repoRoot 'doc\UserGuide.md'
     $firewall = Join-Path $repoRoot 'scripts\windows\setup-firewall.ps1'
     Assert-File $uiBin
@@ -136,6 +137,7 @@ function Package-Desktop {
     Assert-File $readme
     Assert-File $readmeEn
     Assert-File $agents
+    Assert-File $changelog
     Assert-File $userGuide
     Assert-File $firewall
 
@@ -159,6 +161,7 @@ function Package-Desktop {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $stage 'README.md')
     Copy-Item -LiteralPath $readmeEn -Destination (Join-Path $stage 'README.en.md')
     Copy-Item -LiteralPath $agents -Destination (Join-Path $stage 'AGENTS.md')
+    Copy-Item -LiteralPath $changelog -Destination (Join-Path $stage 'CHANGELOG.md')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'doc') -Destination $stage -Recurse -Force
     Copy-Item -LiteralPath $firewall -Destination (Join-Path $stage 'setup-firewall.ps1')
 

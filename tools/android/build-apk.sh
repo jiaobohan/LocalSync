@@ -89,6 +89,7 @@ cp THIRD-PARTY-NOTICES.md "$OUT/assets/THIRD-PARTY-NOTICES.md"
 cp README.md "$OUT/assets/README.md"
 cp README.en.md "$OUT/assets/README.en.md"
 cp AGENTS.md "$OUT/assets/AGENTS.md"
+cp CHANGELOG.md "$OUT/assets/CHANGELOG.md"
 cp -R doc/. "$OUT/assets/doc/"
 
 export ANDROID_NDK_HOME="$NDK"

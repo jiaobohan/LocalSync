@@ -36,6 +36,7 @@
 - 构建、打包、门禁命令、依赖理由与 Android 构建环境：见 [`doc/Dev.md`](doc/Dev.md)。
 - 仓库分层、模块职责与数据归属：见 [`AGENTS.md`](AGENTS.md)。
 - 里程碑状态、验收结论、决策与风险：见 [`doc/Roadmap.md`](doc/Roadmap.md)。
+- 版本变更记录：见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 文档
 
@@ -51,6 +52,7 @@
 | [`doc/Roadmap.md`](doc/Roadmap.md) | 里程碑状态、验收结论、决策与风险 |
 | [`doc/UserGuide.md`](doc/UserGuide.md) | 安装、使用与排障 |
 | [`doc/Compliance.md`](doc/Compliance.md) | 许可合规口径与分发义务 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 许可
 

@@ -148,6 +148,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md') -Destinati
 Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $assetsDir 'README.md')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'README.en.md') -Destination (Join-Path $assetsDir 'README.en.md')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'AGENTS.md') -Destination (Join-Path $assetsDir 'AGENTS.md')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $assetsDir 'CHANGELOG.md')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'doc') -Destination $assetsDir -Recurse -Force
 
 $env:ANDROID_NDK_HOME = $ndk

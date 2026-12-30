@@ -36,6 +36,7 @@ Functional semantics, platform constraints, and execution rules are documented i
 - Build, packaging, gate checks, dependency rationale, and Android build environment: see [`doc/Dev.md`](doc/Dev.md).
 - Repository layering, module responsibilities, and data ownership: see [`AGENTS.md`](AGENTS.md).
 - Milestones, acceptance results, decisions, and risks: see [`doc/Roadmap.md`](doc/Roadmap.md).
+- Version history and notable changes: see [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Documentation
 
@@ -51,6 +52,7 @@ Functional semantics, platform constraints, and execution rules are documented i
 | [`doc/Roadmap.md`](doc/Roadmap.md) | Milestone status, acceptance results, decisions, and risks |
 | [`doc/UserGuide.md`](doc/UserGuide.md) | Installation, usage, and troubleshooting |
 | [`doc/Compliance.md`](doc/Compliance.md) | License compliance policy and distribution obligations |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and notable changes |
 
 ## License
 

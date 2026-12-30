@@ -107,7 +107,7 @@ cargo ndk -t arm64-v8a --platform 30 check -p localsync-platform -p localsync-fs
 ### GitHub Actions 工作流
 
 - `.github/workflows/ci.yml`：`push` 到 `main`、`pull_request` 与手动触发；在 `ubuntu-latest` / `windows-latest` 上执行许可检查与四条门禁，并在 `ubuntu-latest` 上组装 Android debug APK 作为产物。
-- `.github/workflows/release.yml`：推送 `v*` 标签或手动触发；先执行同样的桌面门禁，再打包 Windows zip、Linux tar.gz + deb 与 Android release APK，标签触发时创建 GitHub Release。
+- `.github/workflows/release.yml`：推送 `v*` 标签或手动触发；先执行同样的桌面门禁，再打包 Windows zip、Linux tar.gz + deb 与 Android release APK，标签触发时创建 GitHub Release，发布说明取自 `CHANGELOG.md` 对应版本段（缺失时失败）。
 - Android release 签名由仓库 Secrets 提供：`ANDROID_KEYSTORE_BASE64`（签名库文件的 Base64 内容）与 `ANDROID_KEYSTORE_PASS`；签名别名固定为 `localsync`，密钥密码与 KeyStore 密码相同；签名库与密码不入库，工作流只在 `RUNNER_TEMP` 解码临时文件。
 
 ### 吞吐基准（不进四条门禁）

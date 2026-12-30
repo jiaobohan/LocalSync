@@ -27,11 +27,12 @@
 | `README.md` | 中文项目入口、截图与文档索引 |
 | `README.en.md` | 英文项目入口与文档索引 |
 | `AGENTS.md` | 仓库结构、分层与协作约定 |
+| `CHANGELOG.md` | 版本变更记录 |
 | `doc/` | 全部设计 / 开发 / 使用文档与配图（含 `doc/UserGuide.md`） |
 
-- Windows 便携 zip：上述文件位于压缩包顶层（`README.md`、`README.en.md`、`AGENTS.md`、`LICENSE`、`THIRD-PARTY-NOTICES.md`），`doc/` 保持相对路径并包含全部文档与配图，另保留 `setup-firewall.ps1` 与两个可执行文件。
-- Linux tar.gz：与 Windows 相同的文档与许可文件；deb 将 `LICENSE` 作为 `/usr/share/doc/localsync/copyright`，把 `THIRD-PARTY-NOTICES.md`、`README.md`、`README.en.md`、`AGENTS.md` 装入 `/usr/share/doc/localsync/`，`doc/` 全部文档与配图装入 `/usr/share/doc/localsync/doc/`。
-- Android APK：上述文件作为 APK 的 `assets/` 条目（`assets/README.md`、`assets/README.en.md`、`assets/AGENTS.md`、`assets/LICENSE`、`assets/THIRD-PARTY-NOTICES.md`、`assets/doc/**`，含 `doc/assets/` 配图）随包携带。
+- Windows 便携 zip：上述文件位于压缩包顶层（`README.md`、`README.en.md`、`AGENTS.md`、`CHANGELOG.md`、`LICENSE`、`THIRD-PARTY-NOTICES.md`），`doc/` 保持相对路径并包含全部文档与配图，另保留 `setup-firewall.ps1` 与两个可执行文件。
+- Linux tar.gz：与 Windows 相同的文档与许可文件；deb 将 `LICENSE` 作为 `/usr/share/doc/localsync/copyright`，把 `THIRD-PARTY-NOTICES.md`、`README.md`、`README.en.md`、`AGENTS.md`、`CHANGELOG.md` 装入 `/usr/share/doc/localsync/`，`doc/` 全部文档与配图装入 `/usr/share/doc/localsync/doc/`。
+- Android APK：上述文件作为 APK 的 `assets/` 条目（`assets/README.md`、`assets/README.en.md`、`assets/AGENTS.md`、`assets/CHANGELOG.md`、`assets/LICENSE`、`assets/THIRD-PARTY-NOTICES.md`、`assets/doc/**`，含 `doc/assets/` 配图）随包携带。
 - 修改第三方库（当前没有本地 patch / vendored 副本）时，必须保留原版权与许可声明，并在 `THIRD-PARTY-NOTICES.md` 标注修改与对应源码；新增 `vendor/` 或打包第三方二进制 / 字体 / 图标前，先补充许可与来源记录。
 - 本项目按“现状”提供，不附带任何明示或默示担保；分发时不得移除 `LICENSE` 或附加与 GPLv3 冲突的限制条款。
 - 用户可自行从对应源码构建并替换程序：桌面端按 `doc/Dev.md` 构建，Android 使用仓库脚本与自有签名密钥生成 APK；发布签名密钥不入库。
@@ -39,5 +40,5 @@
 ## 四、发布前检查
 
 - 按 `doc/Dev.md`「许可合规检查」执行工作区与解析依赖的许可检查；依赖变化时用 `--list` 核对完整清单并更新 `THIRD-PARTY-NOTICES.md`。
-- 生成三端产物后按「三、分发产物与义务」核对合规文件与位置齐全（Windows zip / Linux tar.gz 与 deb / Android APK），并检查 `README.md`、`README.en.md`、`AGENTS.md` 与 `doc/` 全部文档 / 配图随包齐全；按需用 `aapt2` 或 unzip 检查 APK 的 `assets/`。
+- 生成三端产物后按「三、分发产物与义务」核对合规文件与位置齐全（Windows zip / Linux tar.gz 与 deb / Android APK），并检查 `README.md`、`README.en.md`、`AGENTS.md`、`CHANGELOG.md` 与 `doc/` 全部文档 / 配图随包齐全；按需用 `aapt2` 或 unzip 检查 APK 的 `assets/`。
 - 检查结果与证据写入 `doc/Roadmap.md`，本节不记录日期与验收结论。
