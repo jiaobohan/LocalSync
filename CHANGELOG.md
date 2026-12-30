@@ -2,7 +2,7 @@
 
 本文件记录 LocalSync 面向用户的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。开发中的变更记录在「未发布」段，发布时改为对应版本号与日期。
 
-## [未发布]
+## [1.2.0] - 2026-12-30
 
 ### 新增
 
